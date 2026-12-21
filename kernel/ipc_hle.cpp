@@ -876,8 +876,170 @@ void IpcHle::SignalStop() {
     pthread_mutex_unlock(&gpu_mtx_);
 }
 
+namespace {
+
+// NUL-terminated text that fits `capacity` bytes with its terminator, never cutting a character.
+std::vector<uint8_t> KeyboardText(const std::u16string& text, bool utf8, size_t capacity) {
+    std::vector<uint8_t> out;
+    for (size_t i = 0; i < text.size(); ++i) {
+        uint32_t c = text[i];
+        size_t units = 1;
+        if (c >= 0xD800u && c < 0xDC00u && i + 1 < text.size() && (text[i + 1] & 0xFC00u) == 0xDC00u) {
+            c = 0x10000u + ((c - 0xD800u) << 10) + (text[i + 1] - 0xDC00u);
+            units = 2;
+        }
+        uint8_t b[4]{};
+        size_t n = 0;
+        if (!utf8) {
+            n = units * 2u;
+            std::memcpy(b, text.data() + i, n);
+        } else if (c < 0x80u) {
+            b[n++] = static_cast<uint8_t>(c);
+        } else {
+            n = c < 0x800u ? 2u : c < 0x10000u ? 3u : 4u;
+            for (size_t k = n - 1u; k > 0; --k, c >>= 6) b[k] = static_cast<uint8_t>(0x80u | (c & 0x3Fu));
+            b[0] = static_cast<uint8_t>((0xF00u >> n) | c);
+        }
+        if (out.size() + n + 2u > capacity) break;
+        out.insert(out.end(), b, b + n);
+        i += units - 1u;
+    }
+    out.resize(out.size() + (utf8 ? 1u : 2u));
+    return out;
+}
+
+constexpr size_t kKeyboardOutSize = 0x7D8;
+
+} // namespace
+
+bool IpcHle::ParseKeyboardConfig(LibraryAppletState& st) {
+    // Pushed in order: common arguments, configuration, work buffer.
+    if (st.in_data.size() < 2u || st.in_data[1] == nullptr) return false;
+    const std::vector<uint8_t>& d = *st.in_data[1];
+    // Switch 2 titles send a 0x530-byte block that keeps the texts and moves the fields after them.
+    const bool nx2 = d.size() == 0x530u;
+    if (!nx2 && d.size() < 0x3D4u) return false;
+    auto u32 = [&](size_t ofs) {
+        uint32_t v = 0;
+        std::memcpy(&v, d.data() + ofs, sizeof(v));
+        return v;
+    };
+    auto str = [&](size_t ofs, size_t units) {
+        std::u16string s(units, u'\0');
+        std::memcpy(s.data(), d.data() + ofs, units * 2u);
+        s.resize(std::min(s.find(u'\0'), units));
+        return s;
+    };
+    auto& kb = st.keyboard;
+    kb.numbers = u32(0) == 1u;
+    kb.title = str(0x24, 65);
+    if (kb.title.empty()) kb.title = str(0xA6, 129);
+    if (kb.title.empty()) kb.title = str(0x1A8, 257);
+    constexpr uint32_t kMaxUnits = 0x7D4u / 2u - 1u;
+    const uint32_t max_length = u32(0x3AC);
+    kb.max_length = max_length == 0u ? 500u : std::min(max_length, kMaxUnits);
+    st.keyboard_min_length = std::min(u32(0x3B0), kb.max_length);
+    kb.password = u32(0x3B4) == 1u;
+    st.keyboard_utf8 = d[nx2 ? 0x3AAu : 0x3BDu] != 0u;
+    st.keyboard_text_check = d[nx2 ? 0x48Du : 0x3D0u] != 0u;
+    const size_t no_cancel = nx2 ? 0x48Eu : 0x4B5u;
+    st.keyboard_no_cancel = d.size() > no_cancel && d[no_cancel] != 0u;
+    const uint64_t text_ofs = u32(nx2 ? 0x3BCu : 0x3C0u);
+    const uint64_t text_len = std::min(u32(nx2 ? 0x3C0u : 0x3C4u), kb.max_length);
+    if (st.in_data.size() >= 3u && st.in_data[2] != nullptr && text_ofs + text_len * 2u <= st.in_data[2]->size()) {
+        kb.text.assign(text_len, u'\0');
+        std::memcpy(kb.text.data(), st.in_data[2]->data() + text_ofs, text_len * 2u);
+        kb.text.resize(std::min<size_t>(kb.text.find(u'\0'), text_len));
+    }
+    return true;
+}
+
+bool IpcHle::ShowKeyboard(uint32_t applet_obj) {
+    if (!keyboard_started_) {
+        keyboard_stop_ = false;
+        keyboard_started_ = pthread_create(&keyboard_thread_, nullptr, [](void* self) -> void* {
+            static_cast<IpcHle*>(self)->KeyboardLoop();
+            return nullptr;
+        }, this) == 0;
+        if (!keyboard_started_) return false;
+    }
+    keyboard_applet_ = applet_obj;
+    pthread_cond_signal(&keyboard_cv_);
+    return true;
+}
+
+void IpcHle::HideKeyboard() {
+    keyboard_applet_ = 0;
+    keyboard_cancel_.store(true, std::memory_order_release);
+}
+
+void IpcHle::CompleteApplet(LibraryAppletState& st) {
+    st.completed = true;
+    am_focus_msg_sent_ = false;
+    if (st.state_changed_ev != 0 && signal_event_fn_) signal_event_fn_(signal_event_ctx_, st.state_changed_ev);
+    if (st.pop_out_ev != 0 && signal_event_fn_) signal_event_fn_(signal_event_ctx_, st.pop_out_ev);
+    if (signal_event_fn_) signal_event_fn_(signal_event_ctx_, 0x50000u);
+}
+
+void IpcHle::FinishKeyboard(LibraryAppletState& st, bool accepted) {
+    st.out_data = std::make_shared<std::vector<uint8_t>>(kKeyboardOutSize, 0u);
+    (*st.out_data)[0] = accepted ? 0u : 1u; // SwkbdResult: Ok, Cancel
+    if (accepted) {
+        const auto text = KeyboardText(st.keyboard.text, st.keyboard_utf8, kKeyboardOutSize - 4u);
+        std::memcpy(st.out_data->data() + 4, text.data(), text.size());
+    }
+    CompleteApplet(st);
+}
+
+void IpcHle::KeyboardLoop() {
+    pthread_mutex_lock(&ipc_mtx_);
+    while (!keyboard_stop_) {
+        const uint32_t obj = keyboard_applet_;
+        const auto it = am_applets_.find(obj);
+        if (obj == 0u || it == am_applets_.end()) {
+            pthread_cond_wait(&keyboard_cv_, &ipc_mtx_);
+            continue;
+        }
+        platform::KeyboardRequest request = it->second.keyboard;
+        keyboard_cancel_.store(false, std::memory_order_release);
+        pthread_mutex_unlock(&ipc_mtx_);
+        const auto answer = platform::AskKeyboard(request, keyboard_cancel_);
+        pthread_mutex_lock(&ipc_mtx_);
+        // Closed by the title meanwhile: the answer has no owner.
+        if (keyboard_cancel_.load(std::memory_order_acquire)) continue;
+        auto& st = am_applets_[obj];
+        if (answer == platform::KeyboardResult::Accepted) st.keyboard.text = request.text;
+        const bool too_short = st.keyboard.text.size() < st.keyboard_min_length;
+        if ((answer == platform::KeyboardResult::Accepted && too_short) ||
+            (answer == platform::KeyboardResult::Cancelled && st.keyboard_no_cancel)) {
+            continue; // the title takes no such answer: ask again
+        }
+        keyboard_applet_ = 0;
+        if (answer == platform::KeyboardResult::Accepted && st.keyboard_text_check) {
+            const auto text = KeyboardText(st.keyboard.text, st.keyboard_utf8, kKeyboardOutSize - 8u);
+            const uint64_t size = text.size();
+            st.interactive_out = std::make_shared<std::vector<uint8_t>>(kKeyboardOutSize, 0u);
+            std::memcpy(st.interactive_out->data(), &size, sizeof(size));
+            std::memcpy(st.interactive_out->data() + 8, text.data(), text.size());
+            if (signal_event_fn_) signal_event_fn_(signal_event_ctx_, st.pop_interactive_ev);
+        } else {
+            FinishKeyboard(st, answer == platform::KeyboardResult::Accepted);
+        }
+    }
+    pthread_mutex_unlock(&ipc_mtx_);
+}
+
 void IpcHle::Shutdown() {
     SignalStop();
+    if (keyboard_started_) {
+        pthread_mutex_lock(&ipc_mtx_);
+        keyboard_stop_ = true;
+        HideKeyboard();
+        pthread_cond_signal(&keyboard_cv_);
+        pthread_mutex_unlock(&ipc_mtx_);
+        pthread_join(keyboard_thread_, nullptr);
+        keyboard_started_ = false;
+    }
     if (gpu_thread_started_) {
         pthread_join(gpu_thread_, nullptr);
         gpu_thread_started_ = false;
@@ -4010,6 +4172,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                                      (domain_objs_[close_id] == DomainObjKind::FspSaveFile ||
                                       domain_objs_[close_id] == DomainObjKind::FspSaveDir);
             if (auto it = am_applets_.find(close_id); it != am_applets_.end()) {
+                if (keyboard_applet_ == close_id) HideKeyboard();
                 FreeEventHandle(it->second.state_changed_ev);
                 FreeEventHandle(it->second.pop_out_ev);
                 FreeEventHandle(it->second.pop_interactive_ev);
@@ -6622,6 +6785,12 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 const size_t sz = (raw_sz <= 4ull * 1024 * 1024) ? static_cast<size_t>(raw_sz) : (4ull * 1024 * 1024);
                 const uint32_t st_id = alloc_dom_obj(DomainObjKind::AmStorage);
                 am_storages_[st_id] = std::make_shared<std::vector<uint8_t>>(sz, 0u);
+                uint64_t tmem_va = 0, tmem_sz = 0;
+                if (cmd_id == 11 && tmem_lookup_fn_ &&
+                    tmem_lookup_fn_(tmem_lookup_ctx_, GetCmifCopyHandle(tls, 0), &tmem_va, &tmem_sz)) {
+                    std::memcpy(am_storages_[st_id]->data(), fastmem_base_ + tmem_va,
+                                std::min<uint64_t>(sz, tmem_sz));
+                }
                 WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, st_id);
                 return kResultSuccess;
             }
@@ -6642,23 +6811,33 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 return kResultSuccess;
             }
             if (cmd_id == 10) { // Start -> complete immediately & signal state + pop-out + focus regained
-                st.completed = true;
-                am_focus_msg_sent_ = false;
-                if (st.state_changed_ev != 0 && signal_event_fn_) signal_event_fn_(signal_event_ctx_, st.state_changed_ev);
-                if (st.pop_out_ev != 0 && signal_event_fn_) signal_event_fn_(signal_event_ctx_, st.pop_out_ev);
-                if (signal_event_fn_) signal_event_fn_(signal_event_ctx_, 0x50000u);
-                platform::Log("am: LibraryApplet Start(obj=%u id=0x%x) -> completed", in_dom_obj_id, st.applet_id);
+                // shortcut: only the full-screen keyboard (mode 0); a title drawing it inline needs the Calc protocol
+                if (st.applet_id == 0x11u && st.mode == 0u && ParseKeyboardConfig(st) && ShowKeyboard(in_dom_obj_id)) {
+                    platform::Log("am: keyboard shown (obj=%u config=0x%zx min=%u max=%u check=%d no_cancel=%d)",
+                                  in_dom_obj_id, st.in_data[1]->size(), st.keyboard_min_length,
+                                  st.keyboard.max_length, st.keyboard_text_check ? 1 : 0, st.keyboard_no_cancel ? 1 : 0);
+                    WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true);
+                    return kResultSuccess;
+                }
+                CompleteApplet(st);
+                platform::Log("am: LibraryApplet Start(obj=%u id=0x%x mode=%u) -> completed", in_dom_obj_id,
+                              st.applet_id, st.mode);
                 WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true);
                 return kResultSuccess;
             }
             if (cmd_id == 20 || cmd_id == 25 || cmd_id == 30) { // RequestExit / Terminate / GetResult
+                if (cmd_id != 30 && keyboard_applet_ == in_dom_obj_id) {
+                    HideKeyboard();
+                    FinishKeyboard(st, false);
+                }
                 st.completed = true;
                 if (st.state_changed_ev != 0 && signal_event_fn_) signal_event_fn_(signal_event_ctx_, st.state_changed_ev);
                 WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true);
                 return kResultSuccess;
             }
             if (cmd_id == 100 || cmd_id == 102 || cmd_id == 103) { // PushInData / PushExtraStorage / PushInteractiveInData
-                if (cmd_id == 100 && st.applet_id == 0x0Cu && is_domain && sfci_pos >= 4u) {
+                if (((cmd_id == 100 && st.applet_id == 0x0Cu) || (cmd_id != 102 && st.applet_id == 0x11u)) &&
+                    is_domain && sfci_pos >= 4u) {
                     const uint32_t dom_hdr0 = tls[sfci_pos - 4u];
                     const uint32_t num_in_objs = (dom_hdr0 >> 8) & 0xFFu;
                     const uint32_t data_len = (dom_hdr0 >> 16) & 0xFFFFu;
@@ -6666,7 +6845,20 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     if (num_in_objs >= 1u && obj_pos < 64u) {
                         const uint32_t st_obj = tls[obj_pos];
                         auto sit = am_storages_.find(st_obj);
-                        if (sit != am_storages_.end() && sit->second != nullptr) {
+                        if (sit != am_storages_.end() && sit->second != nullptr && st.applet_id == 0x11u) {
+                            if (cmd_id == 100) {
+                                st.in_data.push_back(sit->second);
+                            } else if (st.interactive_out == nullptr && !st.completed && keyboard_applet_ == 0u &&
+                                       sit->second->size() >= 4u) {
+                                // SwkbdTextCheckResult: Success, Failure, Confirm, Silent
+                                const uint8_t check = (*sit->second)[0];
+                                if (check == 0u || check == 2u) {
+                                    FinishKeyboard(st, true);
+                                } else if (!ShowKeyboard(in_dom_obj_id)) {
+                                    FinishKeyboard(st, false);
+                                }
+                            }
+                        } else if (sit != am_storages_.end() && sit->second != nullptr) {
                             const auto& d = *sit->second;
                             // ControllerSupportArgOld (0x21C) / ControllerSupportArgNew (0x430+)
                             if (d.size() == 0x21Cu || d.size() >= 0x430u) {
@@ -6682,7 +6874,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 return kResultSuccess;
             }
             if (cmd_id == 101) { // PopOutData -> IStorage
-                if (st.out_data_popped) {
+                if (st.out_data_popped || (st.applet_id == 0x11u && !st.completed)) {
                     WriteCmifResponse(tls, 0x480ull, 0, nullptr, 0, true);
                     return kResultSuccess;
                 }
@@ -6737,6 +6929,8 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     static constexpr uint32_t kUid[4] = {0x4D415249u, 0x41434849u, 1u, 0u};
                     buf->assign(24u, 0u);
                     std::memcpy(buf->data() + 8, kUid, 16);
+                } else if (st.out_data != nullptr) {
+                    buf = st.out_data;
                 } else {
                     buf->assign(16u, 0u);
                 }
@@ -6744,7 +6938,14 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, out_st);
                 return kResultSuccess;
             }
-            if (cmd_id == 104) { // PopInteractiveOutData -> ResultNoDataInChannel
+            if (cmd_id == 104) { // PopInteractiveOutData -> IStorage / ResultNoDataInChannel
+                if (st.interactive_out != nullptr) {
+                    const uint32_t out_st = alloc_dom_obj(DomainObjKind::AmStorage);
+                    am_storages_[out_st] = std::move(st.interactive_out);
+                    if (clear_event_fn_) clear_event_fn_(signal_event_ctx_, st.pop_interactive_ev);
+                    WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, out_st);
+                    return kResultSuccess;
+                }
                 WriteCmifResponse(tls, 0x480ull, 0, nullptr, 0, true);
                 return kResultSuccess;
             }

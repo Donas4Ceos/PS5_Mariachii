@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <unistd.h>
 #include <vector>
 
 extern "C" {
@@ -197,6 +198,106 @@ int TestMultiPadSetEightControllers() {
     mariachii_host_reset_mock_pads();
     std::printf("PASS: TestMultiPadSetEightControllers\n");
     return 0;
+}
+
+// The keyboard answers from its own thread, so the applet's state is polled.
+bool TestSoftwareKeyboard(kernel::IpcHle& ipc, uint32_t* tls, uint64_t tls_va, std::vector<uint8_t>& ram,
+                          uint64_t buf_va, uint32_t am_h, uint32_t creator) {
+    static int asked = 0;
+    static std::u16string seen_title, seen_text;
+    static bool cancel = false;
+    platform::host_keyboard = [](platform::KeyboardRequest& r) {
+        ++asked;
+        seen_title = r.title;
+        if (asked != 2 && asked != 3) seen_text = r.text;
+        if (cancel) return platform::KeyboardResult::Cancelled;
+        r.text = asked == 1 ? u"" : u"\u00d1u"; // shorter than the minimum first
+        return platform::KeyboardResult::Accepted;
+    };
+    auto call = [&](uint32_t obj, uint32_t cmd, const uint32_t* args = nullptr, uint32_t n = 0, uint32_t in = 0) {
+        BuildDomainReq(tls, obj, cmd, args, n, in);
+        ipc.SendSyncRequest(am_h, tls_va);
+        return ReadSfcoWord(tls, 4);
+    };
+    auto storage = [&](const std::vector<uint8_t>& data) {
+        const uint32_t size[2] = {static_cast<uint32_t>(data.size()), 0u}, zero[2] = {0u, 0u};
+        const uint32_t obj = call(creator, 10u, size, 2);
+        const uint32_t acc = call(obj, 0u);
+        std::memcpy(ram.data() + buf_va, data.data(), data.size());
+        BuildDomainReq(tls, acc, 10u, zero, 2, 0u, buf_va, data.size());
+        ipc.SendSyncRequest(am_h, tls_va);
+        return obj;
+    };
+    auto read = [&](uint32_t obj) {
+        const uint32_t zero[2] = {0u, 0u};
+        const uint32_t acc = call(obj, 0u);
+        BuildDomainReq(tls, acc, 11u, zero, 2, 0u, 0u, 0u, buf_va, 0x7D8u);
+        ipc.SendSyncRequest(am_h, tls_va);
+        return std::vector<uint8_t>(ram.begin() + static_cast<long>(buf_va), ram.begin() + static_cast<long>(buf_va) + 0x7D8);
+    };
+    auto start = [&](bool nx2, bool utf8, bool check) {
+        std::vector<uint8_t> config(nx2 ? 0x530u : 0x4C8u), work(64);
+        auto put = [&](size_t ofs, uint32_t v) { std::memcpy(config.data() + ofs, &v, 4); };
+        std::memcpy(config.data() + 0x24, u"Name", 8);
+        put(0x3AC, 8u);
+        put(0x3B0, 1u);
+        put(nx2 ? 0x3BC : 0x3C0, 16u);
+        put(nx2 ? 0x3C0 : 0x3C4, 2u);
+        config[nx2 ? 0x3AA : 0x3BD] = utf8;
+        config[nx2 ? 0x48D : 0x3D0] = check;
+        std::memcpy(work.data() + 16, u"ab", 4);
+        const uint32_t args[2] = {0x11u, 0u};
+        const uint32_t applet = call(creator, 0u, args, 2);
+        for (const auto& data : {std::vector<uint8_t>(0x20), config, work}) {
+            call(applet, 100u, nullptr, 0, storage(data));
+        }
+        call(applet, 10u);
+        return applet;
+    };
+    auto wait = [&](uint32_t applet) {
+        for (int i = 0; i < 2000; ++i) {
+            if (call(applet, 1u) == 1u) return true;
+            usleep(1000);
+        }
+        return false;
+    };
+    auto result = [](uint32_t* t) { return ReadSfcoWord(t, 2); };
+
+    // Switch 2 layout, UTF-8, text checked by the title: refused once, then taken.
+    uint32_t applet = start(true, true, true);
+    for (const uint8_t verdict : {uint8_t{1}, uint8_t{0}}) {
+        uint32_t obj = 0;
+        for (int i = 0; i < 2000 && obj == 0u; ++i) {
+            const uint32_t got = call(applet, 104u);
+            if (result(tls) == 0u) obj = got;
+            else usleep(1000);
+        }
+        if (obj == 0u) return false;
+        const auto text = read(obj);
+        if (ReadU64(text.data()) != 4u || std::memcmp(text.data() + 8, "\xC3\x91u", 4) != 0) return false;
+        call(applet, 101u);
+        if (result(tls) != 0x480u) return false; // no answer before the check passes
+        std::vector<uint8_t> reply(0x7D8);
+        reply[0] = verdict;
+        call(applet, 103u, nullptr, 0, storage(reply));
+    }
+    if (!wait(applet) || asked != 3 || seen_title != u"Name" || seen_text != u"ab") return false;
+    seen_text.clear();
+    auto out = read(call(applet, 101u));
+    if (ReadU32(out.data()) != 0u || std::memcmp(out.data() + 4, "\xC3\x91u", 4) != 0) return false;
+
+    // Older layout, UTF-16, unchecked.
+    applet = start(false, false, false);
+    if (!wait(applet) || seen_text != u"ab") return false;
+    out = read(call(applet, 101u));
+    if (ReadU32(out.data()) != 0u || std::memcmp(out.data() + 4, u"\u00d1u", 6) != 0) return false;
+
+    cancel = true;
+    applet = start(true, false, true);
+    if (!wait(applet)) return false;
+    out = read(call(applet, 101u));
+    platform::host_keyboard = nullptr;
+    return ReadU32(out.data()) == 1u && ReadU32(out.data() + 4) == 0u;
 }
 
 int TestIpcHleEightPlayerHidAndControllerSupport() {
@@ -461,6 +562,11 @@ int TestIpcHleEightPlayerHidAndControllerSupport() {
     ipc->TickVsync();
     if (!run_ctrl_support(2, 4, false, &cnt, &sel, &res) || cnt != 1u || res != 2u) {
         std::fprintf(stderr, "FAIL: ControllerSupport insufficient players got cnt=%u res=%u\n", cnt, res);
+        return 1;
+    }
+
+    if (!TestSoftwareKeyboard(*ipc, tls, kTlsVa, guest_ram, kBufVa, am_h, creator)) {
+        std::fprintf(stderr, "FAIL: software keyboard\n");
         return 1;
     }
 

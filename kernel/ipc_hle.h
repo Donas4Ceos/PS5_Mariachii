@@ -9,6 +9,7 @@
 #include "loader/virtual_romfs.h"
 #include "memory/guest_memory.h"
 #include "platform/ps5/audio_out.h"
+#include "platform/ps5/keyboard.h"
 #include "platform/ps5/pad_state.h"
 #include "platform/ps5/video_out.h"
 #include "video/nx2_vdec.h"
@@ -361,8 +362,28 @@ private:
         int8_t ctrl_max_players = 8;
         bool ctrl_single_mode = false;
         bool ctrl_has_user_arg = false;
+        std::vector<std::shared_ptr<std::vector<uint8_t>>> in_data;
+        std::shared_ptr<std::vector<uint8_t>> out_data, interactive_out;
+        platform::KeyboardRequest keyboard;
+        uint32_t keyboard_min_length = 0;
+        bool keyboard_utf8 = false;
+        bool keyboard_text_check = false;
+        bool keyboard_no_cancel = false;
     };
     std::unordered_map<uint32_t, LibraryAppletState> am_applets_;
+    // Software keyboard (applet 0x11). One thread owns the system dialog; the rest is under ipc_mtx_.
+    static bool ParseKeyboardConfig(LibraryAppletState& st);
+    bool ShowKeyboard(uint32_t applet_obj);
+    void HideKeyboard();
+    void CompleteApplet(LibraryAppletState& st);
+    void FinishKeyboard(LibraryAppletState& st, bool accepted);
+    void KeyboardLoop();
+    pthread_t keyboard_thread_{};
+    pthread_cond_t keyboard_cv_ = PTHREAD_COND_INITIALIZER;
+    bool keyboard_started_ = false;
+    bool keyboard_stop_ = false;
+    uint32_t keyboard_applet_ = 0; // applet waiting for the player, 0 = none
+    std::atomic<bool> keyboard_cancel_{false};
     struct NifmRequestState {
         uint32_t ev0 = 0;
         uint32_t ev1 = 0;

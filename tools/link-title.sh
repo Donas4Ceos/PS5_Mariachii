@@ -53,6 +53,11 @@ stub() {
 }
 stub libSceAgc vendor/ps5/sdk/stubs/agc_canary_link_stub.c
 stub libSceAgcDriver vendor/ps5/sdk/stubs/agc_driver_canary_link_stub.c
+# The SDK has no import library for libSceCommonDialog; link only, never packaged.
+echo 'int sceCommonDialogInitialize(void) { return -1; }' > "$work/obj/common_dialog_stub.c"
+cc -std=c11 -O2 -fPIC -c "$work/obj/common_dialog_stub.c" -o "$work/obj/libSceCommonDialog_stub.o"
+"$sdk/bin/prospero-lld" --shared -soname libSceCommonDialog.sprx -o "$work/stubs/libSceCommonDialog.so" \
+    "$work/obj/libSceCommonDialog_stub.o"
 
 source "$vulkan/tools/radv-link.sh"
 # Keep the recipe's generated linker map in the current build tree.
@@ -124,7 +129,7 @@ if [[ -n $runtime_dir && $runtime_count != 4 ]]; then
 fi
 
 exported() {
-    for library in "$sdk"/target/lib/*.so "$work/stubs/libSceAgc.so" "$work/stubs/libSceAgcDriver.so"; do
+    for library in "$sdk"/target/lib/*.so "$work"/stubs/*.so; do
         case ${library##*/} in libkernel_sys.so | libScePosixForWebKit.so) continue ;; esac
         "$sdk/bin/llvm-nm" -D --defined-only "$library" 2>/dev/null | awk '{ print $NF }'
     done | sort -u
@@ -136,7 +141,7 @@ link() {
         -e _start -o "$work/llvm-pie.elf" -Map="$work/llvm-pie.map" "$@" \
         "$work/obj/app_crt.o" --start-group "${inputs[@]}" "${recipe_inputs[@]}" --end-group \
         "$work/stubs/libSceAgc.so" "$work/stubs/libSceAgcDriver.so" \
-        --as-needed "$sdk"/target/lib/*.so
+        --as-needed "$work/stubs/libSceCommonDialog.so" "$sdk"/target/lib/*.so
 }
 link
 
@@ -157,6 +162,7 @@ fi
 
 "$tool" link --in "$work/llvm-pie.elf" --out "$work/eboot.elf" \
     --stub-dir "$sdk/target/lib" --stub "$work/stubs/libSceAgc.so" --stub "$work/stubs/libSceAgcDriver.so" \
+    --stub "$work/stubs/libSceCommonDialog.so" \
     --module-sdk 0x02000009 --companion-sdk 0x08050001 --file-name eboot.elf
 
 title_id=$(python3 -B "$root/tools/package_homebrew.py" --title-id)
