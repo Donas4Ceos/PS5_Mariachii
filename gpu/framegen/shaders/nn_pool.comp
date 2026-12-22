@@ -1,7 +1,7 @@
 #version 450
 // PS5_FrameGen - neural method: the working-size image averaged over s x s blocks.
 //
-// Copyright (C) 2026 Mihawk
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-or-later
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D source;

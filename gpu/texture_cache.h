@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "gpu/ubo_ring.h"
@@ -45,6 +48,7 @@ struct CachedTexture {
     uint8_t* cpu_shadow_ptr = nullptr;
     size_t cpu_shadow_bytes = 0;
     int32_t sparse_idx = -1;
+    int32_t sparse_vol_idx = -1;
     uint32_t reuse_age = 0;
 };
 
@@ -96,6 +100,14 @@ public:
         staging_.FlushWritten();
         if (gpu_astc_ready_) astc_desc_buf_.FlushWritten();
     }
+    void ReapCompletedStaging() {
+        staging_.ReapCompletedChunks();
+        if (gpu_astc_ready_) astc_desc_buf_.ReapCompletedChunks();
+    }
+    void BeginStagingSubmit(uint64_t serial) {
+        staging_.SetCurrentFrame(serial);
+        if (gpu_astc_ready_) astc_desc_buf_.SetCurrentFrame(serial);
+    }
     size_t TrimIdleStaging(uint64_t completed_frame, uint64_t idle_timeout_ms = 2000ull) {
         // Keep the first 2 chunks (8 MiB) resident so sparse/large texture bursts don't pay
         // repeated synchronous vkQueueBindSparse + WaitFence round-trips on chunk 0..1.
@@ -113,12 +125,11 @@ public:
     }
     void SetFrame(uint32_t frame) {
         if (frame != cur_frame_) {
-            adaptive_stale_.OnFrameEnd(cur_frame_, frame_reuploads_, cur_frame_ <= adaptive_grace_until_frame_);
+            adaptive_stale_.OnFrameEnd(cur_frame_, ReusePressure(), cur_frame_ <= adaptive_grace_until_frame_);
         }
         cur_frame_ = frame;
-        staging_.SetCurrentFrame(frame);
-        if (gpu_astc_ready_) astc_desc_buf_.SetCurrentFrame(frame);
         frame_uploads_ = frame_evictions_ = frame_reuploads_ = 0;
+        frame_changed_ = frame_matching_ = 0;
         frame_image_failures_ = frame_unsupported_ = 0;
         frame_astc_ns_ = 0;
         frame_bc3_ns_ = 0;
@@ -167,7 +178,7 @@ public:
                 frame_evictions_, frame_reuploads_, frame_image_failures_, frame_unsupported_};
     }
     // Pure header-only adaptive off-camera stale-texture age controller governed by a 64-frame
-    // reupload moving window (guarantees steady-state frame_reuploads <= 2/frame without thrash).
+    // reupload moving window, excluding known address reuse with different content.
     struct AdaptiveStaleController {
         uint16_t hist[64]{};
         uint32_t pos = 0;
@@ -209,8 +220,8 @@ public:
     };
 
     static constexpr uint64_t kTexBootTargetFreeBytes = 6144ull * 1024 * 1024;
-    static constexpr uint64_t kTexGameplaySoftEnterBytes = 1536ull * 1024 * 1024;
-    static constexpr uint64_t kTexGameplaySoftExitBytes = 1792ull * 1024 * 1024;
+    static constexpr uint64_t kTexGameplaySoftEnterBytes = 2560ull * 1024 * 1024;
+    static constexpr uint64_t kTexGameplaySoftExitBytes = 2816ull * 1024 * 1024;
     static constexpr uint64_t kTexCreditFreeFloorBytes = 1024ull * 1024 * 1024;
     static constexpr uint32_t kTexGameplayRelaxedStaleAge = 1800u;
 
@@ -242,7 +253,7 @@ public:
         return age;
     }
     static constexpr bool KeepReused(const CachedTexture& e, uint32_t frame) {
-        return e.sparse_idx < 0 && e.reuse_age && frame - e.last_frame <= e.reuse_age;
+        return e.sparse_idx < 0 && e.sparse_vol_idx < 0 && e.reuse_age && frame - e.last_frame <= e.reuse_age;
     }
 
     // Hysteresis controller decoupling active gameplay (enter < 1536 MiB, exit > 1792 MiB)
@@ -287,7 +298,8 @@ public:
                 return slab_free_bytes > (192ull * 1024 * 1024);
             }
             const uint64_t trim_vram_floor =
-                (dm_free_bytes < 5632ull * 1024 * 1024) ? (768ull * 1024 * 1024) : (1024ull * 1024 * 1024);
+                (dm_free_bytes < (gameplay_active ? (2048ull * 1024 * 1024) : (5632ull * 1024 * 1024)))
+                    ? (768ull * 1024 * 1024) : (1024ull * 1024 * 1024);
             return vram_bytes > trim_vram_floor || slab_free_bytes > (160ull * 1024 * 1024);
         }
     };
@@ -344,6 +356,16 @@ public:
         while (count < 128u && block * count * 2u <= 2ull * 1024 * 1024) count *= 2u;
         return block * count;
     }
+    // A single image never needs the padding to a second slot. Keep the class
+    // as a reuse hint and store the actual capacity for subsequent bindings.
+    static constexpr uint64_t ImageStride(uint32_t cls, uint32_t slots, uint64_t bytes, uint64_t alignment) {
+        const uint64_t block = SlabBlockBytes(cls);
+        if (slots != 1u || !bytes || bytes >= block) return block;
+        const uint64_t granule = alignment > 65536u ? alignment : 65536u;
+        if (granule > block || (granule & (granule - 1u))) return block;
+        const uint64_t rounded = (bytes + granule - 1u) & ~(granule - 1u);
+        return rounded < block ? rounded : block;
+    }
     // Set once before guest submission. Never lower the guest's requested filtering.
     void SetTextureDetail(uint32_t mode) {
         min_anisotropy_ = mode >= 1 && mode <= 3 ? static_cast<float>(2u << mode) : 1.0f;
@@ -372,7 +394,8 @@ public:
     const CachedTexture* Find(uint64_t gpu_va, uint32_t width, uint32_t height, uint64_t view_key = 0) const;
     bool NeedsSparseRefresh(const CachedTexture* tex) const;
     bool HasPendingSparseWork() const {
-        return has_pending_sparse_ || (!sparse_arrays_.empty() && (cur_frame_ & 3u) == 0u);
+        return has_pending_sparse_ ||
+               ((!sparse_arrays_.empty() || !sparse_volumes_.empty()) && (cur_frame_ & 3u) == 0u);
     }
 
     using IsDirtyRangeFn = bool (*)(uint64_t cpu_va, uint64_t bytes, bool cur_only, void* user);
@@ -459,6 +482,16 @@ public:
                                        TextureMapping mapping = {});
 
     using TranslateSpanFn = uint64_t (*)(uint64_t gpu_va, uint64_t* out_contig, void* user);
+    static bool IsAstcTicFormat(uint32_t tic_format);
+    static bool EstimateVolumeBytes(uint32_t width, uint32_t height, uint32_t depth,
+                                    uint32_t tic_format, uint32_t comp_type, bool srgb,
+                                    uint32_t block_height_gobs, uint32_t block_depth_gobs,
+                                    uint32_t tile_width_spacing, uint32_t max_mip_level,
+                                    uint64_t* out_linear_bytes, uint64_t* out_src_bytes);
+    static bool ProbeGuestRangeMapped(uint64_t base_va, uint64_t bytes,
+                                      TranslateSpanFn translate_span, void* user);
+    static bool ProbeGuestRangeHasHole(uint64_t base_va, uint64_t bytes, uint64_t first_contig,
+                                       TranslateSpanFn translate_span, void* user);
     // Uploads or incrementally refreshes a huge sparse 2D-Array virtual texture (e.g. 8192x8192x68 ASTC/BC6H arrays).
     const CachedTexture* UploadSparseArrayFromTic(VkCommandBuffer cb, uint64_t gpu_va,
                                                   const uint8_t* fastmem_base,
@@ -471,6 +504,32 @@ public:
                                                   uint32_t res_max_mip_level,
                                                   bool* out_staging_full = nullptr,
                                                   bool maxwell_gob = false);
+    // Uploads or incrementally refreshes a native sparse 3D volume texture (VK_IMAGE_TYPE_3D with
+    // sparseResidencyImage3D, chunked 2 MiB backing pools, shared 64 KiB zero tile, and dense fallback).
+    const CachedTexture* UploadSparse3DFromTic(VkCommandBuffer cb, uint64_t gpu_va,
+                                               const uint8_t* fastmem_base,
+                                               TranslateSpanFn translate_span, void* translate_user,
+                                               uint32_t width, uint32_t height, uint32_t depth,
+                                               uint32_t tic_format, bool srgb, bool block_linear,
+                                               uint32_t block_height_gobs, uint32_t block_depth_gobs,
+                                               uint32_t swizzle_bits, uint32_t comp_type,
+                                               uint32_t max_mip_level, uint32_t min_mip_level,
+                                               uint32_t tile_width_spacing, uint32_t res_max_mip_level,
+                                               bool* out_staging_full = nullptr,
+                                               bool maxwell_gob = false,
+                                               CaptureReads* capture = nullptr);
+    struct SparseVolumeStats {
+        uint32_t volumes = 0;
+        uint32_t total_tiles = 0;
+        uint32_t bound_tiles = 0;
+        uint32_t chunk_count = 0;
+        uint64_t bound_bytes = 0;
+        uint32_t tile_w = 0;
+        uint32_t tile_h = 0;
+        uint32_t tile_d = 0;
+        uint64_t tile_bytes = 0;
+    };
+    SparseVolumeStats GetSparseVolumeStats(const CachedTexture* tex = nullptr) const;
     void RefreshPendingSparseArrays(VkCommandBuffer (*get_cb)(void* cb_user), void* cb_user,
                                     const uint8_t* fastmem_base,
                                     TranslateSpanFn translate_span, void* translate_user);
@@ -505,6 +564,9 @@ public:
 
 private:
     friend class ParallelRecorder;
+#ifdef MARIACHII_HOST_BUILD
+    friend struct TextureWorkspaceTest;
+#endif
     static constexpr size_t kReservedTextures = 3; // fallback_tex_, neutral_fog_tex_, neutral_chroma_tex_
     static constexpr size_t kMaxTextures = 16384;
     static constexpr size_t kHashBuckets = 32768; // power of 2, load factor <= 0.5
@@ -555,7 +617,20 @@ private:
         uint32_t used_blocks = 0;
         uint64_t free_mask[2]{};
         bool draining = false;
+        // Scratch for one eviction sweep. Retired and hot blocks still
+        // count toward used_blocks and prevent a fully cold classification.
+        bool recently_reused = false;
+        uint16_t cold_blocks = 0;
+        uint32_t newest_cold = 0;
     };
+    struct StaleCandidate {
+        uint32_t index;
+        uint32_t rank;
+        uint32_t last_use;
+        uint32_t group;
+    };
+    void RankStale(bool protect_reused);
+    std::vector<StaleCandidate> stale_candidates_;
     void SyncMemoryAccount() const;
     bool AllocImageMem(const VkMemoryRequirements& ireq, VkDeviceMemory* out_mem,
                        uint64_t* out_offset, int32_t* out_slab_id,
@@ -568,6 +643,10 @@ private:
     void ReturnImageMem(VkDeviceMemory mem, uint64_t mem_offset, int32_t slab_id,
                         uint64_t alloc_bytes, uint32_t mem_type);
     bool InitGpuAstc();
+    bool AllocateAstcWorkspace();
+    void FreeAstcWorkspace();
+    bool ReleaseUnusedAstcWorkspace();
+    bool ClaimAstcWorkspace();
     void ShutdownGpuAstc();
 
     struct SparseArrayState {
@@ -630,6 +709,74 @@ private:
                             bool* out_staging_full, bool required);
     void DestroySparseArrays();
     std::vector<SparseArrayState> sparse_arrays_;
+
+    struct SparseVolumeTileChunk {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        uint64_t bytes = 0;
+        uint32_t total_tiles = 0;
+        uint32_t used_tiles = 0;
+        uint64_t free_mask = 0;
+    };
+    struct SparseVolumeState {
+        uint64_t gpu_va = 0;
+        uint64_t total_src_bytes = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t depth = 0;
+        uint32_t mip_levels = 1;
+        uint32_t tail_lod = 1;
+        uint32_t tic_format = 0;
+        uint32_t comp_type = 0;
+        uint32_t block_w = 1;
+        uint32_t block_h = 1;
+        uint32_t bpb = 4;
+        VkFormat vk_fmt = VK_FORMAT_UNDEFINED;
+        bool srgb = false;
+        bool maxwell_gob = false;
+        uint32_t created_frame = 0;
+        uint32_t tile_w = 1;
+        uint32_t tile_h = 1;
+        uint32_t tile_d = 1;
+        uint64_t tile_bytes = 65536;
+        uint32_t chunk_tiles = 32;
+        uint64_t mip_tail_offset = 0;
+        uint64_t mip_tail_size = 0;
+        uint32_t mem_type = 0;
+        uint64_t bound_bytes = 0;
+        uint32_t total_tiles = 0;
+        uint32_t bound_tile_count = 0;
+        TegraMipLevelInfo mips[16]{};
+        uint32_t mip_tx[16]{};
+        uint32_t mip_ty[16]{};
+        uint32_t mip_tz[16]{};
+        uint32_t mip_tile_base[16]{};
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory zero_mem = VK_NULL_HANDLE; // non-owning ref to shared sparse_vol_zero_mems_
+        VkDeviceMemory tail_mem = VK_NULL_HANDLE;
+        uint64_t tail_mem_bytes = 0;
+        VkFence bind_fence = VK_NULL_HANDLE;
+        std::vector<SparseVolumeTileChunk> chunks;
+        std::vector<int32_t> tile_chunk;
+        std::vector<uint8_t> tile_slot;
+        std::vector<uint8_t> tile_dirty;
+        uint8_t tail_dirty = 0;
+        uint32_t last_scan_frame = UINT32_MAX;
+        bool needs_refresh = true;
+    };
+    struct SharedSparseZeroMem {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        uint64_t bytes = 0;
+        uint32_t mem_type = UINT32_MAX;
+    };
+    VkDeviceMemory EnsureSparseVolZeroMem(uint32_t mem_type, uint64_t tile_bytes);
+    void MarkSparseVolumeRangeDirty(SparseVolumeState& sv, uint64_t r0, uint64_t r1);
+    void RefreshSparseVolume(VkCommandBuffer cb, int32_t svidx, const uint8_t* fastmem_base,
+                             TranslateSpanFn translate_span, void* translate_user,
+                             bool* out_staging_full, bool required, CaptureReads* capture = nullptr);
+    void DestroySparseVolumeSlot(int32_t svidx, CachedTexture& e, uint64_t* out_freed = nullptr);
+    void DestroySparseVolumes();
+    std::vector<SparseVolumeState> sparse_volumes_;
+    std::vector<SharedSparseZeroMem> sparse_vol_zero_mems_;
     std::vector<uint32_t> dirty_pitch_slots_;
     size_t sparse_vram_bytes_ = 0;
     uint32_t frame_sparse_astc_mips_ = 0;
@@ -698,6 +845,7 @@ private:
                             uint32_t base_layer, uint32_t layer_count, bool as_bc3,
                             VkOffset3D image_offset = {});
     bool gpu_astc_ready_ = false;
+    bool astc_workspace_claimed_ = false;
     bool astc_scratch_init_ = false;
     VkImage astc_scratch_img_ = VK_NULL_HANDLE;
     VkDeviceMemory astc_scratch_mem_ = VK_NULL_HANDLE;
@@ -788,9 +936,14 @@ private:
     void* pfor_ctx_ = nullptr;
     uint32_t frame_image_failures_ = 0, frame_unsupported_ = 0;
     uint32_t frame_uploads_ = 0, frame_evictions_ = 0, frame_reuploads_ = 0;
+    uint32_t frame_changed_ = 0, frame_matching_ = 0;
+    uint32_t ReusePressure() const { return frame_reuploads_ - frame_changed_; }
     // A collision can only undercount. Require every field to match before
     // charging a fresh upload to an earlier LRU eviction.
-    struct EvictedView { uint64_t va, key; uint32_t width, height, last_use; };
+    struct EvictedView { uint64_t va, key; uint32_t width, height, last_use, tag; };
+    static_assert(sizeof(EvictedView) == 32);
+    void RememberEviction(const CachedTexture& e);
+    void LearnReuse(CachedTexture& e, size_t slot);
     std::vector<EvictedView> evicted_views_;
     uint64_t frame_astc_ns_ = 0;
     uint64_t frame_bc3_ns_ = 0;

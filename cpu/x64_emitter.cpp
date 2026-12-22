@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "x64_emitter.h"
 
 namespace mariachii::cpu {
@@ -856,6 +859,8 @@ void X64Emitter::Xorps(Xmm dst, Xmm src) { EmitRex(false, dst, 0, src); Emit8(0x
 void X64Emitter::Andps(Xmm dst, Xmm src) { EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x54); EmitModRM(3, dst, src); }
 void X64Emitter::Shufps(Xmm dst, Xmm src, uint8_t imm8) { EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xC6); EmitModRM(3, dst, src); Emit8(imm8); }
 void X64Emitter::Pshufd(Xmm dst, Xmm src, uint8_t imm8) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x70); EmitModRM(3, dst, src); Emit8(imm8); }
+void X64Emitter::Pshuflw(Xmm dst, Xmm src, uint8_t imm8) { Emit8(0xF2); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x70); EmitModRM(3, dst, src); Emit8(imm8); }
+void X64Emitter::Pshufhw(Xmm dst, Xmm src, uint8_t imm8) { Emit8(0xF3); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x70); EmitModRM(3, dst, src); Emit8(imm8); }
 void X64Emitter::Psrldq(Xmm dst, uint8_t imm8) { Emit8(0x66); EmitRex(false, 0, 0, dst); Emit8(0x0F); Emit8(0x73); EmitModRM(3, 3, dst); Emit8(imm8); }
 void X64Emitter::Punpcklbw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x60); EmitModRM(3, dst, src); }
 void X64Emitter::Punpckhbw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x68); EmitModRM(3, dst, src); }
@@ -865,6 +870,10 @@ void X64Emitter::Punpckldq(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 
 void X64Emitter::Punpckhdq(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x6A); EmitModRM(3, dst, src); }
 void X64Emitter::Punpcklqdq(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x6C); EmitModRM(3, dst, src); }
 void X64Emitter::Punpckhqdq(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x6D); EmitModRM(3, dst, src); }
+void X64Emitter::Packsswb(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x63); EmitModRM(3, dst, src); }
+void X64Emitter::Packuswb(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x67); EmitModRM(3, dst, src); }
+void X64Emitter::Packssdw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x6B); EmitModRM(3, dst, src); }
+void X64Emitter::Packusdw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x38); Emit8(0x2B); EmitModRM(3, dst, src); }
 void X64Emitter::Pmovzxbw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x38); Emit8(0x30); EmitModRM(3, dst, src); }
 void X64Emitter::Pmovzxwd(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x38); Emit8(0x33); EmitModRM(3, dst, src); }
 void X64Emitter::Pmovzxdq(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x38); Emit8(0x35); EmitModRM(3, dst, src); }
@@ -886,6 +895,15 @@ void X64Emitter::Crc32(Reg dst, Reg src, uint32_t size_bytes) {
 void X64Emitter::Palignr(Xmm dst, Xmm src, uint8_t imm8) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x3A); Emit8(0x0F); EmitModRM(3, dst, src); Emit8(imm8); }
 void X64Emitter::Pshufb(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x38); Emit8(0x00); EmitModRM(3, dst, src); }
 void X64Emitter::Paddusb(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xDC); EmitModRM(3, dst, src); }
+void X64Emitter::Paddusw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xDD); EmitModRM(3, dst, src); }
+void X64Emitter::Paddsb(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xEC); EmitModRM(3, dst, src); }
+void X64Emitter::Paddsw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xED); EmitModRM(3, dst, src); }
+void X64Emitter::Psubusb(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xD8); EmitModRM(3, dst, src); }
+void X64Emitter::Psubusw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xD9); EmitModRM(3, dst, src); }
+void X64Emitter::Psubsb(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xE8); EmitModRM(3, dst, src); }
+void X64Emitter::Psubsw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xE9); EmitModRM(3, dst, src); }
+void X64Emitter::Pavgb(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xE0); EmitModRM(3, dst, src); }
+void X64Emitter::Pavgw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xE3); EmitModRM(3, dst, src); }
 void X64Emitter::Paddb(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xFC); EmitModRM(3, dst, src); }
 void X64Emitter::Paddw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xFD); EmitModRM(3, dst, src); }
 void X64Emitter::Paddd(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xFE); EmitModRM(3, dst, src); }
@@ -917,6 +935,7 @@ void X64Emitter::Pmaxud(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, 
 void X64Emitter::Pminud(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x38); Emit8(0x3B); EmitModRM(3, dst, src); }
 void X64Emitter::Por(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xEB); EmitModRM(3, dst, src); }
 void X64Emitter::Pand(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xDB); EmitModRM(3, dst, src); }
+void X64Emitter::Pandn(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xDF); EmitModRM(3, dst, src); }
 void X64Emitter::Pxor(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xEF); EmitModRM(3, dst, src); }
 void X64Emitter::Psllw(Xmm dst, uint8_t imm8) { Emit8(0x66); EmitRex(false, 0, 0, dst); Emit8(0x0F); Emit8(0x71); EmitModRM(3, 6, dst); Emit8(imm8); }
 void X64Emitter::Pslld(Xmm dst, uint8_t imm8) { Emit8(0x66); EmitRex(false, 0, 0, dst); Emit8(0x0F); Emit8(0x72); EmitModRM(3, 6, dst); Emit8(imm8); }

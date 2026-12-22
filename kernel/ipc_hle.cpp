@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "kernel/ipc_hle.h"
 #include "kernel/cpu_trace.h"
 #include "kernel/deadline_sched.h"
@@ -15,6 +18,7 @@
 #include "platform/ps5/flip_observer.h"
 #include "platform/ps5/log.h"
 #include "loader/nup_archive.h"
+#include "loader/system_archive.h"
 #include "loader/title_language.h"
 #include "shader/lichii_sass_bridge.h"
 #include "ui/assets.h"
@@ -31,12 +35,17 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
 #include <fcntl.h>
 #include <immintrin.h>
+#include <map>
 #include <string>
+#ifdef MARIACHII_HOST_BUILD
+#include <sys/random.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -51,6 +60,52 @@ namespace mariachii::kernel {
 std::atomic<uint32_t> g_ipc_session_gen{0};
 
 namespace {
+
+void FillRandomBytes(uint8_t* dst, size_t len) {
+    if (dst == nullptr || len == 0u) return;
+#ifndef MARIACHII_HOST_BUILD
+    arc4random_buf(dst, len);
+#else
+    size_t off = 0u;
+    while (off < len) {
+        const ssize_t n = ::getrandom(dst + off, len - off, 0);
+        if (n > 0) {
+            off += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (off < len) {
+        const int fd = ::open("/dev/urandom", O_RDONLY);
+        if (fd >= 0) {
+            while (off < len) {
+                const ssize_t n = ::read(fd, dst + off, len - off);
+                if (n > 0) {
+                    off += static_cast<size_t>(n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                break;
+            }
+            ::close(fd);
+        }
+    }
+    if (off < len) {
+        uint64_t s = platform::NowNs() ^ reinterpret_cast<uintptr_t>(dst) ^ 0x9E3779B97F4A7C15ull;
+        while (off < len) {
+            s += 0x9E3779B97F4A7C15ull;
+            uint64_t z = s;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+            z = z ^ (z >> 31);
+            const size_t take = std::min<size_t>(sizeof(z), len - off);
+            std::memcpy(dst + off, &z, take);
+            off += take;
+        }
+    }
+#endif
+}
 
 // VSync schedules the host flip one tick after the guest. A zero target removes
 // this extra wait, without changing guest swap intervals, fences or vblank events.
@@ -409,6 +464,7 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
         pthread_mutexattr_destroy(&attr);
     };
     init_pi(&ipc_mtx_);
+    init_pi(&gpfifo_submit_mtx_);
     init_pi(&save_fs_mtx_);
     init_pi(&audren_mtx_);
     init_pi(&audout_mtx_);
@@ -423,6 +479,7 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     init_pi(&vdec_sessions_mtx_);
     init_pi(&vdec_wait_mtx_);
     init_pi(&vdec_img_mtx_);
+    init_pi(&host1x_sp_mtx_);
     init_pi(&pres_stat_mtx_);
     init_pi(&remap_inval_mtx_);
     init_pi(&fence_watch_mtx_);
@@ -518,6 +575,15 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
                 return self->fastmem_base_ + cpu_va;
             },
             this);
+        if (recorder_ != nullptr) {
+            stage1_->SetTryParallelFor(
+                [](uint32_t count, uint32_t max_workers,
+                   void (*body)(uint32_t, uint32_t, uint32_t, void*), void* body_user, void* pctx) -> bool {
+                    return static_cast<gpu::ParallelRecorder*>(pctx)->TryRunParallelForExact(
+                        count, max_workers, body, body_user);
+                },
+                recorder_);
+        }
     }
     std::memset(handles_, 0, sizeof(handles_));
     std::memset(handle_is_domain_, 0, sizeof(handle_is_domain_));
@@ -536,6 +602,7 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     syncpt_req_ev_.store(0, std::memory_order_relaxed);
     syncpt_notify_ev_.store(0, std::memory_order_relaxed);
     nv_ch_syncpt_.clear();
+    nv_query_events_.clear();
     nv_ch_syncpt_rr_ = 0;
     std::memset(submitted_gpu_syncpt_, 0, sizeof(submitted_gpu_syncpt_));
     std::memset(frame_max_gpu_syncpt_, 0, sizeof(frame_max_gpu_syncpt_));
@@ -546,11 +613,19 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     flushed_work_ = {};
     slot_pending_sems_[0].clear();
     slot_pending_sems_[1].clear();
+    slot_ts_start_ns_[0] = slot_ts_start_ns_[1] = 0ull;
+    slot_ts_end_ns_[0] = slot_ts_end_ns_[1] = 0ull;
+    slot_ts_total_work_[0] = slot_ts_total_work_[1] = 0u;
+    slot_total_passes_[0] = slot_total_passes_[1] = 0u;
+    slot_total_computes_[0] = slot_total_computes_[1] = 0u;
+    last_gpu_ts_end_ns_ = 0ull;
     slot_timing_seq_[0] = slot_timing_seq_[1] = 0;
     gpu_wait_armed_ns_.store(0, std::memory_order_relaxed);
     gpu_wait_mask_.store(0, std::memory_order_relaxed);
     slot_has_dma_rb_[0] = false;
     slot_has_dma_rb_[1] = false;
+    slot_cpu_rb_woken_[0].store(false, std::memory_order_relaxed);
+    slot_cpu_rb_woken_[1].store(false, std::memory_order_relaxed);
     slot_rb_sp_mask_[0] = 0u;
     slot_rb_sp_mask_[1] = 0u;
     std::memset(frame_sp_prod_mask_, 0, sizeof(frame_sp_prod_mask_));
@@ -584,6 +659,10 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     pthread_mutex_unlock(&audout_mtx_);
     nv_as_state_.clear();
     am_launchable_ev_ = 0;
+    am_disp_res_change_ev_ = 0;
+    am_sleep_lock_ev_ = 0;
+    am_susp_tick_ev_ = 0;
+    am_gpu_err_ev_ = 0;
     am_friend_invite_ev_ = 0;
     am_notif_channel_ev_ = 0;
     am_health_warning_ev_ = 0;
@@ -593,6 +672,8 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     auddev_event_handle_ = 0;
     auddev_notif_event_handle_ = 0;
     auddmg_state_ev_ = 0;
+    bt_ble_event_ = 0;
+    btm_ble_event_ = 0;
     audsmx_streams_.clear();
     audsmx_dom_to_id_.clear();
     audsmx_handle_to_id_.clear();
@@ -601,6 +682,8 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     audren_event_handle_.store(0, std::memory_order_relaxed);
     audout_event_handle_.store(0, std::memory_order_relaxed);
     audren_tick_acc_.store(0, std::memory_order_relaxed);
+    audren_started_ = false;
+    for (auto& latch : remote_pad_latches_) latch = {};
     pthread_mutex_lock(&vdec_sessions_mtx_);
     vdec_sessions_.clear();
     vdec_next_syncpt_rr_ = 0;
@@ -640,8 +723,36 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     nv_ch_user_data_.clear();
     aoc_changed_ev_ = 0;
     aoc_purchased_ev_ = 0;
-    nv_nvdec_pin_next_ = 0x10000000u;
-    nv_nvdec_pins_.clear();
+    nv_fd_host1x_ch_.clear();
+    nv_fd_host1x_sp_.clear();
+    host1x_next_sp_ = 30u;
+    std::memset(host1x_submitted_syncpt_, 0, sizeof(host1x_submitted_syncpt_));
+    pending_host1x_cpu_invals_.clear();
+    {
+        video::Host1xCallbacks h1x_cbs{};
+        h1x_cbs.on_inc_syncpt = [](uint32_t sp_id, uint32_t delta, void* user) {
+            auto* self = static_cast<IpcHle*>(user);
+            if (!self || delta == 0u) return;
+            const uint32_t slot = sp_id % kMaxSyncpoints;
+            const uint32_t new_val = __atomic_add_fetch(&self->syncpoints_[slot], delta, __ATOMIC_RELEASE);
+            self->MirrorSyncptValue(slot, new_val);
+            pthread_mutex_lock(&self->host1x_sp_mtx_);
+            pthread_cond_broadcast(&self->host1x_sp_cv_);
+            pthread_mutex_unlock(&self->host1x_sp_mtx_);
+        };
+        h1x_cbs.on_guest_write = [](uint64_t dst_cpu_va, size_t bytes_written, void* user) {
+            auto* self = static_cast<IpcHle*>(user);
+            if (!self || bytes_written == 0u) return;
+            cpu::MarkGuestDirtyPages(self->ActiveDirtyPages(), dst_cpu_va, bytes_written);
+            pthread_mutex_lock(&self->remap_inval_mtx_);
+            if (self->pending_host1x_cpu_invals_.size() < 1024u) {
+                self->pending_host1x_cpu_invals_.push_back({dst_cpu_va, static_cast<uint64_t>(bytes_written)});
+            }
+            pthread_mutex_unlock(&self->remap_inval_mtx_);
+        };
+        h1x_cbs.user = this;
+        host1x_video_.Init(fastmem_base_, h1x_cbs);
+    }
     mm_sessions_.clear();
     mm_next_request_id_ = 1u;
     handle_high_water_warned_ = false;
@@ -655,6 +766,13 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     gpu_map_node_used_ = 0;
     gpu_big_map_count_.store(0, std::memory_order_relaxed);
     gpu_map_index_overflow_.store(false, std::memory_order_relaxed);
+    gpu_map_next_compact_ = kMaxGpuMaps - 64u;
+    std::fill_n(generic_stub_stats_, std::size(generic_stub_stats_), GenericStubStat{});
+    for (size_t i = 0; i < kVi2CmdStatsCap; ++i) vi2_cmd_counts_[i].store(0u, std::memory_order_relaxed);
+    vi2_cmd_other_count_.store(0u, std::memory_order_relaxed);
+    vi2_log_107_ = 0;
+    vi2_log_301_ = 0;
+    vi2_log_354_ = 0;
     gpu_reg_count_ = 0;
     gpu_map_count_.store(0, std::memory_order_relaxed);
     gpu_only_region_count_.store(0, std::memory_order_relaxed);
@@ -672,9 +790,10 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
         [](uint32_t stereo_frames, void* u) {
             auto* self = static_cast<IpcHle*>(u);
             if (!self->signal_event_fn_) return;
-            // Maintain a 15-25 ms (720-1200 frame) ring cushion so 240-frame audren ticks
-            // cleanly feed 256-frame PS5 sceAudioOutOutput grains with zero underruns.
-            if (self->audio_out_.BufferedFrames() < 1200u) {
+            // Maintain a 15-25 ms (720-1200 frame) ring cushion on audren's dedicated channel so
+            // 240-frame audren ticks cleanly feed 256-frame PS5 sceAudioOutOutput grains
+            // independently of any concurrent audout:u stream.
+            if (self->audio_out_.AuxBufferedFrames() < 1200u) {
                 const uint32_t aev = self->audren_event_handle_.load(std::memory_order_acquire);
                 if (aev != 0u) self->signal_event_fn_(self->signal_event_ctx_, aev);
             }
@@ -770,15 +889,25 @@ void IpcHle::InitVdecEngine(VdecSession* sess) {
             __atomic_store_n(&self->syncpoints_[sp], completed_sp, __ATOMIC_RELEASE);
             self->MirrorSyncptValue(sp, completed_sp);
             self->vdec_total_completed_.fetch_add(1u, std::memory_order_relaxed);
-            uint32_t wake_ev = 0;
+            uint32_t wake_evs[32]{};
+            uint32_t wake_cnt = 0u;
             pthread_mutex_lock(&self->vdec_wait_mtx_);
-            if (s->wait_slot >= 0 && completed_sp >= s->wait_val) {
-                wake_ev = self->nx2_syncpt_events_[s->wait_slot & 31u];
-                s->wait_slot = -1;
+            for (uint32_t wi = 0u; wi < 32u; ++wi) {
+                if (s->waiters[wi].active && completed_sp >= s->waiters[wi].val) {
+                    const uint32_t wev = s->waiters[wi].ev
+                                             ? s->waiters[wi].ev
+                                             : self->nx2_syncpt_events_[wi];
+                    s->waiters[wi].active = false;
+                    s->waiters[wi].val = 0u;
+                    s->waiters[wi].ev = 0u;
+                    if (wev != 0u) wake_evs[wake_cnt++] = wev;
+                }
             }
             pthread_mutex_unlock(&self->vdec_wait_mtx_);
             if (self->signal_event_fn_) {
-                if (wake_ev != 0u) self->signal_event_fn_(self->signal_event_ctx_, wake_ev);
+                for (uint32_t wi = 0u; wi < wake_cnt; ++wi) {
+                    self->signal_event_fn_(self->signal_event_ctx_, wake_evs[wi]);
+                }
                 if (signal_input_ready) {
                     pthread_mutex_lock(&s->ready_mtx);
                     const uint32_t vev = s->event_handle.load(std::memory_order_acquire);
@@ -924,10 +1053,14 @@ void IpcHle::SignalStop() {
     fence_watch_stop_ = true;
     pthread_cond_broadcast(&fence_watch_cv_);
     pthread_mutex_unlock(&fence_watch_mtx_);
+    pthread_mutex_lock(&host1x_sp_mtx_);
+    pthread_cond_broadcast(&host1x_sp_cv_);
+    pthread_mutex_unlock(&host1x_sp_mtx_);
 }
 
 void IpcHle::Shutdown() {
     SignalStop();
+    keyboard_.Reset();
     if (gpu_thread_started_) {
         pthread_join(gpu_thread_, nullptr);
         gpu_thread_started_ = false;
@@ -958,6 +1091,9 @@ void IpcHle::Shutdown() {
             if (kv.second) kv.second->engine.Shutdown();
         }
     }
+    host1x_video_.Shutdown();
+    nv_fd_host1x_ch_.clear();
+    nv_fd_host1x_sp_.clear();
     audio_out_.Shutdown();
     pthread_mutex_lock(&audsmx_mtx_);
     audsmx_streams_.clear();
@@ -985,6 +1121,8 @@ void IpcHle::Shutdown() {
     nv_as_state_.clear();
     nv_nvmap_handles_.clear();
     nv_as_mappings_.clear();
+    bt_ble_event_ = 0;
+    btm_ble_event_ = 0;
     vi_vsync_ev_.store(0u, std::memory_order_release);
 }
 
@@ -1060,23 +1198,41 @@ void IpcHle::InitDualSense() {
     pthread_mutex_unlock(&hid_mtx_);
 }
 
+bool IpcHle::CaptureKeyboardInput(const PadSample& sample, uint32_t player, uint64_t now) {
+    if (!keyboard_.HasFocus()) return false;
+    auto input = sample;
+#ifndef MARIACHII_PUBLIC_BUILD
+    // Remote pads send guest bits. Recover the same physical input the
+    // active profile would use before applying the keyboard shortcuts.
+    if (dbg_state_) {
+        const auto& remote = dbg_state_->remote_pads[player];
+        if (now < remote.until_ns.load(std::memory_order_acquire)) {
+            const auto buttons = remote.btns.load(std::memory_order_relaxed);
+            for (unsigned i = 0; i < button_map_.target.size(); ++i)
+                if (buttons & (1ull << ui::PadMap::guest_bits[button_map_.target[i]]))
+                    input.buttons |= ui::PadMap::masks[i];
+            const int32_t rx = remote.rx.load(std::memory_order_relaxed);
+            if (rx) input.right_x = rx < 0 ? 0 : 255;
+        }
+    }
+#else
+    (void)player;
+#endif
+    return keyboard_.Capture(input, now);
+}
+
 uint32_t IpcHle::PollDualSenseButtons() {
     pthread_mutex_lock(&hid_mtx_);
     pads_.Refresh(platform::NowNs());
     PadSample samples[platform::kMaxControllers];
     bool conn[platform::kMaxControllers];
     pads_.ReadAll(samples, conn);
-    uint32_t btns = 0u;
-    if (conn[0]) {
-        btns = samples[0].buttons;
-    } else {
-        for (uint32_t i = 1u; i < platform::kMaxControllers; ++i) {
-            if (conn[i]) {
-                btns = samples[i].buttons;
-                break;
-            }
-        }
-    }
+    unsigned player = 0;
+    while (player + 1 < platform::kMaxControllers && !conn[player]) ++player;
+    if (!conn[player]) player = 0;
+    const bool typing = keyboard_.HasFocus() &&
+                        CaptureKeyboardInput(samples[player], player, platform::NowNs());
+    const uint32_t btns = typing ? 0 : samples[player].buttons;
     pthread_mutex_unlock(&hid_mtx_);
     return btns;
 }
@@ -1123,14 +1279,17 @@ void IpcHle::UpdateHidSharedMemory(uint64_t guest_va) {
         }
     }
 
-    const PadSample& pad = pad_samples[0];
-    const uint32_t b = pad.buttons;
-
     // Check configurable Quit-to-Main-Menu shortcut first (default: Touchpad + L1)
-    if (CheckQuitHotkey(b)) {
+    if (CheckQuitHotkey(pad_samples[0].buttons)) {
         pthread_mutex_unlock(&hid_mtx_);
         return;
     }
+    const unsigned keyboard_player = pad_conn_mask ? static_cast<unsigned>(__builtin_ctz(pad_conn_mask)) : 0;
+    const bool typing = keyboard_.HasFocus() &&
+                        CaptureKeyboardInput(pad_samples[keyboard_player], keyboard_player, monotonic_now_ns);
+    if (typing) pad_samples[keyboard_player] = platform::NeutralPadSample();
+    const PadSample& pad = pad_samples[0];
+    const uint32_t b = pad.buttons;
 
 #ifndef MARIACHII_HOST_BUILD
     // Live in-game Performance Overlay mode cycle hotkey (debounced rising edge)
@@ -1359,26 +1518,50 @@ void IpcHle::UpdateHidSharedMemory(uint64_t guest_va) {
         }
     }
     if (dbg_state_ != nullptr) {
+        constexpr uint64_t kRemotePadMinPresents = 2ull;
+        constexpr uint64_t kRemotePadMaxHoldNs = 2'500'000'000ull;
+        const uint64_t cur_present = __atomic_load_n(&present_count_, __ATOMIC_RELAXED);
         for (uint32_t i = 0u; i < platform::kMaxControllers; ++i) {
             auto& rp = dbg_state_->remote_pads[i];
+            auto& latch = remote_pad_latches_[i];
             const uint64_t until_ns = rp.until_ns.load(std::memory_order_acquire);
-            if (until_ns != 0ull) {
-                if (monotonic_now_ns < until_ns) {
+            if (until_ns == 0ull) {
+                latch.active = false;
+                latch.last_until_ns = 0ull;
+            } else if (until_ns != latch.last_until_ns) {
+                latch.last_until_ns = until_ns;
+                latch.until_ns = until_ns;
+                latch.start_present = cur_present;
+                latch.max_until_ns = monotonic_now_ns + kRemotePadMaxHoldNs;
+                latch.btns = rp.btns.load(std::memory_order_relaxed);
+                latch.lx = rp.lx.load(std::memory_order_relaxed);
+                latch.ly = rp.ly.load(std::memory_order_relaxed);
+                latch.rx = rp.rx.load(std::memory_order_relaxed);
+                latch.ry = rp.ry.load(std::memory_order_relaxed);
+                latch.active = true;
+            }
+            if (latch.active) {
+                const bool time_ok = (monotonic_now_ns < latch.until_ns);
+                const bool presents_ok = ((cur_present - latch.start_present) < kRemotePadMinPresents);
+                const bool safety_ok = (monotonic_now_ns < latch.max_until_ns);
+                if (safety_ok && (time_ok || presents_ok)) {
                     p_remote_active[i] = true;
-                    p_nx_btn[i] |= rp.btns.load(std::memory_order_relaxed);
-                    const int32_t rlx = rp.lx.load(std::memory_order_relaxed);
-                    const int32_t rly = rp.ly.load(std::memory_order_relaxed);
-                    const int32_t rrx = rp.rx.load(std::memory_order_relaxed);
-                    const int32_t rry = rp.ry.load(std::memory_order_relaxed);
-                    if (rlx != 0) p_lx[i] = rlx;
-                    if (rly != 0) p_ly[i] = rly;
-                    if (rrx != 0) p_rx[i] = rrx;
-                    if (rry != 0) p_ry[i] = rry;
+                    p_nx_btn[i] |= latch.btns;
+                    if (latch.lx != 0) p_lx[i] = latch.lx;
+                    if (latch.ly != 0) p_ly[i] = latch.ly;
+                    if (latch.rx != 0) p_rx[i] = latch.rx;
+                    if (latch.ry != 0) p_ry[i] = latch.ry;
                 } else {
-                    rp.until_ns.store(0ull, std::memory_order_release);
+                    uint64_t expected_until = latch.last_until_ns;
+                    (void)rp.until_ns.compare_exchange_strong(expected_until, 0ull, std::memory_order_acq_rel);
+                    latch.active = false;
                 }
             }
         }
+    }
+    if (typing) {
+        p_nx_btn[keyboard_player] = 0;
+        p_lx[keyboard_player] = p_ly[keyboard_player] = p_rx[keyboard_player] = p_ry[keyboard_player] = 0;
     }
     nx_btn = p_nx_btn[0];
     lx = p_lx[0];
@@ -1939,45 +2122,57 @@ const loader::VirtualRomFs* IpcHle::GetOrMountDataRomFs(uint64_t data_id) {
     if (data_id == program_id_ && vromfs_ != nullptr && vromfs_->IsMounted()) {
         return vromfs_;
     }
-    if (nup_ == nullptr || !nup_->IsOpen()) return nullptr;
-    auto collect_layers = [&](uint64_t target_tid) -> std::vector<uint32_t> {
-        uint32_t best_base_dir = loader::NupArchive::kNoDir;
-        uint32_t best_base_ver = 0;
-        uint32_t best_upd_dir = loader::NupArchive::kNoDir;
-        uint32_t best_upd_ver = 0;
-        for (const auto& p : nup_->Packages()) {
-            if (p.title_id != target_tid || p.romfs_dir == loader::NupArchive::kNoDir) continue;
-            if (p.kind == loader::NupArchive::kPkgUpdate) {
-                if (best_upd_dir == loader::NupArchive::kNoDir || p.version >= best_upd_ver) {
-                    best_upd_dir = p.romfs_dir;
-                    best_upd_ver = p.version;
-                }
-            } else {
-                if (best_base_dir == loader::NupArchive::kNoDir || p.version >= best_base_ver) {
-                    best_base_dir = p.romfs_dir;
-                    best_base_ver = p.version;
+    if (nup_ != nullptr && nup_->IsOpen()) {
+        auto collect_layers = [&](uint64_t target_tid) -> std::vector<uint32_t> {
+            uint32_t best_base_dir = loader::NupArchive::kNoDir;
+            uint32_t best_base_ver = 0;
+            uint32_t best_upd_dir = loader::NupArchive::kNoDir;
+            uint32_t best_upd_ver = 0;
+            for (const auto& p : nup_->Packages()) {
+                if (p.title_id != target_tid || p.romfs_dir == loader::NupArchive::kNoDir) continue;
+                if (p.kind == loader::NupArchive::kPkgUpdate) {
+                    if (best_upd_dir == loader::NupArchive::kNoDir || p.version >= best_upd_ver) {
+                        best_upd_dir = p.romfs_dir;
+                        best_upd_ver = p.version;
+                    }
+                } else {
+                    if (best_base_dir == loader::NupArchive::kNoDir || p.version >= best_base_ver) {
+                        best_base_dir = p.romfs_dir;
+                        best_base_ver = p.version;
+                    }
                 }
             }
+            std::vector<uint32_t> layers;
+            if (best_base_dir != loader::NupArchive::kNoDir) layers.push_back(best_base_dir);
+            if (best_upd_dir != loader::NupArchive::kNoDir) layers.push_back(best_upd_dir);
+            return layers;
+        };
+        std::vector<uint32_t> layers = collect_layers(data_id);
+        if (layers.empty() && ((data_id >> 56) & 0xFFu) == 0x04u) {
+            const uint64_t sw1_id = (data_id & 0x00FFFFFFFFFFFFFFull) | 0x0100000000000000ull;
+            layers = collect_layers(sw1_id);
         }
-        std::vector<uint32_t> layers;
-        if (best_base_dir != loader::NupArchive::kNoDir) layers.push_back(best_base_dir);
-        if (best_upd_dir != loader::NupArchive::kNoDir) layers.push_back(best_upd_dir);
-        return layers;
-    };
-    std::vector<uint32_t> layers = collect_layers(data_id);
-    if (layers.empty() && ((data_id >> 56) & 0xFFu) == 0x04u) {
-        const uint64_t sw1_id = (data_id & 0x00FFFFFFFFFFFFFFull) | 0x0100000000000000ull;
-        layers = collect_layers(sw1_id);
+        if (!layers.empty()) {
+            auto fs = std::make_unique<loader::VirtualRomFs>();
+            if (fs->MountNupLayers(nup_, layers)) {
+                const loader::VirtualRomFs* ptr = fs.get();
+                platform::Log("fsp: mounted data storage %016llX (%zu layers, %zu files, %.1f MiB)",
+                              static_cast<unsigned long long>(data_id), layers.size(), ptr->FileCount(),
+                              static_cast<double>(ptr->TotalSize()) / (1024.0 * 1024.0));
+                mounted_data_romfs_.emplace(data_id, std::move(fs));
+                return ptr;
+            }
+        }
     }
-    if (layers.empty()) return nullptr;
-    auto fs = std::make_unique<loader::VirtualRomFs>();
-    if (!fs->MountNupLayers(nup_, layers)) return nullptr;
-    const loader::VirtualRomFs* ptr = fs.get();
-    platform::Log("fsp: mounted data storage %016llX (%zu layers, %zu files, %.1f MiB)",
-                  static_cast<unsigned long long>(data_id), layers.size(), ptr->FileCount(),
-                  static_cast<double>(ptr->TotalSize()) / (1024.0 * 1024.0));
-    mounted_data_romfs_.emplace(data_id, std::move(fs));
-    return ptr;
+    if (auto synth = loader::SynthesizeSystemArchive(data_id)) {
+        const loader::VirtualRomFs* ptr = synth.get();
+        platform::Log("fsp: mounted synthetic system data %016llX (%zu files, %llu bytes)",
+                      static_cast<unsigned long long>(data_id), ptr->FileCount(),
+                      static_cast<unsigned long long>(ptr->TotalSize()));
+        mounted_data_romfs_.emplace(data_id, std::move(synth));
+        return ptr;
+    }
+    return nullptr;
 }
 
 const loader::VirtualRomFs* IpcHle::GetOrMountProgramIndexRomFs(uint8_t program_index) {
@@ -2029,18 +2224,22 @@ void IpcHle::SubmitPresentLocked(uint64_t pres_rt_va, uint32_t swap_interval, ui
         last_guest_cpu_ns_.store(t_pe - prev_ex, std::memory_order_relaxed);
     }
     last_pres_enter_ns_.store(t_pe, std::memory_order_relaxed);
+    pthread_mutex_lock(&gpfifo_submit_mtx_);
     pthread_mutex_lock(&gpu_mtx_);
     while (!gpu_stop_ &&
            (gpu_present_submitted_ >= gpu_present_done_ + 1u ||
             gpu_drain_waiters_.load(std::memory_order_acquire) != 0u)) {
+        pthread_mutex_unlock(&gpfifo_submit_mtx_);
         pthread_mutex_unlock(&ipc_mtx_);
         pthread_cond_wait(&gpu_done_cv_, &gpu_mtx_);
         pthread_mutex_unlock(&gpu_mtx_);
         pthread_mutex_lock(&ipc_mtx_);
+        pthread_mutex_lock(&gpfifo_submit_mtx_);
         pthread_mutex_lock(&gpu_mtx_);
     }
     if (gpu_stop_) {
         pthread_mutex_unlock(&gpu_mtx_);
+        pthread_mutex_unlock(&gpfifo_submit_mtx_);
         return;
     }
     if (swap_interval < 1u) swap_interval = 1u;
@@ -2092,6 +2291,7 @@ void IpcHle::SubmitPresentLocked(uint64_t pres_rt_va, uint32_t swap_interval, ui
     }
     gpu_queue_.push_back(std::move(item));
     pthread_cond_signal(&gpu_cv_);
+    pthread_mutex_unlock(&gpfifo_submit_mtx_);
     pthread_mutex_unlock(&ipc_mtx_);
     const uint32_t async_mode = (dbg_state_ != nullptr)
                                     ? dbg_state_->flag_async_present.load(std::memory_order_relaxed)
@@ -2235,6 +2435,16 @@ uint64_t IpcHle::CloseHandle(uint32_t handle) {
         }
         pthread_mutex_unlock(&audsmx_mtx_);
     }
+    if (handles_[handle - 0x10000u] == ServiceKind::AudRen &&
+        std::strcmp(handle_name_[handle - 0x10000u], "audren:s") == 0) {
+        audren_started_ = false;
+        const uint32_t old_ev = audren_event_handle_.exchange(0u, std::memory_order_acq_rel);
+        if (old_ev != 0u && clear_event_fn_) clear_event_fn_(signal_event_ctx_, old_ev);
+        pthread_mutex_lock(&audren_mtx_);
+        audren_mixer_.SetStarted(false);
+        audio_out_.ClearAux();
+        pthread_mutex_unlock(&audren_mtx_);
+    }
     if (handles_[handle - 0x10000u] == ServiceKind::Nx2Video) {
         std::shared_ptr<VdecSession> dead;
         pthread_mutex_lock(&vdec_sessions_mtx_);
@@ -2251,6 +2461,14 @@ uint64_t IpcHle::CloseHandle(uint32_t handle) {
             if (vev != 0u && clear_event_fn_) clear_event_fn_(signal_event_ctx_, vev);
             pthread_mutex_unlock(&dead->ready_mtx);
             dead->engine.Shutdown();
+        }
+    }
+    if (handles_[handle - 0x10000u] == ServiceKind::GenericStub &&
+        std::strcmp(handle_name_[handle - 0x10000u], "nifm:req") == 0) {
+        if (auto it = nifm_requests_.find(handle); it != nifm_requests_.end()) {
+            FreeEventHandle(it->second.ev0);
+            FreeEventHandle(it->second.ev1);
+            nifm_requests_.erase(it);
         }
     }
     handles_[handle - 0x10000u] = ServiceKind::None;
@@ -2543,6 +2761,12 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 const auto l = calc_native_img_layout(tipc_args, count);
                 const uint64_t sz = (l.size > 0ull ? l.size : 0x400000ull) * static_cast<uint64_t>(count);
                 const uint64_t align = l.align;
+                static uint32_t s_gsv_calc_logs = 0u;
+                if (++s_gsv_calc_logs <= 16u) {
+                    platform::Log("ipc: nx2:gsv %u calc_pool count=%u dims=0x%x fmt=0x%x -> sz=0x%llx align=0x%llx",
+                                  tipc_cmd, count, tipc_args[2], tipc_args[1],
+                                  static_cast<unsigned long long>(sz), static_cast<unsigned long long>(align));
+                }
                 const uint32_t out[4] = {static_cast<uint32_t>(sz), static_cast<uint32_t>(sz >> 32),
                                          static_cast<uint32_t>(align), static_cast<uint32_t>(align >> 32)};
                 WriteTipcResponse(tls, msg_type, 0, 0, out, 4);
@@ -2554,6 +2778,11 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 pthread_mutex_lock(&vdec_img_mtx_);
                 native_mems_.push_back({id, 0ull, sz, 0u, 0ull, false});
                 pthread_mutex_unlock(&vdec_img_mtx_);
+                static uint32_t s_gsv_cmem_logs = 0u;
+                if (++s_gsv_cmem_logs <= 16u) {
+                    platform::Log("ipc: nx2:gsv 111 CreateNativeMemory mode=%u sz=0x%llx -> id=%u",
+                                  tipc_args[0], static_cast<unsigned long long>(sz), id);
+                }
                 WriteTipcResponse(tls, msg_type, 0, 0, &id, 1);
                 return kResultSuccess;
             }
@@ -2750,7 +2979,8 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                                       static_cast<unsigned long long>(map_size));
                     }
                 }
-                if (!found) { // 429 / 1211 images (chat camera pools)
+                if (!found) { // 429 / 1211 images (native image pools)
+                    pthread_mutex_lock(&vdec_img_mtx_);
                     for (const auto& img : native_imgs_) {
                         if (img.id == id) {
                             uint64_t addr = 0;
@@ -2761,12 +2991,27 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                             }
                             const auto nl = calc_native_img_layout(img.pref, 1u);
                             fill_desc(addr, img.offset, nl.size > 0 ? nl.size : img.size, img.pref[2]);
+                            // Non-decoder native images return image_offset in words[2..3], desc[8]=1, desc[10]=0.
+                            words[2] = static_cast<uint32_t>(img.offset);
+                            words[3] = static_cast<uint32_t>(img.offset >> 32);
                             words[4 + 1] = img.pref[1];
                             words[4 + 4] = nl.bh_log2;
                             words[4 + 5] = static_cast<uint32_t>(nl.pitch / 64ull);
+                            words[4 + 8] = 1u;
+                            words[4 + 10] = 0u;
+                            static uint32_t s_gsv_nimg_logs = 0u;
+                            if (++s_gsv_nimg_logs <= 16u) {
+                                platform::Log("ipc: nx2:gsv %u native_img id=%u mem=%u addr=0x%llx off=0x%llx sz=0x%llx dims=0x%x bh=%u pitch64=%u",
+                                              tipc_cmd, id, img.mem_id,
+                                              static_cast<unsigned long long>(addr),
+                                              static_cast<unsigned long long>(img.offset),
+                                              static_cast<unsigned long long>(nl.size > 0 ? nl.size : img.size),
+                                              img.pref[2], nl.bh_log2, static_cast<uint32_t>(nl.pitch / 64ull));
+                            }
                             break;
                         }
                     }
+                    pthread_mutex_unlock(&vdec_img_mtx_);
                 }
                 WriteTipcResponse(tls, msg_type, 0, 0, words, 37);
                 return kResultSuccess;
@@ -2864,6 +3109,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 const uint64_t img_sz = calc_native_img_size(tipc_args);
                 const uint32_t id = next_nvmap_handle_;
                 next_nvmap_handle_ += count;
+                pthread_mutex_lock(&vdec_img_mtx_);
                 for (uint32_t i = 0; i < count; ++i) {
                     NativeImgEntry e{};
                     e.id = id + i;
@@ -2873,6 +3119,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     std::memcpy(e.pref, tipc_args, sizeof(e.pref));
                     native_imgs_.push_back(e);
                 }
+                pthread_mutex_unlock(&vdec_img_mtx_);
                 platform::Log("ipc: [TIPC] nx2:gsv %u native images %u..%u dims=0x%x size=0x%llx mem=%u",
                               tipc_cmd, id, id + count - 1u, tipc_args[2], static_cast<unsigned long long>(img_sz), mem_id);
                 WriteTipcResponse(tls, msg_type, 0, 0, &id, 1);
@@ -2909,7 +3156,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     if (old_ev != 0u && clear_event_fn_) clear_event_fn_(signal_event_ctx_, old_ev);
                     pthread_mutex_unlock(&sess->ready_mtx);
                     pthread_mutex_lock(&vdec_wait_mtx_);
-                    sess->wait_slot = -1;
+                    std::fill(std::begin(sess->waiters), std::end(sess->waiters), VdecSession::VdecWaiter{});
                     pthread_mutex_unlock(&vdec_wait_mtx_);
                     const uint32_t cur_sp = __atomic_load_n(&syncpoints_[sp], __ATOMIC_ACQUIRE);
                     sess->engine.ResetSession(cur_sp);
@@ -2988,7 +3235,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 if (old_ev != 0u && clear_event_fn_) clear_event_fn_(signal_event_ctx_, old_ev);
                 pthread_mutex_unlock(&sess->ready_mtx);
                 pthread_mutex_lock(&vdec_wait_mtx_);
-                sess->wait_slot = -1;
+                std::fill(std::begin(sess->waiters), std::end(sess->waiters), VdecSession::VdecWaiter{});
                 pthread_mutex_unlock(&vdec_wait_mtx_);
                 const uint32_t cur_sp = __atomic_load_n(&syncpoints_[sp], __ATOMIC_ACQUIRE);
                 sess->engine.Configure(codec, tipc_args[0], tipc_args[1], cur_sp, cfg_ptr, cfg_sz);
@@ -3134,8 +3381,10 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 pthread_mutex_lock(&vdec_sessions_mtx_);
                 pthread_mutex_lock(&vdec_wait_mtx_);
                 for (const auto& kv : vdec_sessions_) {
-                    if (kv.second && kv.second->wait_slot == static_cast<int32_t>(widx_clr)) {
-                        kv.second->wait_slot = -1;
+                    if (kv.second) {
+                        kv.second->waiters[widx_clr].active = false;
+                        kv.second->waiters[widx_clr].val = 0u;
+                        kv.second->waiters[widx_clr].ev = 0u;
                     }
                 }
                 pthread_mutex_unlock(&vdec_wait_mtx_);
@@ -3164,8 +3413,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     const uint32_t cur_v = __atomic_load_n(&syncpoints_[sp], __ATOMIC_ACQUIRE);
                     const bool reached = (cur_v >= target) || !vsess;
                     if (!reached) {
-                        vsess->wait_slot = static_cast<int32_t>(slot_id & 31u);
-                        vsess->wait_val = target;
+                        vsess->waiters[slot_id & 31u] = {true, target, ev};
                     }
                     pthread_mutex_unlock(&vdec_wait_mtx_);
                     if (!reached && vsess) {
@@ -3234,8 +3482,10 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 pthread_mutex_lock(&vdec_sessions_mtx_);
                 pthread_mutex_lock(&vdec_wait_mtx_);
                 for (const auto& kv : vdec_sessions_) {
-                    if (kv.second && kv.second->wait_slot == static_cast<int32_t>(widx)) {
-                        kv.second->wait_slot = -1;
+                    if (kv.second) {
+                        kv.second->waiters[widx].active = false;
+                        kv.second->waiters[widx].val = 0u;
+                        kv.second->waiters[widx].ev = 0u;
                     }
                 }
                 pthread_mutex_unlock(&vdec_wait_mtx_);
@@ -3541,9 +3791,20 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             return kResultSuccess;
         }
         if (svc == ServiceKind::Nx2Vi2) {
-            if (tipc_cmd != 21 && tipc_cmd != 53 && tipc_cmd != 103 && tipc_cmd != 104 && tipc_cmd != 105 && tipc_cmd != 106 && tipc_cmd != 107 &&
-                tipc_cmd != 212 && tipc_cmd != 228 && tipc_cmd != 229 &&
-                tipc_cmd != 301 && tipc_cmd != 354) {
+            if (tipc_cmd < kVi2CmdStatsCap) {
+                vi2_cmd_counts_[tipc_cmd].fetch_add(1u, std::memory_order_relaxed);
+            } else {
+                vi2_cmd_other_count_.fetch_add(1u, std::memory_order_relaxed);
+            }
+            const bool is_always_quiet_vi2 =
+                (tipc_cmd == 21 || tipc_cmd == 53 || tipc_cmd == 103 || tipc_cmd == 104 ||
+                 tipc_cmd == 105 || tipc_cmd == 106 || tipc_cmd == 212 ||
+                 tipc_cmd == 228 || tipc_cmd == 229);
+            bool log_vi2 = !is_always_quiet_vi2;
+            if (tipc_cmd == 107) log_vi2 = (vi2_log_107_++ < 16u);
+            else if (tipc_cmd == 301) log_vi2 = (vi2_log_301_++ < 16u);
+            else if (tipc_cmd == 354) log_vi2 = (vi2_log_354_++ < 16u);
+            if (log_vi2) {
                 platform::Log("ipc: [TIPC] svc=nx2:vi2(0x%x) cmd=%u args=[0x%x 0x%x]",
                               session_handle, tipc_cmd, tipc_args[0], tipc_args[1]);
             }
@@ -3740,18 +4001,22 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     // Wait for previous present without holding ipc_mtx_ so audio/HID/RomFS/vsync never stall,
                     // then enqueue PresentClientBuffer under ipc_mtx_ -> gpu_mtx_ so no SubmitGpfifo from
                     // another thread can slip ahead of this frame's present (F7).
+                    pthread_mutex_lock(&gpfifo_submit_mtx_);
                     pthread_mutex_lock(&gpu_mtx_);
                     while (!gpu_stop_ &&
                            (gpu_present_submitted_ >= gpu_present_done_ + 1u ||
                             gpu_drain_waiters_.load(std::memory_order_acquire) != 0u)) {
+                        pthread_mutex_unlock(&gpfifo_submit_mtx_);
                         pthread_mutex_unlock(&ipc_mtx_);
                         pthread_cond_wait(&gpu_done_cv_, &gpu_mtx_);
                         pthread_mutex_unlock(&gpu_mtx_);
                         pthread_mutex_lock(&ipc_mtx_);
+                        pthread_mutex_lock(&gpfifo_submit_mtx_);
                         pthread_mutex_lock(&gpu_mtx_);
                     }
                     if (gpu_stop_) {
                         pthread_mutex_unlock(&gpu_mtx_);
+                        pthread_mutex_unlock(&gpfifo_submit_mtx_);
                         const uint32_t rel_val = static_cast<uint32_t>(present_count_);
                         const bool emit_dep = g_ounce_tipc_move_handles.load(std::memory_order_relaxed);
                         const uint32_t sp = emit_dep ? kOunceVi2ReleaseSyncpt : kVi2ReleaseSyncpt;
@@ -3833,6 +4098,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     }
                     gpu_queue_.push_back(std::move(item));
                     pthread_cond_signal(&gpu_cv_);
+                    pthread_mutex_unlock(&gpfifo_submit_mtx_);
                     pthread_mutex_unlock(&ipc_mtx_);
                     const uint32_t async_mode = (dbg_state_ != nullptr)
                                                     ? dbg_state_->flag_async_present.load(std::memory_order_relaxed)
@@ -4136,6 +4402,20 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 WriteTipcResponse(tls, msg_type, 0, 0, nullptr, 0, ev);
                 return kResultSuccess;
             }
+            if (tipc_cmd == 103) { // OpenVirtualDisplay -> empty ResultSuccess
+                WriteTipcResponse(tls, msg_type, 0, 0, nullptr, 0);
+                return kResultSuccess;
+            }
+#ifndef MARIACHII_PUBLIC_BUILD
+            const uint32_t num_move_handles = ((tls[1] >> 31) & 1u) ? ((tls[2] >> 5) & 0xFu) : 0u;
+            platform::Log("ipc: [TIPC] svc=%s(0x%x) cmd=%u msg_type=%u tls1=0x%08x args=[0x%08x 0x%08x 0x%08x 0x%08x 0x%08x] h=%u/%u -> zero32",
+                          handle_name_[slot], session_handle, tipc_cmd, msg_type, tls[1],
+                          tipc_args[0], tipc_args[1], tipc_args[2], tipc_args[3], tipc_args[4],
+                          num_copy_handles, num_move_handles);
+#endif
+            uint32_t zero[32]{};
+            WriteTipcResponse(tls, msg_type, 0, 0, zero, 32);
+            return kResultSuccess;
         }
         platform::Log("ipc: [TIPC] svc=%s(0x%x) cmd=%u -> stub OK", handle_name_[slot], session_handle, tipc_cmd);
         WriteTipcResponse(tls, msg_type, 0, 0, nullptr, 0);
@@ -4168,6 +4448,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                                      (domain_objs_[close_id] == DomainObjKind::FspSaveFile ||
                                       domain_objs_[close_id] == DomainObjKind::FspSaveDir);
             if (auto it = am_applets_.find(close_id); it != am_applets_.end()) {
+                if (it->second.keyboard) keyboard_.Close(it->second.keyboard);
                 FreeEventHandle(it->second.state_changed_ev);
                 FreeEventHandle(it->second.pop_out_ev);
                 FreeEventHandle(it->second.pop_interactive_ev);
@@ -4317,7 +4598,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
     static int s_early_cmif = 0;
     static int s_late_cmif = 0;
     if (svc != ServiceKind::Sm && svc != ServiceKind::NvDrv && svc != ServiceKind::FspSrv &&
-        svc != ServiceKind::AudRen && svc != ServiceKind::AudOut &&
+        svc != ServiceKind::AudRen && svc != ServiceKind::AudOut && svc != ServiceKind::Time &&
         !(svc == ServiceKind::Hid && cmd_id == 214) &&
         !(svc == ServiceKind::Am && dom_kind == DomainObjKind::AmCommonStateGetter && cmd_id == 1) &&
         ((ipc_calls_ <= 500 && s_early_cmif < 250) ||
@@ -5126,8 +5407,43 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                             std::memcpy(dst, romfs_->RawData() + pos, take);
                             return take;
                         };
+                        auto tag_source = [&](uint64_t addr, uint64_t pos, const uint8_t* bytes, size_t length) {
+                            if (!guest_mem_ || !have_vromfs) return;
+                            while (length) {
+                                const size_t inner = addr & (memory::kUnitSize - 1);
+                                const size_t take = std::min(length, memory::kUnitSize - inner);
+                                int fd = -1;
+                                uint64_t base = 0, generation = 0;
+                                const char* src_path = nullptr;
+                                if (pos >= inner) {
+                                    cur_vromfs->LookupRawFileBacking(pos - inner, memory::kUnitSize,
+                                                                     &fd, &base, &generation, &src_path);
+                                }
+                                guest_mem_->NoteCleanRoRead(addr, take, fd, generation, base, bytes, src_path);
+                                addr += take;
+                                pos += take;
+                                bytes += take;
+                                length -= take;
+                            }
+                        };
                         ReadStage* stage = nullptr;
-                        if (guest_mem_ && read_stages_ && guest_mem_->HasPackedOverwrite(b_addr, to_read)) {
+                        // Classify a page only from private bytes. Even while
+                        // pinned, the destination can change before hashing.
+                        const auto file_candidate = [&] {
+                            if (!guest_mem_ || !have_vromfs) return false;
+                            const size_t inner = b_addr & (memory::kUnitSize - 1);
+                            int fd = -1;
+                            uint64_t base = 0;
+                            if (offset >= inner && cur_vromfs->LookupRawFileBacking(
+                                    offset - inner, memory::kUnitSize, &fd, &base)) return true;
+                            const size_t next = memory::kUnitSize - inner;
+                            return to_read > next && offset <= UINT64_MAX - next &&
+                                   cur_vromfs->LookupRawFileBacking(offset + next, memory::kUnitSize, &fd, &base);
+                        };
+                        const bool overwrite = guest_mem_ && read_stages_ &&
+                                               guest_mem_->HasPackedOverwrite(b_addr, to_read);
+                        const bool track = !overwrite && file_candidate();
+                        if (read_stages_ && (overwrite || track)) {
                             for (size_t i = 0; i < 4; ++i) {
                                 if (!read_stages_[i].busy.test_and_set(std::memory_order_acquire)) {
                                     stage = &read_stages_[i];
@@ -5137,37 +5453,31 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         }
                         if (stage) {
                             // Read before replacing a unit. Never discard old bytes on a failed or short read.
+                            if (!overwrite) read_ok = guest_mem_->BeginHostIoRange(b_addr, to_read, &io_pin);
                             uint64_t source_ns = 0;
                             size_t done = 0;
-                            while (done < to_read) {
+                            while (read_ok && done < to_read) {
                                 const size_t misalignment = (b_addr + done) & (memory::kUnitSize - 1);
                                 const size_t n = std::min(to_read - done, kReadStageBytes - misalignment);
                                 const uint64_t begin = platform::NowNs();
                                 const size_t got = read_source(offset + done, stage->bytes, n);
                                 source_ns += platform::NowNs() - begin;
-                                const size_t written = guest_mem_->WriteStagedHostIo(
-                                    b_addr + done, stage->bytes, got, &io_pin.timings);
+                                size_t written = got;
+                                if (overwrite) {
+                                    written = guest_mem_->WriteStagedHostIo(
+                                        b_addr + done, stage->bytes, got, &io_pin.timings);
+                                } else if (got) {
+                                    std::memcpy(fastmem_base_ + b_addr + done, stage->bytes, got);
+                                }
                                 if (written) {
                                     cpu::MarkGuestDirtyPages(ActiveDirtyPages(), b_addr + done, written);
-                                    if (have_vromfs && written >= memory::kUnitSize) {
-                                        const uint64_t seg_va = b_addr + done;
-                                        const uint64_t u_lo = (seg_va + memory::kUnitSize - 1ull) & ~(memory::kUnitSize - 1ull);
-                                        const uint64_t u_hi = (seg_va + written) & ~(memory::kUnitSize - 1ull);
-                                        for (uint64_t uva = u_lo; uva < u_hi; uva += memory::kUnitSize) {
-                                            int ro_fd = -1;
-                                            uint64_t ro_off = 0;
-                                            const uint64_t delta = uva - seg_va;
-                                            if (cur_vromfs->LookupRawFileBacking(offset + done + delta, memory::kUnitSize,
-                                                                                 &ro_fd, &ro_off)) {
-                                                guest_mem_->NoteCleanRoUnit(uva, ro_fd, ro_off, stage->bytes + delta);
-                                            }
-                                        }
-                                    }
+                                    tag_source(b_addr + done, offset + done, stage->bytes, written);
                                 }
                                 done += written;
                                 if (written != n) break;
                             }
                             stage->busy.clear(std::memory_order_release);
+                            if (!overwrite) guest_mem_->EndHostIoRange(io_pin);
                             read_ok = done == to_read;
                             copied = platform::NowNs();
                             pinned = copied - source_ns;
@@ -5181,29 +5491,17 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                             read_ok = got == to_read;
                             if (got) {
                                 cpu::MarkGuestDirtyPages(ActiveDirtyPages(), b_addr, got);
-                                if (guest_mem_ && have_vromfs && got >= memory::kUnitSize) {
-                                    const uint64_t u_lo = (b_addr + memory::kUnitSize - 1ull) & ~(memory::kUnitSize - 1ull);
-                                    const uint64_t u_hi = (b_addr + got) & ~(memory::kUnitSize - 1ull);
-                                    for (uint64_t uva = u_lo; uva < u_hi; uva += memory::kUnitSize) {
-                                        int ro_fd = -1;
-                                        uint64_t ro_off = 0;
-                                        const uint64_t delta = uva - b_addr;
-                                        if (cur_vromfs->LookupRawFileBacking(offset + delta, memory::kUnitSize,
-                                                                             &ro_fd, &ro_off)) {
-                                            guest_mem_->NoteCleanRoUnit(uva, ro_fd, ro_off, fastmem_base_ + uva);
-                                        }
-                                    }
-                                }
+                                if (guest_mem_ && have_vromfs) guest_mem_->NoteUntrackedRead(got, track);
                             }
                             if (guest_mem_) guest_mem_->EndHostIoRange(io_pin);
                         }
-                        // Model realistic Horizon fsp-srv serialized storage burst throughput so
+                        // Model realistic Switch 2 UFS 3.1 serialized storage burst throughput so
                         // multi-threaded async loaders hitting PS5 NVMe/page-cache (~3 GiB/s) do not
                         // flood fixed-capacity guest decompression job pools faster than worker
-                        // threads can drain them. First ~12 MiB of any burst has zero added latency.
+                        // threads can drain them. First ~64 MiB of any burst has zero added latency.
                         if (read_ok && to_read >= 16384u) {
-                            constexpr uint64_t kBurstNs = 180'000'000ull; // ~12 MiB zero-wait burst
-                            constexpr uint64_t kNsPerByte = 15ull;        // ~66.7 MiB/s sustained
+                            constexpr uint64_t kBurstNs = 64'000'000ull; // ~64 MiB zero-wait burst
+                            constexpr uint64_t kNsPerByte = 1ull;        // ~1,000 MiB/s sustained
                             const uint64_t cost_ns = static_cast<uint64_t>(to_read) * kNsPerByte;
                             const uint64_t pace_now = platform::NowNs();
                             const uint64_t floor_ns = (pace_now > kBurstNs) ? (pace_now - kBurstNs) : 0ull;
@@ -5788,7 +6086,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             }
             platform::Log("fsp: OpenDataStorageByDataId(storage=%u, data_id=%016llX) -> NOT FOUND",
                           storage_id, static_cast<unsigned long long>(data_id));
-            WriteCmifResponse(tls, 0x202ull, 0, nullptr, 0, true); // FileSys::ResultTargetNotFound
+            WriteCmifResponse(tls, 0x7D402ull, 0, nullptr, 0, true); // FileSys::ResultTargetNotFound
             return kResultSuccess;
         }
         if (is_domain && dom_kind == DomainObjKind::Root && cmd_id == 205) {
@@ -6084,8 +6382,27 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     if (sr >= 8000u && sr <= 192000u) audren_sample_rate_ = sr;
                     if (sc >= 32u && sc <= 2048u) audren_sample_count_ = sc;
                     if (mb >= 1u && mb <= 256u) audren_mix_buffer_count_ = mb;
+                    static int s_audren_open_log = 0;
+                    if (s_audren_open_log < 8) {
+                        ++s_audren_open_log;
+                        const uint32_t tmem_h = GetCmifCopyHandle(tls, 0);
+                        uint64_t tmem_va = 0u, tmem_sz = 0u;
+                        if (tmem_h != 0u && tmem_lookup_fn_) {
+                            tmem_lookup_fn_(tmem_lookup_ctx_, tmem_h, &tmem_va, &tmem_sz);
+                        }
+                        if (tmem_sz == 0u && sfci_pos + 4u + 16u <= 64u) {
+                            tmem_sz = static_cast<uint64_t>(args[14]) |
+                                      (static_cast<uint64_t>(args[15]) << 32);
+                        }
+                        platform::Log("audren: OpenAudioRenderer(tmem=0x%x va=0x%llx sz=0x%llx)",
+                                      tmem_h, static_cast<unsigned long long>(tmem_va),
+                                      static_cast<unsigned long long>(tmem_sz));
+                    }
                     audren_started_ = false;
+                    pthread_mutex_lock(&audren_mtx_);
                     audren_mixer_.SetStarted(false);
+                    audio_out_.ClearAux();
+                    pthread_mutex_unlock(&audren_mtx_);
                 }
                 if (is_domain) {
                     WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, alloc_dom_obj(DomainObjKind::Generic));
@@ -6097,8 +6414,31 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 }
                 return kResultSuccess;
             }
-            if (cmd_id == 1) { // GetWorkBufferSize -> 0x100000 (1 MiB)
-                const uint32_t sz[2] = {0x100000u, 0u};
+            if (cmd_id == 1) { // GetWorkBufferSize(AudioRendererParameterInternal)
+                AudioRendererParameterInternal ap{};
+                if (sfci_pos + 4u + 13u <= 64u) {
+                    std::memcpy(static_cast<void*>(&ap), args, sizeof(ap));
+                } else {
+                    ap.sample_rate = audren_sample_rate_;
+                    ap.sample_count = audren_sample_count_;
+                    ap.mixes = audren_mix_buffer_count_;
+                }
+                const uint64_t wb_sz = ComputeAudioRendererWorkBufferSize(ap);
+                static int s_audren_gwb_log = 0;
+                if (s_audren_gwb_log < 8) {
+                    ++s_audren_gwb_log;
+                    platform::Log(
+                        "audren: GetWorkBufferSize(rev=0x%x sr=%u sc=%u mix=%u sub=%u v=%u sk=%u eff=%u pf=%u vd=%u si=%u sd=%d ext=%u) -> 0x%llx",
+                        ap.revision, ap.sample_rate, ap.sample_count, ap.mixes, ap.sub_mixes,
+                        ap.voices, ap.sinks, ap.effects, ap.perf_frames,
+                        static_cast<unsigned>(ap.voice_drop_enabled), ap.splitter_infos,
+                        ap.splitter_destinations, ap.external_context_size,
+                        static_cast<unsigned long long>(wb_sz));
+                }
+                const uint32_t sz[2] = {
+                    static_cast<uint32_t>(wb_sz & 0xFFFFFFFFull),
+                    static_cast<uint32_t>(wb_sz >> 32),
+                };
                 WriteCmifResponse(tls, kResultSuccess, 0, sz, 2, is_domain);
                 return kResultSuccess;
             }
@@ -6134,9 +6474,11 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     dst_addr = static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1 & 0xFFFFu) << 32);
                     dst_sz = (w1 >> 16) & 0xFFFFu;
                 }
-                if (dst_addr != 0 && dst_sz >= 16) {
+                if (fastmem_base_ != nullptr && dst_addr != 0 && dst_sz >= 0x100u &&
+                    dst_sz <= memory::kFastmemSize && dst_addr <= memory::kFastmemSize - dst_sz) {
                     std::memset(fastmem_base_ + dst_addr, 0, static_cast<size_t>(dst_sz));
                     std::memcpy(fastmem_base_ + dst_addr, "AudioTvOutput", 14);
+                    cpu::MarkGuestDirtyPages(ActiveDirtyPages(), dst_addr, static_cast<size_t>(dst_sz));
                 }
                 if (cmd_id == 0 || cmd_id == 6 || cmd_id == 14) {
                     const uint32_t one[2] = {1u, 0u};
@@ -6268,11 +6610,11 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     audsmx_mix_cnt_ -= mix_n;
                     pthread_mutex_unlock(&audsmx_mtx_);
                 }
-                audio_out_.PushStereoS16(stereo_240, audio::AudrenMixer::kFrameSamples);
+                audio_out_.PushAuxStereoS16(stereo_240, audio::AudrenMixer::kFrameSamples);
             }
             pthread_mutex_unlock(&audren_mtx_);
             if (mixed) {
-                const size_t buf_now = audio_out_.BufferedFrames();
+                const size_t buf_now = audio_out_.AuxBufferedFrames();
                 if (audio_out_.IsRunning() && buf_now < 720u && signal_event_fn_) {
                     const uint32_t aev = audren_event_handle_.load(std::memory_order_acquire);
                     if (aev != 0u) signal_event_fn_(signal_event_ctx_, aev);
@@ -6874,6 +7216,11 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 st.pop_out_ev = AllocEventHandle();
                 st.pop_interactive_ev = AllocEventHandle();
                 st.unknown170_ev = AllocEventHandle();
+                if (norm_id == 0x11u) {
+                    st.keyboard = keyboard_.Create(mode, {
+                        st.state_changed_ev, st.pop_out_ev, st.pop_interactive_ev,
+                        signal_event_ctx_, signal_event_fn_, clear_event_fn_, &am_focus_msg_sent_}, button_map_);
+                }
                 if (signal_event_fn_) signal_event_fn_(signal_event_ctx_, st.unknown170_ev);
                 if (am_launchable_ev_ != 0 && signal_event_fn_) {
                     signal_event_fn_(signal_event_ctx_, am_launchable_ev_);
@@ -6889,6 +7236,13 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 const size_t sz = (raw_sz <= 4ull * 1024 * 1024) ? static_cast<size_t>(raw_sz) : (4ull * 1024 * 1024);
                 const uint32_t st_id = alloc_dom_obj(DomainObjKind::AmStorage);
                 am_storages_[st_id] = std::make_shared<std::vector<uint8_t>>(sz, 0u);
+                uint64_t tmem_va = 0, tmem_sz = 0;
+                if (cmd_id == 11 && tmem_lookup_fn_ && fastmem_base_ && sz &&
+                    tmem_lookup_fn_(tmem_lookup_ctx_, GetCmifCopyHandle(tls, 0), &tmem_va, &tmem_sz)) {
+                    const size_t bytes = std::min<uint64_t>(sz, tmem_sz);
+                    if (bytes && tmem_va <= memory::kFastmemSize - bytes)
+                        std::memcpy(am_storages_[st_id]->data(), fastmem_base_ + tmem_va, bytes);
+                }
                 WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, st_id);
                 return kResultSuccess;
             }
@@ -6898,6 +7252,32 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
         }
         if (dom_kind == DomainObjKind::AmLibraryAppletAccessor) {
             auto& st = am_applets_[in_dom_obj_id];
+            if (st.keyboard && (cmd_id == 1 || cmd_id == 10 || cmd_id == 20 || cmd_id == 25 ||
+                               cmd_id == 30 || (cmd_id >= 100 && cmd_id <= 104))) {
+                SoftwareKeyboard::Storage input;
+                if ((cmd_id == 100 || cmd_id == 103) && sfci_pos >= 4u) {
+                    const auto header = tls[sfci_pos - 4u];
+                    const auto pos = sfci_pos + (((header >> 16) + 3u) >> 2);
+                    if ((header & 0xff00u) && pos < 64u) {
+                        auto it = am_storages_.find(tls[pos]);
+                        if (it != am_storages_.end()) input = it->second;
+                    }
+                }
+                auto reply = keyboard_.Command(st.keyboard, cmd_id, input, platform::NowNs());
+#ifndef MARIACHII_HOST_BUILD
+                if (recorder_ && perf_overlay_ && keyboard_.Visible() && !gpu_thread_started_)
+                    EnsureGpuThreadStarted();
+#endif
+                uint32_t obj = 0;
+                if (reply.storage) {
+                    obj = alloc_dom_obj(DomainObjKind::AmStorage);
+                    am_storages_[obj] = std::move(reply.storage);
+                }
+                const uint32_t value[]{reply.value, 0u};
+                WriteCmifResponse(tls, reply.result, 0, cmd_id == 1 ? value : nullptr,
+                                  cmd_id == 1 ? 2u : 0u, true, obj);
+                return kResultSuccess;
+            }
             if (cmd_id == 0) { // GetAppletStateChangedEvent
                 if (st.state_changed_ev == 0) st.state_changed_ev = AllocEventHandle();
                 WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, 0, st.state_changed_ev);
@@ -7061,7 +7441,8 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 return kResultSuccess;
             }
             if (cmd_id == 90) { // GetAcquireSleepLockEvent
-                WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, 0, next_event_handle_++);
+                if (am_sleep_lock_ev_ == 0u) am_sleep_lock_ev_ = next_event_handle_++;
+                WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, 0, am_sleep_lock_ev_);
                 return kResultSuccess;
             }
             if (cmd_id == 1) { // ReceiveMessage -> 15 (InFocusStateChanged) once, then clear 0x50000 & return ResultNoMessages (0x680)
@@ -7086,7 +7467,8 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 return kResultSuccess;
             }
             if (cmd_id == 61) { // GetDefaultDisplayResolutionChangeEvent -> event copy handle (never signaled)
-                WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, 0, next_event_handle_++);
+                if (am_disp_res_change_ev_ == 0u) am_disp_res_change_ev_ = next_event_handle_++;
+                WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, 0, am_disp_res_change_ev_);
                 return kResultSuccess;
             }
             const uint32_t zero[4] = {0, 0, 0, 0};
@@ -7120,7 +7502,11 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 return kResultSuccess;
             }
             if (cmd_id == 0 || cmd_id == 91) { // Exit / GetAccumulatedSuspendedTickChangedEvent
-                const uint32_t ev = (cmd_id == 91) ? next_event_handle_++ : 0u;
+                uint32_t ev = 0u;
+                if (cmd_id == 91) {
+                    if (am_susp_tick_ev_ == 0u) am_susp_tick_ev_ = next_event_handle_++;
+                    ev = am_susp_tick_ev_;
+                }
                 WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, 0, ev);
                 return kResultSuccess;
             }
@@ -7209,7 +7595,8 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 return kResultSuccess;
             }
             if (cmd_id == 130) { // GetGpuErrorDetectedSystemEvent -> copy event handle
-                WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, 0, next_event_handle_++);
+                if (am_gpu_err_ev_ == 0u) am_gpu_err_ev_ = next_event_handle_++;
+                WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, 0, am_gpu_err_ev_);
                 return kResultSuccess;
             }
             if (cmd_id == 140) { // GetFriendInvitationStorageChannelEvent
@@ -7232,6 +7619,13 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     if (signal_event_fn_) signal_event_fn_(signal_event_ctx_, am_health_warning_ev_);
                 }
                 WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, 0, am_health_warning_ev_);
+                return kResultSuccess;
+            }
+            if (cmd_id == 22) { // SetTerminateResult
+                const uint32_t term_res = args[0];
+                platform::Log("am: SetTerminateResult(0x%08x mod=%u desc=%u)",
+                              term_res, term_res & 0x1ffu, term_res >> 9);
+                WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true);
                 return kResultSuccess;
             }
             if (cmd_id == 210) { // GetOperationModeRefreshEvent
@@ -7398,6 +7792,10 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 uint32_t name[9]{};
                 name[0] = 0x00435455u; // "UTC\0"
                 WriteCmifResponse(tls, kResultSuccess, 0, name, 9, is_domain);
+                return kResultSuccess;
+            }
+            if (cmd_id == 4) { // LoadTimeZoneRule -> not supported
+                WriteCmifResponse(tls, kResultHipcNotSupported, 0, nullptr, 0, is_domain);
                 return kResultSuccess;
             }
             if (cmd_id == 100 || cmd_id == 101) { // ToCalendarTime / ToCalendarTimeWithMyRule
@@ -7585,8 +7983,29 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             platform::Log("audout: svc=%s(0x%x dom=%d) cmd=%u args=[0x%x 0x%x]",
                           handle_name_[slot], session_handle, is_domain ? 1 : 0, cmd_id, args[0], args[1]);
         }
+        if (std::strcmp(handle_name_[slot], "audout:u") == 0 && (cmd_id == 0 || cmd_id == 2)) {
+            // ListAudioOuts(0) / ListAudioOutsAuto(2) -> writes "DeviceOut" (0x100 B) + device count
+            uint64_t out_va = 0, out_sz = 0;
+            uint32_t count = 0u;
+            if (GetCmifRecvBuffer(tls, 0, &out_va, &out_sz) && fastmem_base_ != nullptr &&
+                out_sz >= 0x100u && out_va <= memory::kFastmemSize - 0x100u) {
+                std::memset(fastmem_base_ + out_va, 0, 0x100u);
+                std::memcpy(fastmem_base_ + out_va, "DeviceOut", 10);
+                cpu::MarkGuestDirtyPages(ActiveDirtyPages(), out_va, 0x100u);
+                count = 1u;
+            }
+            WriteCmifResponse(tls, kResultSuccess, 0, &count, 1, is_domain);
+            return kResultSuccess;
+        }
         if (std::strcmp(handle_name_[slot], "audout:u") == 0 && (cmd_id == 1 || cmd_id == 3)) {
             // OpenAudioOut(1) / OpenAudioOutAuto(3) -> (sample_rate, channels, pcm_format, state) + IAudioOut handle
+            uint64_t out_va = 0, out_sz = 0;
+            if (GetCmifRecvBuffer(tls, 0, &out_va, &out_sz) && fastmem_base_ != nullptr &&
+                out_sz >= 0x100u && out_va <= memory::kFastmemSize - 0x100u) {
+                std::memset(fastmem_base_ + out_va, 0, 0x100u);
+                std::memcpy(fastmem_base_ + out_va, "DeviceOut", 10);
+                cpu::MarkGuestDirtyPages(ActiveDirtyPages(), out_va, 0x100u);
+            }
             const uint32_t cfg[4] = {48000, 2, 2, 1};
             if (is_domain) {
                 WriteCmifResponse(tls, kResultSuccess, 0, cfg, 4, true, alloc_dom_obj(DomainObjKind::Generic));
@@ -7813,7 +8232,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 return kResultSuccess;
             }
         }
-        const uint32_t cfg[4] = {48000, 2, 2, 0};
+        const uint32_t cfg[4] = {0, 0, 0, 0};
         WriteCmifResponse(tls, kResultSuccess, 0, cfg, 4, is_domain);
         return kResultSuccess;
     } else if (svc == ServiceKind::NvDrv) {
@@ -7868,6 +8287,25 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             else if (std::strcmp(dev, "/dev/nvhost-nvdec") == 0) dkind = NvDevKind::NvDec;
             else if (std::strcmp(dev, "/dev/nvhost-vic") == 0) dkind = NvDevKind::Vic;
             nv_fd_kind_[fd] = dkind;
+            if (dkind == NvDevKind::NvDec || dkind == NvDevKind::Vic) {
+                uint32_t pref = (dkind == NvDevKind::NvDec) ? 30u : 31u;
+                uint32_t used_mask = 0u;
+                for (const auto& kv : nv_fd_host1x_sp_) {
+                    if (kv.second >= 30u && kv.second < 46u) used_mask |= (1u << (kv.second - 30u));
+                }
+                uint32_t sp = pref;
+                if ((used_mask & (1u << (pref - 30u))) != 0u) {
+                    sp = 30u + ((host1x_next_sp_++ - 30u) % 16u);
+                    for (uint32_t si = 0; si < 16u; ++si) {
+                        if ((used_mask & (1u << si)) == 0u) { sp = 30u + si; break; }
+                    }
+                }
+                nv_fd_host1x_sp_[fd] = sp;
+                const auto kind = (dkind == NvDevKind::NvDec)
+                    ? video::Host1xChannelKind::NvDec
+                    : video::Host1xChannelKind::Vic;
+                nv_fd_host1x_ch_[fd] = host1x_video_.OpenChannel(kind, sp);
+            }
             platform::Log("nvdrv: Open(\"%s\") -> fd=%u (kind=%u)", dev, fd, static_cast<unsigned>(dkind));
             const uint32_t out[2] = {fd, 0u};
             WriteCmifResponse(tls, kResultSuccess, 0, out, 2, is_domain);
@@ -7880,8 +8318,17 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             return kResultSuccess;
         }
         if (cmd_id == 4) { // QueryEvent(fd, event_id) -> (nv_err=0, copy_handle=event)
+            const uint32_t qfd = args[0];
+            const uint32_t qev_id = args[1];
+            const uint64_t qkey = (static_cast<uint64_t>(qfd) << 32) | static_cast<uint64_t>(qev_id);
+            uint32_t& qev = nv_query_events_[qkey];
+            if (qev == 0u) qev = next_event_handle_++;
+            static uint32_t s_nv_qev_logs = 0u;
+            if (++s_nv_qev_logs <= 32u) {
+                platform::Log("nvdrv: QueryEvent(fd=%u event_id=0x%x) -> h=0x%x", qfd, qev_id, qev);
+            }
             const uint32_t out[2] = {0u, 0u};
-            WriteCmifResponse(tls, kResultSuccess, 0, out, 2, is_domain, 0, next_event_handle_++);
+            WriteCmifResponse(tls, kResultSuccess, 0, out, 2, is_domain, 0, qev);
             return kResultSuccess;
         }
         if ((cmd_id == 1 || cmd_id == 11 || cmd_id == 12) &&
@@ -7931,8 +8378,9 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             }
 
             static uint32_t s_nvdrv_ioctl_logs = 0u;
-            if (ipc_calls_ > 150 && (ioctl_id & 0xFFFFu) != 0x481Bu && (ioctl_id & 0xFFFFu) != 0x4817u &&
-                s_nvdrv_ioctl_logs < 96u) {
+            const bool suppress_noisy_io =
+                (((ioctl_id & 0xFFFFu) == 0x481Bu || (ioctl_id & 0xFFFFu) == 0x4817u) && gpfifo_submits_ > 16u);
+            if (ipc_calls_ > 150 && !suppress_noisy_io && s_nvdrv_ioctl_logs < 96u) {
                 ++s_nvdrv_ioctl_logs;
                 platform::Log("nvdrv: Ioctl%s(fd=%u ioctl=0x%08x in=0x%llx(%llu) out=0x%llx(%llu) inl_out=0x%llx(%llu))",
                               cmd_id == 1 ? "" : (cmd_id == 11 ? "2" : "3"), fd, ioctl_id,
@@ -7954,7 +8402,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 const uint32_t zcull_sz = 0x1000u;
                 if (out_addr != 0 && out_sz >= 4) std::memcpy(fastmem_base_ + out_addr, &zcull_sz, 4);
             } else if (io_code == 0x4702u) { // NVGPU_GPU_IOCTL_ZCULL_GET_INFO
-                const uint32_t zinfo[10] = {32u, 32u, 512u, 1024u, 32u, 32u, 32u, 64u, 64u, 16u};
+                const uint32_t zinfo[10] = {32u, 32u, 1024u, 2048u, 32u, 32u, 192u, 32u, 64u, 16u};
                 if (out_addr != 0 && out_sz >= sizeof(zinfo)) std::memcpy(fastmem_base_ + out_addr, zinfo, sizeof(zinfo));
             } else if (io_code == 0x4705u) { // NVGPU_GPU_IOCTL_GET_CHARACTERISTICS (Switch 1 GM20B vs Switch 2 GA10F)
                 uint64_t req_bsz = 0;
@@ -8077,6 +8525,14 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 const auto it = nv_ch_user_data_.find(fd);
                 const uint64_t udata = (it != nv_ch_user_data_.end()) ? it->second : 0ull;
                 if (out_addr != 0 && out_sz >= 8) std::memcpy(fastmem_base_ + out_addr, &udata, 8);
+            } else if (io_code == 0x4714u && dev_kind == NvDevKind::HostGpu) { // NVGPU_IOCTL_CHANNEL_SET_USER_DATA
+                const uint64_t src_addr = (in_addr != 0 && in_sz >= 8) ? in_addr
+                                        : ((out_addr != 0 && out_sz >= 8) ? out_addr : 0ull);
+                if (src_addr != 0) {
+                    uint64_t udata = 0;
+                    std::memcpy(&udata, fastmem_base_ + src_addr, 8);
+                    nv_ch_user_data_[fd] = udata;
+                }
             } else if (io_code == 0x4714u && dev_kind == NvDevKind::CtrlGpu) { // ZBC_GET_ACTIVE_SLOT_MASK
                 const uint32_t sm[2] = {7u, 1u};
                 if (out_addr != 0 && out_sz >= 8) std::memcpy(fastmem_base_ + out_addr, sm, 8);
@@ -8283,6 +8739,14 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     }
                     if (any) gpu_tlb_epoch_.fetch_add(1, std::memory_order_release);
                 }
+            } else if (io_code == 0x4803u && dev_kind == NvDevKind::HostGpu) { // NVGPU_CHANNEL_IOCTL_SET_TIMEOUT
+                // Accepted.
+            } else if (io_code == 0x4809u && dev_kind == NvDevKind::HostGpu) { // NVGPU_CHANNEL_IOCTL_ALLOC_OBJ_CTX
+                // Accepted (preserve guest class_num/flags; Switch 2 uses native Ampere classes).
+            } else if (io_code == 0x480Bu && dev_kind == NvDevKind::HostGpu) { // NVGPU_CHANNEL_IOCTL_ZCULL_BIND
+                // Accepted.
+            } else if (io_code == 0x480Cu && dev_kind == NvDevKind::HostGpu) { // NVGPU_CHANNEL_IOCTL_SET_ERROR_NOTIFIER
+                // Accepted.
             } else if (io_code == 0x4817u) { // NVGPU_GPU_IOCTL_GET_ERROR_NOTIFICATION
                 if (out_addr != 0 && out_sz >= 16) {
                     std::memset(fastmem_base_ + out_addr, 0, 16);
@@ -8331,145 +8795,293 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     const uint32_t post_sp1 = __atomic_add_fetch(&submitted_gpu_syncpt_[ch_sp], sp_inc, __ATOMIC_ACQ_REL);
                     const uint32_t fence[2] = {ch_sp, post_sp1};
                     std::memcpy(fastmem_base_ + out_addr + 16, fence, 8);
+                    // Switch 2 hardware preserves SubmitGpfifo args.flags (do NOT zero out_addr+12).
                     ++gpfifo_submits_;
-                    if (gpfifo_submits_ <= 15) {
-                        platform::Log("nvdrv: SubmitGpfifo #%llu (fd=%u entries=%u flags=0x%x fv_in=%u inl_in=0x%llx(%llu) -> syncpt[%u]=%u)",
-                                      static_cast<unsigned long long>(gpfifo_submits_), fd, num_entries, flags, fv_in,
-                                      static_cast<unsigned long long>(inl_in_addr), static_cast<unsigned long long>(inl_in_sz),
-                                      ch_sp, post_sp1);
-                    }
-                    const uint64_t ent_addr =
+                    uint64_t ent_addr =
                         (inl_in_addr != 0 && inl_in_sz >= 8)
                             ? inl_in_addr
                             : ((in_addr != 0 && in_sz > 24) ? (in_addr + 24ull) : 0ull);
-                    const uint64_t ent_sz =
+                    uint64_t ent_sz =
                         (inl_in_addr != 0 && inl_in_sz >= 8)
                             ? inl_in_sz
                             : ((in_addr != 0 && in_sz > 24) ? (in_sz - 24ull) : 0ull);
+                    uint64_t kickoff_va = 0;
+                    if (io_code == 0x481Bu && inl_in_addr == 0 && (in_addr == 0 || in_sz <= 24) && num_entries > 0) {
+                        std::memcpy(&kickoff_va, fastmem_base_ + out_addr + 0, 8);
+                        const uint64_t need_sz = static_cast<uint64_t>(num_entries) * 8ull;
+                        if (kickoff_va >= 0x100000ull && num_entries <= 65536u &&
+                            kickoff_va <= memory::kFastmemSize && need_sz <= memory::kFastmemSize - kickoff_va) {
+                            ent_addr = kickoff_va;
+                            ent_sz = need_sz;
+                        }
+                    }
+                    if (gpfifo_submits_ <= 15) {
+                        platform::Log("nvdrv: SubmitGpfifo #%llu (fd=%u entries=%u flags=0x%x fv_in=%u inl_in=0x%llx(%llu) ent=0x%llx(%llu) -> syncpt[%u]=%u)",
+                                      static_cast<unsigned long long>(gpfifo_submits_), fd, num_entries, flags, fv_in,
+                                      static_cast<unsigned long long>(inl_in_addr), static_cast<unsigned long long>(inl_in_sz),
+                                      static_cast<unsigned long long>(ent_addr), static_cast<unsigned long long>(ent_sz),
+                                      ch_sp, post_sp1);
+                    }
+                    if (ent_addr == 0 && num_entries > 0) {
+                        static uint32_t s_drop_no_ent_logs = 0u;
+                        if (s_drop_no_ent_logs++ < 16u) {
+                            platform::Log("nvdrv: WARNING SubmitGpfifo dropped %u entries (io=0x%x fd=%u in=0x%llx(%llu) inl=0x%llx(%llu) kickoff_va=0x%llx)",
+                                          num_entries, io_code, fd,
+                                          static_cast<unsigned long long>(in_addr), static_cast<unsigned long long>(in_sz),
+                                          static_cast<unsigned long long>(inl_in_addr), static_cast<unsigned long long>(inl_in_sz),
+                                          static_cast<unsigned long long>(kickoff_va));
+                        }
+                    }
                     if (ent_addr != 0 && ent_sz >= 8 && num_entries > 0) {
                         const uint32_t max_e = static_cast<uint32_t>(ent_sz / 8);
                         const uint32_t n = num_entries < max_e ? num_entries : max_e;
                         EnsureGpuThreadStarted();
-                        GpuWorkItem item{};
-                        pthread_mutex_lock(&gpu_mtx_);
-                        if (!gpu_free_pool_.empty()) {
-                            item = std::move(gpu_free_pool_.back());
-                            gpu_free_pool_.pop_back();
-                            item.words.clear();
-                            item.entry_lengths.clear();
-                            item.entry_gvas.clear();
+                        // Release global ipc_mtx_ under dedicated gpfifo_submit_mtx_ so Cores 1-5 audio/HID/fs/vi2
+                        // never stall during large pushbuffer copies while preserving strict submit/present order!
+                        pthread_mutex_lock(&gpfifo_submit_mtx_);
+                        pthread_mutex_unlock(&ipc_mtx_);
+                        constexpr size_t kMaxSubmitChunkWords = 2097152u;
+                        constexpr size_t kChunkReserveCap = 2097152u;
+                        const uint32_t pre_sp1 = post_sp1 - sp_inc;
+                        const uint8_t* const ent_ptr = fastmem_base_ + ent_addr;
+                        auto init_chunk = [&](GpuWorkItem& w, uint32_t rem_e) {
+                            w.is_present = false;
+                            w.is_offscreen_flush = false;
+                            w.syncpt_id = ch_sp;
+                            w.pre_syncpt1 = pre_sp1;
+                            w.post_syncpt1 = post_sp1;
+                            w.channel = static_cast<int32_t>(fd);
+                            const size_t er = rem_e < 65536u ? rem_e : 65536u;
+                            w.entry_lengths.clear();
+                            w.entry_gvas.clear();
+                            if (w.entry_lengths.capacity() < er) w.entry_lengths.reserve(er);
+                            if (w.entry_gvas.capacity() < er) w.entry_gvas.reserve(er);
+                            const size_t est_w = static_cast<size_t>(rem_e) * 48u;
+                            const size_t want_w = est_w < kChunkReserveCap ? est_w : kChunkReserveCap;
+                            if (w.words.capacity() < want_w) w.words.reserve(want_w);
+                        };
+                        auto pop_best_from = [&](std::vector<GpuWorkItem>& pool, uint32_t rem_e) -> GpuWorkItem {
+                            GpuWorkItem out{};
+                            if (pool.empty()) return out;
+                            const size_t est_w = static_cast<size_t>(rem_e) * 48u;
+                            const size_t target = (est_w < kChunkReserveCap) ? est_w : kChunkReserveCap;
+                            size_t best_fit = SIZE_MAX;
+                            size_t best_fit_cap = SIZE_MAX;
+                            size_t largest_idx = 0u;
+                            size_t largest_cap = 0u;
+                            for (size_t pi = 0u; pi < pool.size(); ++pi) {
+                                const size_t c = pool[pi].words.capacity();
+                                if (c >= target && c < best_fit_cap) {
+                                    best_fit = pi;
+                                    best_fit_cap = c;
+                                }
+                                if (c >= largest_cap) {
+                                    largest_cap = c;
+                                    largest_idx = pi;
+                                }
+                            }
+                            const size_t pick = (best_fit != SIZE_MAX) ? best_fit : largest_idx;
+                            out = std::move(pool[pick]);
+                            if (pick + 1u < pool.size()) {
+                                pool[pick] = std::move(pool.back());
+                            }
+                            pool.pop_back();
+                            out.words.clear();
+                            out.entry_lengths.clear();
+                            out.entry_gvas.clear();
+                            return out;
+                        };
+                        auto pop_local_or_refill = [&](uint32_t rem_e) -> GpuWorkItem {
+                            if (gpu_local_free_pool_.empty()) {
+                                pthread_mutex_lock(&gpu_mtx_);
+                                if (!gpu_free_pool_.empty()) {
+                                    gpu_local_free_pool_.swap(gpu_free_pool_);
+                                }
+                                pthread_mutex_unlock(&gpu_mtx_);
+                            }
+                            return pop_best_from(gpu_local_free_pool_, rem_e);
+                        };
+                        uint64_t pend_cva = 0ull;
+                        size_t pend_words = 0u;
+                        auto flush_pend = [&](GpuWorkItem& w) {
+                            if (pend_words != 0u) {
+                                const auto* src_w = reinterpret_cast<const uint32_t*>(fastmem_base_ + pend_cva);
+                                w.words.append_fast(src_w, pend_words);
+                                pend_words = 0u;
+                                pend_cva = 0ull;
+                            }
+                        };
+                        auto append_ent = [&](GpuWorkItem& w, uint32_t wl, uint64_t eg) {
+                            if (__builtin_expect(w.entry_lengths.size() < w.entry_lengths.capacity() &&
+                                                 w.entry_gvas.size() < w.entry_gvas.capacity(), 1)) {
+                                w.entry_lengths.push_back_unchecked(wl);
+                                w.entry_gvas.push_back_unchecked(eg);
+                            } else {
+                                w.entry_lengths.push_back(wl);
+                                w.entry_gvas.push_back(eg);
+                            }
+                        };
+                        auto flush_mid_chunk = [&](GpuWorkItem& w, uint32_t rem_entries_after) {
+                            flush_pend(w);
+                            w.pre_syncpt1 = pre_sp1;
+                            w.post_syncpt1 = pre_sp1;
+                            w.submit_ns = submit_ns;
+                            w.queued_ns = platform::NowNs();
+                            pthread_mutex_lock(&gpu_mtx_);
+                            gpu_queue_.push_back(std::move(w));
+                            pthread_cond_signal(&gpu_cv_);
+                            if (gpu_local_free_pool_.empty() && !gpu_free_pool_.empty()) {
+                                gpu_local_free_pool_.swap(gpu_free_pool_);
+                            }
+                            pthread_mutex_unlock(&gpu_mtx_);
+                            w = pop_best_from(gpu_local_free_pool_, rem_entries_after);
+                            init_chunk(w, rem_entries_after);
+                        };
+                        GpuWorkItem item = pop_local_or_refill(n);
+                        init_chunk(item, n);
+                        const uint64_t cur_span_ep = gpu_tlb_epoch_.load(std::memory_order_acquire);
+                        if (gpfifo_span_epoch_ != cur_span_ep) {
+                            for (auto& gse : gpfifo_span_cache_) gse = {};
+                            gpfifo_span_mru_ = {};
+                            gpfifo_span_epoch_ = cur_span_ep;
                         }
-                        pthread_mutex_unlock(&gpu_mtx_);
-                        item.is_present = false;
-                        item.syncpt_id = ch_sp;
-                        item.pre_syncpt1 = post_sp1 - sp_inc;
-                        item.post_syncpt1 = post_sp1;
-                        item.channel = static_cast<int32_t>(fd);
-                        item.entry_lengths.reserve(n);
-                        item.entry_gvas.reserve(n);
-                        size_t est_words = 0;
+                        auto& span_cache = gpfifo_span_cache_;
+                        auto& span_mru = gpfifo_span_mru_;
                         for (uint32_t ei = 0; ei < n; ++ei) {
                             uint64_t raw = 0;
-                            std::memcpy(&raw, fastmem_base_ + ent_addr + ei * 8, 8);
-                            const uint32_t words = static_cast<uint32_t>((raw >> 42) & 0x1FFFFFull);
-                            if (words > 0 && words <= 0x100000u) est_words += words;
-                        }
-                        // Reserve without zero-filling 600 KiB before immediately overwriting via memcpy.
-                        item.words.reserve(est_words);
-                        struct GpfifoSpanEnt {
-                            uint64_t gva = 0;
-                            uint64_t end = 0;
-                            uint64_t cva = 0;
-                        } span_cache[8]{};
-                        uint32_t span_next = 0;
-                        uint32_t span_mru = 0;
-                        for (uint32_t ei = 0; ei < n; ++ei) {
-                            uint64_t raw = 0;
-                            std::memcpy(&raw, fastmem_base_ + ent_addr + ei * 8, 8);
+                            std::memcpy(&raw, ent_ptr + static_cast<size_t>(ei) * 8u, 8);
                             const uint64_t gva = raw & 0xFFFFFFFFFCull;
                             const uint32_t words = static_cast<uint32_t>((raw >> 42) & 0x1FFFFFull);
-                            if (words == 0 || words > 0x100000u) continue;
+                            if (words == 0 || words > 0x1FFFFFu) {
+                                static uint32_t s_skip_words_logs = 0u;
+                                if (s_skip_words_logs++ < 16u) {
+                                    platform::Log("nvdrv: WARNING SubmitGpfifo skipped entry %u/%u (fd=%u raw=0x%llx gva=0x%llx words=%u)",
+                                                  ei, n, fd, static_cast<unsigned long long>(raw),
+                                                  static_cast<unsigned long long>(gva), words);
+                                }
+                                continue;
+                            }
+                            if (!item.entry_lengths.empty() && item.words.size() + pend_words + words > kMaxSubmitChunkWords) {
+                                flush_mid_chunk(item, n - ei);
+                            }
                             const uint64_t total_bytes = static_cast<uint64_t>(words) * 4ull;
                             const uint64_t gva_end = gva + total_bytes;
                             uint64_t hit_cva = 0;
-                            if (gva >= span_cache[span_mru].gva && gva_end <= span_cache[span_mru].end &&
-                                span_cache[span_mru].cva >= 0x100000ull) {
-                                hit_cva = span_cache[span_mru].cva + (gva - span_cache[span_mru].gva);
+                            if (__builtin_expect(gva >= span_mru.gva && gva_end <= span_mru.end && span_mru.cva >= 0x100000ull, 1)) {
+                                hit_cva = span_mru.cva + (gva - span_mru.gva);
                             } else {
-                                for (uint32_t si = 0; si < 8u; ++si) {
-                                    const auto& se = span_cache[si];
-                                    if (gva >= se.gva && gva_end <= se.end && se.cva >= 0x100000ull) {
-                                        hit_cva = se.cva + (gva - se.gva);
-                                        span_mru = si;
+                                const size_t sslot = static_cast<size_t>(((gva >> 16) ^ (gva >> 28)) & 511u);
+                                const auto& se = span_cache[sslot];
+                                if (gva >= se.gva && gva_end <= se.end && se.cva >= 0x100000ull) {
+                                    hit_cva = se.cva + (gva - se.gva);
+                                    span_mru = se;
+                                } else {
+                                    uint64_t sb = 0, send = 0, scva = 0;
+                                    if (TranslateGpuVaFullSpanIpc(gva, &sb, &send, &scva) && scva >= 0x100000ull) {
+                                        const GpfifoSpanEnt ent{sb, send, scva};
+                                        span_cache[sslot] = ent;
+                                        span_mru = ent;
+                                        if (gva_end <= send) {
+                                            hit_cva = scva + (gva - sb);
+                                        }
+                                    }
+                                }
+                            }
+                            if (__builtin_expect(hit_cva != 0, 1)) {
+                                if (pend_words != 0u && hit_cva == pend_cva + static_cast<uint64_t>(pend_words) * 4ull) {
+                                    pend_words += words;
+                                } else {
+                                    flush_pend(item);
+                                    pend_cva = hit_cva;
+                                    pend_words = words;
+                                }
+                                append_ent(item, words, gva);
+                            } else {
+                                flush_pend(item);
+                                const size_t base_w = item.words.size();
+                                uint64_t copied = 0;
+                                bool span_ok = true;
+                                while (copied < total_bytes) {
+                                    uint64_t contig = 0;
+                                    const uint64_t cur_gva = gva + copied;
+                                    uint64_t sb = 0, send = 0, scva = 0;
+                                    uint64_t cva = 0;
+                                    if (TranslateGpuVaFullSpanIpc(cur_gva, &sb, &send, &scva) && scva >= 0x100000ull) {
+                                        cva = scva + (cur_gva - sb);
+                                        contig = send - cur_gva;
+                                        const GpfifoSpanEnt ent{sb, send, scva};
+                                        span_cache[((cur_gva >> 16) ^ (cur_gva >> 28)) & 511u] = ent;
+                                        span_mru = ent;
+                                    }
+                                    if (cva < 0x100000ull || cva >= 0x4000000000ull || contig == 0) {
+                                        span_ok = false;
                                         break;
                                     }
-                                }
-                            }
-                            if (hit_cva != 0) {
-                                const auto* src_w = reinterpret_cast<const uint32_t*>(fastmem_base_ + hit_cva);
-                                item.words.insert(item.words.end(), src_w, src_w + words);
-                                item.entry_lengths.push_back(words);
-                                item.entry_gvas.push_back(gva);
-                                continue;
-                            }
-                            const size_t base_w = item.words.size();
-                            uint64_t copied = 0;
-                            bool span_ok = true;
-                            while (copied < total_bytes) {
-                                uint64_t contig = 0;
-                                const uint64_t cur_gva = gva + copied;
-                                const uint64_t cva = TranslateGpuVaSpanIpc(cur_gva, &contig);
-                                if (cva < 0x100000ull || cva >= 0x4000000000ull || contig == 0) {
-                                    span_ok = false;
-                                    break;
-                                }
-                                span_cache[span_next] = {cur_gva, cur_gva + contig, cva};
-                                span_mru = span_next;
-                                span_next = (span_next + 1u) & 7u;
-                                const uint64_t rem = total_bytes - copied;
-                                const uint64_t chunk = (rem < contig) ? rem : contig;
-                                const size_t cw = static_cast<size_t>(chunk >> 2);
-                                if (cw > 0u) {
-                                    const auto* src_w = reinterpret_cast<const uint32_t*>(fastmem_base_ + cva);
-                                    item.words.insert(item.words.end(), src_w, src_w + cw);
-                                    copied += static_cast<uint64_t>(cw) * 4ull;
-                                } else {
-                                    // Unaligned tiny tail (<4B) across non-contiguous page boundary
-                                    uint8_t tail_b[4]{};
-                                    uint64_t got = 0;
-                                    while (got < 4ull && copied + got < total_bytes) {
-                                        uint64_t tc = 0;
-                                        const uint64_t tcva = TranslateGpuVaSpanIpc(gva + copied + got, &tc);
-                                        if (tcva < 0x100000ull || tcva >= 0x4000000000ull || tc == 0) {
-                                            span_ok = false;
-                                            break;
+                                    const uint64_t rem = total_bytes - copied;
+                                    const uint64_t chunk = (rem < contig) ? rem : contig;
+                                    const size_t cw = static_cast<size_t>(chunk >> 2);
+                                    if (cw > 0u) {
+                                        const auto* src_w = reinterpret_cast<const uint32_t*>(fastmem_base_ + cva);
+                                        item.words.append_fast(src_w, cw);
+                                        copied += static_cast<uint64_t>(cw) * 4ull;
+                                    } else {
+                                        uint8_t tail_b[4]{};
+                                        uint64_t got = 0;
+                                        while (got < 4ull && copied + got < total_bytes) {
+                                            uint64_t tc = 0;
+                                            const uint64_t tcva = TranslateGpuVaSpanIpc(gva + copied + got, &tc);
+                                            if (tcva < 0x100000ull || tcva >= 0x4000000000ull || tc == 0) {
+                                                span_ok = false;
+                                                break;
+                                            }
+                                            const uint64_t take = (4ull - got < tc) ? (4ull - got) : tc;
+                                            std::memcpy(tail_b + got, fastmem_base_ + tcva, static_cast<size_t>(take));
+                                            got += take;
                                         }
-                                        const uint64_t take = (4ull - got < tc) ? (4ull - got) : tc;
-                                        std::memcpy(tail_b + got, fastmem_base_ + tcva, static_cast<size_t>(take));
-                                        got += take;
+                                        if (!span_ok) break;
+                                        uint32_t tw = 0;
+                                        std::memcpy(&tw, tail_b, 4);
+                                        item.words.push_back(tw);
+                                        copied += 4ull;
                                     }
-                                    if (!span_ok) break;
-                                    uint32_t tw = 0;
-                                    std::memcpy(&tw, tail_b, 4);
-                                    item.words.push_back(tw);
-                                    copied += 4ull;
                                 }
+                                if (!span_ok) {
+                                    static uint32_t s_bad_span_logs = 0u;
+                                    if (s_bad_span_logs++ < 16u) {
+                                        platform::Log("nvdrv: WARNING SubmitGpfifo unmapped GPFIFO entry %u/%u (fd=%u gva=0x%llx words=%u copied=%llu/%llu)",
+                                                      ei, n, fd, static_cast<unsigned long long>(gva), words,
+                                                      static_cast<unsigned long long>(copied),
+                                                      static_cast<unsigned long long>(total_bytes));
+                                    }
+                                    item.words.resize_shrink(base_w);
+                                    continue;
+                                }
+                                append_ent(item, words, gva);
                             }
-                            if (!span_ok) {
-                                item.words.resize(base_w);
-                                continue;
+                            if (item.words.size() + pend_words >= kMaxSubmitChunkWords && ei + 1u < n) {
+                                flush_mid_chunk(item, n - (ei + 1u));
                             }
-                            item.entry_lengths.push_back(words);
-                            item.entry_gvas.push_back(gva);
                         }
+                        flush_pend(item);
                         if (!item.entry_lengths.empty() || bumped_sp1) {
+                            item.pre_syncpt1 = pre_sp1;
+                            item.post_syncpt1 = post_sp1;
                             pthread_mutex_lock(&gpu_mtx_);
                             item.submit_ns = submit_ns;
                             item.queued_ns = platform::NowNs();
                             gpu_queue_.push_back(std::move(item));
                             pthread_cond_signal(&gpu_cv_);
+                            if (gpu_local_free_pool_.empty() && !gpu_free_pool_.empty()) {
+                                gpu_local_free_pool_.swap(gpu_free_pool_);
+                            }
                             pthread_mutex_unlock(&gpu_mtx_);
+                        } else if (item.words.capacity() > 0u) {
+                            if (gpu_local_free_pool_.size() < 24u) {
+                                gpu_local_free_pool_.push_back(std::move(item));
+                            }
                         }
+                        pthread_mutex_unlock(&gpfifo_submit_mtx_);
+                        pthread_mutex_lock(&ipc_mtx_);
                     } else if (bumped_sp1) {
                         EnsureGpuThreadStarted();
                         GpuWorkItem item{};
@@ -8478,12 +9090,14 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         item.pre_syncpt1 = post_sp1 - sp_inc;
                         item.post_syncpt1 = post_sp1;
                         item.channel = static_cast<int32_t>(fd);
+                        pthread_mutex_lock(&gpfifo_submit_mtx_);
                         pthread_mutex_lock(&gpu_mtx_);
                         item.submit_ns = submit_ns;
                         item.queued_ns = platform::NowNs();
                         gpu_queue_.push_back(std::move(item));
                         pthread_cond_signal(&gpu_cv_);
                         pthread_mutex_unlock(&gpu_mtx_);
+                        pthread_mutex_unlock(&gpfifo_submit_mtx_);
                     }
                 }
             } else if (io_code == 0x0101u) { // NVMAP_IOC_CREATE
@@ -8524,6 +9138,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     std::memcpy(&h, fastmem_base_ + out_addr, 4);
                     auto hit = nv_nvmap_handles_.find(h);
                     if (hit != nv_nvmap_handles_.end()) {
+                        host1x_video_.FreeNvMapHandle(h);
                         std::memcpy(fastmem_base_ + out_addr + 8, &hit->second.cpu_addr, 8);
                         std::memcpy(fastmem_base_ + out_addr + 16, &hit->second.size, 4);
                         nv_nvmap_handles_.erase(hit);
@@ -8626,6 +9241,31 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                                 acc_guest_sp_wait_ns_.fetch_add(platform::NowNs() - t_spg0, std::memory_order_relaxed);
                                 pthread_mutex_lock(&ipc_mtx_);
                                 if (static_cast<int32_t>(cur_v - thresh) < 0) nv_err = 0x5u; // NvResult::Timeout
+                            } else if (sp_id >= 30u && sp_id < 46u) {
+                                pthread_mutex_unlock(&ipc_mtx_);
+                                const bool infinite = (timeout_us == 0xFFFFFFFFu);
+                                const uint64_t deadline_ns = infinite ? 0ull
+                                    : (platform::NowNs() + static_cast<uint64_t>(timeout_us) * 1000ull);
+                                pthread_mutex_lock(&host1x_sp_mtx_);
+                                while (!gpu_stop_ &&
+                                       static_cast<int32_t>((cur_v = __atomic_load_n(&syncpoints_[sp_id], __ATOMIC_ACQUIRE)) - thresh) < 0) {
+                                    if (infinite) {
+                                        pthread_cond_wait(&host1x_sp_cv_, &host1x_sp_mtx_);
+                                    } else {
+                                        const uint64_t now = platform::NowNs();
+                                        if (now >= deadline_ns) break;
+                                        struct timespec ts {};
+                                        clock_gettime(CLOCK_REALTIME, &ts);
+                                        const uint64_t rem = std::min<uint64_t>(deadline_ns - now, 250'000'000ull);
+                                        ts.tv_sec += static_cast<time_t>(rem / 1'000'000'000ull);
+                                        ts.tv_nsec += static_cast<long>(rem % 1'000'000'000ull);
+                                        if (ts.tv_nsec >= 1'000'000'000l) { ts.tv_sec += 1; ts.tv_nsec -= 1'000'000'000l; }
+                                        pthread_cond_timedwait(&host1x_sp_cv_, &host1x_sp_mtx_, &ts);
+                                    }
+                                }
+                                pthread_mutex_unlock(&host1x_sp_mtx_);
+                                pthread_mutex_lock(&ipc_mtx_);
+                                if (static_cast<int32_t>(cur_v - thresh) < 0) nv_err = 0x5u; // NvResult::Timeout
                             } else {
                                 pthread_mutex_unlock(&ipc_mtx_);
                                 const uint64_t deadline = platform::NowNs() +
@@ -8644,7 +9284,9 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     }
                 }
             } else if (dev_kind == NvDevKind::NvDec || dev_kind == NvDevKind::Vic) {
-                const uint32_t ch_syncpt = (dev_kind == NvDevKind::NvDec) ? 30u : 31u;
+                uint32_t ch_syncpt = (dev_kind == NvDevKind::NvDec) ? 30u : 31u;
+                auto spit = nv_fd_host1x_sp_.find(fd);
+                if (spit != nv_fd_host1x_sp_.end()) ch_syncpt = spit->second;
                 if (io_code == 0x4801u) { // SetNVMAPfd
                     // Accepted.
                 } else if (io_code == 0x0002u) { // GetSyncpoint
@@ -8673,20 +9315,14 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                             const uint64_t eoff = out_addr + 12u + static_cast<uint64_t>(ei) * 8u;
                             uint32_t mh = 0;
                             std::memcpy(&mh, fastmem_base_ + eoff, 4);
-                            auto pit = nv_nvdec_pins_.find(mh);
-                            uint32_t pin_addr = 0;
-                            if (pit != nv_nvdec_pins_.end()) {
-                                pin_addr = pit->second;
-                            } else {
-                                uint32_t sz = 0x1000u;
-                                auto hit = nv_nvmap_handles_.find(mh);
-                                if (hit != nv_nvmap_handles_.end() && hit->second.size > sz) {
-                                    sz = (hit->second.size + 0xFFFu) & ~0xFFFu;
-                                }
-                                pin_addr = nv_nvdec_pin_next_;
-                                nv_nvdec_pin_next_ += sz;
-                                nv_nvdec_pins_[mh] = pin_addr;
+                            uint64_t cpu_va = 0;
+                            uint64_t sz = 0x1000u;
+                            auto hit = nv_nvmap_handles_.find(mh);
+                            if (hit != nv_nvmap_handles_.end()) {
+                                cpu_va = hit->second.cpu_addr;
+                                if (hit->second.size > sz) sz = hit->second.size;
                             }
+                            const uint32_t pin_addr = host1x_video_.MapBuffer(mh, cpu_va, sz);
                             std::memcpy(fastmem_base_ + eoff + 4u, &pin_addr, 4);
                         }
                     }
@@ -8700,7 +9336,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                             const uint64_t eoff = out_addr + 12u + static_cast<uint64_t>(ei) * 8u;
                             uint32_t mh = 0;
                             std::memcpy(&mh, fastmem_base_ + eoff, 4);
-                            nv_nvdec_pins_.erase(mh);
+                            host1x_video_.UnmapBuffer(mh);
                         }
                         std::memset(fastmem_base_ + out_addr, 0, static_cast<size_t>(out_sz));
                     }
@@ -8714,6 +9350,30 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         const uint64_t fence_n = hdr[3];
                         const uint64_t syncpt_off = 16ull + cmd_n * 12ull + reloc_n * 16ull + reloc_n * 4ull;
                         const uint64_t fence_off = syncpt_off + syncpt_n * 20ull;
+                        const auto chit = nv_fd_host1x_ch_.find(fd);
+                        const bool have_ch = (chit != nv_fd_host1x_ch_.end() && chit->second != 0u);
+                        bool pushed_any_cmd = false;
+                        if (have_ch && cmd_n > 0ull) {
+                            for (uint64_t ci = 0; ci < cmd_n; ++ci) {
+                                const uint64_t coff = 16ull + ci * 12ull;
+                                if (coff + 12ull > out_sz) break;
+                                uint32_t cb_mem_id = 0, cb_off = 0, cb_words = 0;
+                                std::memcpy(&cb_mem_id, fastmem_base_ + out_addr + coff + 0ull, 4);
+                                std::memcpy(&cb_off,    fastmem_base_ + out_addr + coff + 4ull, 4);
+                                std::memcpy(&cb_words,  fastmem_base_ + out_addr + coff + 8ull, 4);
+                                if (cb_words == 0u || cb_words > 262144u) continue;
+                                auto hit = nv_nvmap_handles_.find(cb_mem_id);
+                                if (hit == nv_nvmap_handles_.end() || hit->second.cpu_addr == 0ull) continue;
+                                const uint64_t need_bytes = static_cast<uint64_t>(cb_off) +
+                                                            static_cast<uint64_t>(cb_words) * 4ull;
+                                if (need_bytes > hit->second.size) continue;
+                                host1x_video_.Submit(
+                                    chit->second,
+                                    reinterpret_cast<const uint32_t*>(fastmem_base_ + hit->second.cpu_addr + cb_off),
+                                    static_cast<size_t>(cb_words));
+                                pushed_any_cmd = true;
+                            }
+                        }
                         for (uint64_t si = 0; si < syncpt_n; ++si) {
                             const uint64_t soff = syncpt_off + si * 20ull;
                             if (soff + 8ull > out_sz) break;
@@ -8721,10 +9381,16 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                             std::memcpy(&sp_id, fastmem_base_ + out_addr + soff, 4);
                             std::memcpy(&incrs, fastmem_base_ + out_addr + soff + 4ull, 4);
                             const uint32_t slot_sp = sp_id % kMaxSyncpoints;
-                            const uint32_t new_val = __atomic_add_fetch(&syncpoints_[slot_sp], incrs, __ATOMIC_RELEASE);
-                            MirrorSyncptValue(slot_sp, new_val);
+                            const uint32_t thresh = __atomic_add_fetch(&host1x_submitted_syncpt_[slot_sp], incrs, __ATOMIC_RELEASE);
+                            if (!pushed_any_cmd && incrs > 0u) {
+                                const uint32_t new_val = __atomic_add_fetch(&syncpoints_[slot_sp], incrs, __ATOMIC_RELEASE);
+                                MirrorSyncptValue(slot_sp, new_val);
+                                pthread_mutex_lock(&host1x_sp_mtx_);
+                                pthread_cond_broadcast(&host1x_sp_cv_);
+                                pthread_mutex_unlock(&host1x_sp_mtx_);
+                            }
                             if (si < fence_n && fence_off + (si + 1ull) * 4ull <= out_sz) {
-                                std::memcpy(fastmem_base_ + out_addr + fence_off + si * 4ull, &new_val, 4);
+                                std::memcpy(fastmem_base_ + out_addr + fence_off + si * 4ull, &thresh, 4);
                             }
                         }
                     }
@@ -8737,10 +9403,24 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             return kResultSuccess;
         }
         if (cmd_id == 2) { // Close(fd)
+            auto h1x_it = nv_fd_host1x_ch_.find(args[0]);
+            if (h1x_it != nv_fd_host1x_ch_.end()) {
+                host1x_video_.CloseChannel(h1x_it->second);
+                nv_fd_host1x_ch_.erase(h1x_it);
+            }
+            nv_fd_host1x_sp_.erase(args[0]);
             nv_fd_kind_.erase(args[0]);
             nv_as_state_.erase(args[0]);
             nv_ch_user_data_.erase(args[0]);
             nv_ch_syncpt_.erase(args[0]);
+            for (auto qit = nv_query_events_.begin(); qit != nv_query_events_.end(); ) {
+                if ((qit->first >> 32) == args[0]) qit = nv_query_events_.erase(qit);
+                else ++qit;
+            }
+            static uint32_t s_nv_close_logs = 0u;
+            if (++s_nv_close_logs <= 32u) {
+                platform::Log("nvdrv: Close(fd=%u)", args[0]);
+            }
             const uint32_t out[2] = {0u, 0u};
             WriteCmifResponse(tls, kResultSuccess, 0, out, 2, is_domain);
             return kResultSuccess;
@@ -9052,7 +9732,9 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
         }
         if (purchase_child || svc == ServiceKind::AocPurchaseEvent) {
             constexpr uint64_t kResultNoPurchasedProductInfo = (400ull << 9) | 164ull;
-            if (cmd_id == 2) { // GetPurchasedEvent. No purchase is signaled.
+            if (cmd_id == 0 || cmd_id == 1) { // SetDefaultDeliveryTarget / SetDeliveryTarget
+                WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain);
+            } else if (cmd_id == 2) { // GetPurchasedEvent. No purchase is signaled.
                 if (aoc_purchased_ev_ == 0u) aoc_purchased_ev_ = next_event_handle_++;
                 WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain, 0, aoc_purchased_ev_);
             } else if (cmd_id == 3 || cmd_id == 4) {
@@ -9085,46 +9767,91 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain);
             return kResultSuccess;
         }
-        if (cmd_id != 2 && cmd_id != 3 && cmd_id != 5) {
-            // No preparation, mount, contents manager or other rights service.
+        if (cmd_id != 2 && cmd_id != 3 && cmd_id != 5 && cmd_id != 7 && cmd_id != 11 && cmd_id != 12) {
+            // No unimplemented contents manager or online rights service.
             WriteCmifResponse(tls, kResultHipcNotSupported, 0, nullptr, 0, is_domain);
             return kResultSuccess;
         }
-        // Count and list only content this service can prepare and mount. Local
-        // package layers can identify the base ID but are not installed add-ons.
-        if (cmd_id == 2 || cmd_id == 3) {
-            if (cmd_id == 3 && args[0] != 0u) {
-                WriteCmifResponse(tls, 0x200ull | 128ull, 0, nullptr, 0, is_domain);
-            } else {
-                const uint32_t count = 0;
-                WriteCmifResponse(tls, kResultSuccess, 0, &count, 1, is_domain);
-            }
-            return kResultSuccess;
-        }
+        // Count, list, and prepare only local addon data storages bundled in the
+        // active NUP container that fsp-srv OpenDataStorageByDataId can mount.
         auto get_base_tid = [](uint64_t tid) -> uint64_t { return tid & ~0x1FFFull; };
         auto get_sw1_tid = [](uint64_t tid) -> uint64_t {
             return ((tid >> 56) == 0x04ull) ? ((tid & 0x00FFFFFFFFFFFFFFull) | 0x0100000000000000ull) : tid;
         };
         const uint64_t own_base = get_base_tid(program_id_);
         const uint64_t sw1_base = get_sw1_tid(own_base);
+        std::vector<uint64_t> all_addons;
+        if (nup_ != nullptr && nup_->IsOpen()) {
+            for (const auto& pkg : nup_->Packages()) {
+                if (pkg.kind == loader::NupArchive::kPkgAddon && pkg.romfs_dir != loader::NupArchive::kNoDir) {
+                    if (std::find(all_addons.begin(), all_addons.end(), pkg.title_id) == all_addons.end()) {
+                        all_addons.push_back(pkg.title_id);
+                    }
+                }
+            }
+            std::sort(all_addons.begin(), all_addons.end());
+        }
         auto has_base = [&](uint64_t base) {
-            if (!nup_ || !nup_->IsOpen()) return false;
-            const auto& packages = nup_->Packages();
-            return std::any_of(packages.begin(), packages.end(), [&](const auto& p) {
-                return p.kind == loader::NupArchive::kPkgAddon &&
-                       p.romfs_dir != loader::NupArchive::kNoDir && get_base_tid(p.title_id) == base;
-            });
+            return std::any_of(all_addons.begin(), all_addons.end(),
+                               [&](uint64_t tid) { return get_base_tid(tid) == base; });
         };
         const uint64_t match_base = (sw1_base != own_base && !has_base(own_base) && has_base(sw1_base))
                                         ? sw1_base
                                         : own_base;
         const uint64_t aoc_base_id = match_base + 0x1000ull;
-        { // GetAddOnContentBaseId -> u64
+        std::vector<uint32_t> aoc_indices;
+        for (uint64_t tid : all_addons) {
+            if (get_base_tid(tid) == match_base) {
+                aoc_indices.push_back(static_cast<uint32_t>(tid & 0x7FFu));
+            }
+        }
+        if (cmd_id == 2) { // CountAddOnContent -> u32
+            const uint32_t out[1] = {static_cast<uint32_t>(aoc_indices.size())};
+            if (out[0] > 0u) {
+                platform::Log("aoc: CountAddOnContent -> %u (base=%016llX)",
+                              out[0], static_cast<unsigned long long>(aoc_base_id));
+            }
+            WriteCmifResponse(tls, kResultSuccess, 0, out, 1, is_domain);
+            return kResultSuccess;
+        }
+        if (cmd_id == 3) { // ListAddOnContent(u32 offset, u32 count) -> (u32 written, B/C u32[])
+            const uint32_t offset = args[0];
+            const uint32_t req_cnt = args[1];
+            if (offset > aoc_indices.size()) {
+                WriteCmifResponse(tls, 0x200ull | 128ull, 0, nullptr, 0, is_domain);
+                return kResultSuccess;
+            }
+            uint64_t dst_va = 0, dst_sz = 0;
+            const bool have_dst = GetCmifRecvBuffer(tls, 0, &dst_va, &dst_sz);
+            const uint32_t avail = static_cast<uint32_t>(aoc_indices.size() - offset);
+            const uint32_t cap = have_dst ? static_cast<uint32_t>(dst_sz / sizeof(uint32_t)) : 0u;
+            const uint32_t take = std::min({avail, req_cnt, cap});
+            if (take > 0u && fastmem_base_ != nullptr) {
+                std::memcpy(fastmem_base_ + dst_va, aoc_indices.data() + offset, take * sizeof(uint32_t));
+                cpu::MarkGuestDirtyPages(ActiveDirtyPages(), dst_va, take * sizeof(uint32_t));
+            }
+            if (take > 0u) {
+                platform::Log("aoc: ListAddOnContent(ofs=%u, req=%u) -> %u", offset, req_cnt, take);
+            }
+            const uint32_t out[1] = {take};
+            WriteCmifResponse(tls, kResultSuccess, 0, out, 1, is_domain);
+            return kResultSuccess;
+        }
+        if (cmd_id == 5) { // GetAddOnContentBaseId -> u64
             const uint32_t out[2] = {static_cast<uint32_t>(aoc_base_id & 0xFFFFFFFFu),
                                      static_cast<uint32_t>(aoc_base_id >> 32)};
             WriteCmifResponse(tls, kResultSuccess, 0, out, 2, is_domain);
             return kResultSuccess;
         }
+        if (cmd_id == 7) { // PrepareAddOnContent(s32 addon_index)
+            const bool present = std::find(aoc_indices.begin(), aoc_indices.end(), args[0]) != aoc_indices.end();
+            WriteCmifResponse(tls, present ? kResultSuccess : kResultHipcNotSupported, 0, nullptr, 0, is_domain);
+            return kResultSuccess;
+        }
+        // cmd_id == 11 (NotifyMountAddOnContent) / cmd_id == 12 (NotifyUnmountAddOnContent)
+        WriteCmifResponse(tls, !aoc_indices.empty() ? kResultSuccess : kResultHipcNotSupported,
+                          0, nullptr, 0, is_domain);
+        return kResultSuccess;
     } else if (svc == ServiceKind::Friend) {
         // Horizon friend:{u,a,m,v,s} (IServiceCreator -> IFriendService / INotificationService).
         // Critical: INotificationService::Pop (cmd 2) must return Account::ResultNoNotifications
@@ -9277,6 +10004,28 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
         WriteCmifResponse(tls, kResultSuccess, 0, zero, 2, is_domain);
         return kResultSuccess;
     } else if (svc == ServiceKind::GenericStub) {
+        {
+            const char* gname = handle_name_[slot][0] ? handle_name_[slot] : "?";
+            size_t empty_idx = kGenericStubStatsCap;
+            bool found = false;
+            for (size_t i = 0; i < kGenericStubStatsCap; ++i) {
+                if (generic_stub_stats_[i].count == 0u) {
+                    if (empty_idx == kGenericStubStatsCap) empty_idx = i;
+                } else if (generic_stub_stats_[i].cmd_id == cmd_id &&
+                           std::strncmp(generic_stub_stats_[i].name, gname, 16) == 0) {
+                    ++generic_stub_stats_[i].count;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && empty_idx < kGenericStubStatsCap) {
+                const size_t glen = ::strnlen(gname, 15u);
+                std::memcpy(generic_stub_stats_[empty_idx].name, gname, glen);
+                generic_stub_stats_[empty_idx].name[glen] = '\0';
+                generic_stub_stats_[empty_idx].cmd_id = cmd_id;
+                generic_stub_stats_[empty_idx].count = 1u;
+            }
+        }
         if (std::strncmp(handle_name_[slot], "prepo:", 6) == 0) {
             // IPrepoService: SaveReport* / RequestImmediateTransmission / GetTransmissionStatusHandle
             const uint32_t zero[2] = {0u, 0u};
@@ -9328,7 +10077,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                                 (is_domain && dom_kind == DomainObjKind::SslContext);
             const bool is_conn = (std::strcmp(handle_name_[slot], "ssl:con") == 0) ||
                                  (is_domain && dom_kind == DomainObjKind::SslConnection);
-            if (!is_ctx && !is_conn && cmd_id == 0) { // CreateContext -> ISslContext
+            if (!is_ctx && !is_conn && (cmd_id == 0 || cmd_id == 100)) { // CreateContext / CreateContextForSystem -> ISslContext
                 if (is_domain) {
                     WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, alloc_dom_obj(DomainObjKind::SslContext));
                 } else {
@@ -9355,6 +10104,77 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             }
             const uint32_t zero[2] = {0u, 0u};
             WriteCmifResponse(tls, kResultSuccess, 0, zero, 2, is_domain);
+            return kResultSuccess;
+        }
+        if (std::strcmp(handle_name_[slot], "csrng") == 0) {
+            if (cmd_id == 0) { // GenerateRandomBytes
+                const uint32_t num_x = (tls[0] >> 16) & 0xFu;
+                const uint32_t num_a = (tls[0] >> 20) & 0xFu;
+                const uint32_t num_b = (tls[0] >> 24) & 0xFu;
+                const uint32_t num_w = (tls[0] >> 28) & 0xFu;
+                const uint32_t raw_words = tls[1] & 0x3FFu;
+                const uint32_t c_flags = (tls[1] >> 10) & 0xFu;
+                const uint32_t num_c = (c_flags == 2u) ? 1u : ((c_flags >= 3u) ? (c_flags - 2u) : 0u);
+                uint32_t dw = 2;
+                if ((tls[1] >> 31) & 1u) {
+                    const uint32_t sh = tls[dw++];
+                    if (sh & 1u) dw += 2;
+                    dw += ((sh >> 1) & 0xFu) + ((sh >> 5) & 0xFu);
+                }
+                const uint32_t b_start = dw + num_x * 2u + num_a * 3u;
+                const uint32_t c_start = b_start + num_b * 3u + num_w * 3u + raw_words;
+                uint64_t dst_addr = 0, dst_sz = 0;
+                if (num_b > 0 && b_start + 3u <= 64u) {
+                    const uint32_t w0 = tls[b_start], w1 = tls[b_start + 1], w2 = tls[b_start + 2];
+                    dst_sz = static_cast<uint64_t>(w0) | (static_cast<uint64_t>((w2 >> 24) & 0xFu) << 32);
+                    dst_addr = static_cast<uint64_t>(w1) | (static_cast<uint64_t>((w2 >> 28) & 0xFu) << 32) |
+                               (static_cast<uint64_t>((w2 >> 2) & 0x7u) << 36);
+                }
+                if ((dst_addr == 0 || dst_sz == 0) && num_c > 0 && c_start + 2u <= 64u) {
+                    const uint32_t w0 = tls[c_start], w1 = tls[c_start + 1];
+                    dst_addr = static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1 & 0xFFFFu) << 32);
+                    dst_sz = (w1 >> 16) & 0xFFFFu;
+                }
+                if (fastmem_base_ != nullptr && dst_addr >= 0x100000ull && dst_addr < 0x3F80000000ull &&
+                    dst_sz > 0u && dst_sz <= 0x3F80000000ull - dst_addr && dst_sz <= (16ull << 20)) {
+                    FillRandomBytes(fastmem_base_ + dst_addr, static_cast<size_t>(dst_sz));
+                    cpu::MarkGuestDirtyPages(ActiveDirtyPages(), dst_addr, static_cast<size_t>(dst_sz));
+                }
+            }
+            WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain);
+            return kResultSuccess;
+        }
+        if (std::strcmp(handle_name_[slot], "bt") == 0) {
+            if (cmd_id == 9) { // IBluetoothUser::RegisterBleEvent
+                if (bt_ble_event_ == 0u) bt_ble_event_ = AllocEventHandle();
+                WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain, 0, bt_ble_event_);
+                return kResultSuccess;
+            }
+            WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain);
+            return kResultSuccess;
+        }
+        if (std::strcmp(handle_name_[slot], "btm:u") == 0 ||
+            std::strcmp(handle_name_[slot], "btm:u:core") == 0) {
+            const bool is_core = (std::strcmp(handle_name_[slot], "btm:u:core") == 0) ||
+                                 (is_domain && dom_kind == DomainObjKind::BtmUserCore);
+            if (!is_core && cmd_id == 0) { // IBtmUser::GetCore
+                if (is_domain) {
+                    WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, alloc_dom_obj(DomainObjKind::BtmUserCore));
+                } else {
+                    const uint32_t sub_h = AllocHandle(ServiceKind::GenericStub);
+                    if (sub_h != 0) std::memcpy(handle_name_[sub_h - 0x10000u], "btm:u:core", 11);
+                    WriteCmifResponse(tls, kResultSuccess, sub_h, nullptr, 0, false);
+                }
+                return kResultSuccess;
+            }
+            if (is_core && (cmd_id == 0 || cmd_id == 17 || cmd_id == 26 || cmd_id == 33)) {
+                // AcquireBleScanEvent / Connection / ServiceDiscovery / MtuConfig
+                if (btm_ble_event_ == 0u) btm_ble_event_ = AllocEventHandle();
+                const uint32_t out_valid[2] = {1u, 0u};
+                WriteCmifResponse(tls, kResultSuccess, 0, out_valid, 2, is_domain, 0, btm_ble_event_);
+                return kResultSuccess;
+            }
+            WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain);
             return kResultSuccess;
         }
         if (std::strncmp(handle_name_[slot], "nfp:", 4) == 0) {
@@ -9545,6 +10365,105 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 WriteCmifResponse(tls, kResultSuccess, 0, out, 2, is_domain);
                 return kResultSuccess;
             }
+            if (cmd_id == 5) { // Select(nfds, pad, timeval{sec, usec}, timeout_is_null)
+                const int32_t nfds = static_cast<int32_t>(args[0]);
+                const int64_t t_sec = static_cast<int64_t>(
+                    static_cast<uint64_t>(args[2]) | (static_cast<uint64_t>(args[3]) << 32));
+                const int64_t t_usec = static_cast<int64_t>(
+                    static_cast<uint64_t>(args[4]) | (static_cast<uint64_t>(args[5]) << 32));
+                const bool timeout_is_null = (args[6] & 0xFFu) != 0u;
+                if (nfds < 0 || (!timeout_is_null && (t_sec < 0 || t_usec < 0 || t_usec >= 1'000'000))) {
+                    const uint32_t out[2] = {0xFFFFFFFFu, 22u}; // -1, EINVAL
+                    WriteCmifResponse(tls, kResultSuccess, 0, out, 2, is_domain);
+                    return kResultSuccess;
+                }
+                const uint32_t num_x = (tls[0] >> 16) & 0xFu;
+                const uint32_t num_a = (tls[0] >> 20) & 0xFu;
+                const uint32_t num_b = (tls[0] >> 24) & 0xFu;
+                uint64_t b_addrs[3]{}, b_szs[3]{};
+                if (num_b > 0) {
+                    uint32_t dw = 2;
+                    if ((tls[1] >> 31) & 1u) {
+                        const uint32_t sh = tls[dw++];
+                        if (sh & 1u) dw += 2;
+                        dw += ((sh >> 1) & 0xFu) + ((sh >> 5) & 0xFu);
+                    }
+                    dw += num_x * 2u + num_a * 3u;
+                    const uint32_t nb = num_b < 3u ? num_b : 3u;
+                    for (uint32_t bi = 0; bi < nb; ++bi) {
+                        const uint32_t w0 = tls[dw + bi * 3u];
+                        const uint32_t w1 = tls[dw + bi * 3u + 1u];
+                        const uint32_t w2 = tls[dw + bi * 3u + 2u];
+                        b_szs[bi] = static_cast<uint64_t>(w0) | (static_cast<uint64_t>((w2 >> 24) & 0xFu) << 32);
+                        b_addrs[bi] = static_cast<uint64_t>(w1) | (static_cast<uint64_t>((w2 >> 28) & 0xFu) << 32) |
+                                      (static_cast<uint64_t>((w2 >> 2) & 0x7u) << 36);
+                    }
+                }
+                const bool wait_forever = timeout_is_null || (t_sec > INT32_MAX);
+                const bool should_sleep = wait_forever || t_sec > 0 || t_usec > 0;
+                int32_t ret = 0;
+                uint32_t ready_rd_fd = UINT32_MAX;
+                if (should_sleep) {
+                    pthread_mutex_lock(&bsd_mtx_);
+                    const uint64_t start_w = bsd_write_epoch_;
+                    const uint64_t start_c = bsd_close_epoch_;
+                    pthread_mutex_unlock(&ipc_mtx_);
+                    struct timespec ts{};
+                    clock_gettime(CLOCK_REALTIME, &ts);
+                    auto add_ns = [](struct timespec base, int64_t ns) {
+                        base.tv_sec += ns / 1'000'000'000ll;
+                        base.tv_nsec += ns % 1'000'000'000ll;
+                        if (base.tv_nsec >= 1'000'000'000ll) {
+                            base.tv_sec += 1;
+                            base.tv_nsec -= 1'000'000'000ll;
+                        }
+                        return base;
+                    };
+                    if (!wait_forever) {
+                        int64_t wait_ns = t_sec * 1'000'000'000ll + t_usec * 1'000ll;
+                        if (wait_ns > 1'000'000'000ll) wait_ns = 1'000'000'000ll;
+                        const struct timespec dl = add_ns(ts, wait_ns);
+                        while (!bsd_shutdown_ && bsd_write_epoch_ == start_w && bsd_close_epoch_ == start_c) {
+                            if (pthread_cond_timedwait(&bsd_cv_, &bsd_mtx_, &dl) != 0) break;
+                        }
+                    } else {
+                        while (!bsd_shutdown_ && bsd_write_epoch_ == start_w && bsd_close_epoch_ == start_c) {
+                            clock_gettime(CLOCK_REALTIME, &ts);
+                            const struct timespec dl = add_ns(ts, 200'000'000ll);
+                            pthread_cond_timedwait(&bsd_cv_, &bsd_mtx_, &dl);
+                        }
+                    }
+                    const bool woke_write = (bsd_write_epoch_ != start_w);
+                    pthread_mutex_unlock(&bsd_mtx_);
+                    pthread_mutex_lock(&ipc_mtx_);
+                    if (woke_write && nfds > 0 && b_addrs[0] >= 0x100000ull &&
+                        b_addrs[0] + b_szs[0] <= 0x4000000000ull && b_szs[0] >= 8ull) {
+                        uint64_t rd_mask = 0ull;
+                        std::memcpy(&rd_mask, fastmem_base_ + b_addrs[0], 8);
+                        const uint64_t hit = rd_mask & bsd_loopback_mask_;
+                        if (hit != 0ull) {
+                            ready_rd_fd = static_cast<uint32_t>(__builtin_ctzll(hit));
+                            ret = 1;
+                        }
+                    }
+                }
+                const uint64_t set_bytes = ((static_cast<uint64_t>(nfds) + 63ull) / 64ull) * 8ull;
+                for (uint32_t bi = 0; bi < 3u; ++bi) {
+                    if (b_addrs[bi] >= 0x100000ull && b_szs[bi] > 0ull &&
+                        b_addrs[bi] + b_szs[bi] <= 0x4000000000ull) {
+                        const size_t clr = static_cast<size_t>(b_szs[bi] < set_bytes ? b_szs[bi] : set_bytes);
+                        if (clr > 0u) std::memset(fastmem_base_ + b_addrs[bi], 0, clr);
+                    }
+                }
+                if (ret == 1 && ready_rd_fd < 64u && b_addrs[0] >= 0x100000ull && b_szs[0] >= 8ull &&
+                    b_addrs[0] + 8ull <= 0x4000000000ull) {
+                    const uint64_t out_mask = 1ull << ready_rd_fd;
+                    std::memcpy(fastmem_base_ + b_addrs[0], &out_mask, 8);
+                }
+                const uint32_t out[2] = {static_cast<uint32_t>(ret), 0u};
+                WriteCmifResponse(tls, kResultSuccess, 0, out, 2, is_domain);
+                return kResultSuccess;
+            }
             if (cmd_id == 6) { // Poll(nfds, timeout_ms)
                 const int32_t nfds = static_cast<int32_t>(args[0]);
                 const int32_t timeout_ms = static_cast<int32_t>(args[1]);
@@ -9639,39 +10558,58 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 return kResultSuccess;
             }
         }
-        if (is_domain && std::strncmp(handle_name_[slot], "nifm:", 5) == 0) {
+        if (std::strncmp(handle_name_[slot], "nifm:", 5) == 0) {
             constexpr uint64_t kResultNoInternet = (300ull << 9) | 110ull;
-            if (dom_kind == DomainObjKind::Root && (cmd_id == 4 || cmd_id == 5)) { // CreateGeneralService*
-                WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, alloc_dom_obj(DomainObjKind::NifmGeneral));
+            const bool is_gen = (std::strcmp(handle_name_[slot], "nifm:gen") == 0) ||
+                                (is_domain && dom_kind == DomainObjKind::NifmGeneral);
+            const bool is_req = (std::strcmp(handle_name_[slot], "nifm:req") == 0) ||
+                                (is_domain && dom_kind == DomainObjKind::NifmRequest);
+            if (!is_gen && !is_req && (cmd_id == 4 || cmd_id == 5)) { // CreateGeneralService*
+                if (is_domain) {
+                    WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, alloc_dom_obj(DomainObjKind::NifmGeneral));
+                } else {
+                    const uint32_t sub_h = AllocHandle(ServiceKind::GenericStub);
+                    if (sub_h != 0) std::memcpy(handle_name_[sub_h - 0x10000u], "nifm:gen", 9);
+                    WriteCmifResponse(tls, kResultSuccess, sub_h, nullptr, 0, false);
+                }
                 return kResultSuccess;
             }
-            if (dom_kind == DomainObjKind::NifmGeneral) {
+            if (is_gen) {
                 if (cmd_id == 1) { // GetClientId
                     const uint32_t out[2] = {1u, 0u};
-                    WriteCmifResponse(tls, kResultSuccess, 0, out, 2, true);
+                    WriteCmifResponse(tls, kResultSuccess, 0, out, 2, is_domain);
                     return kResultSuccess;
                 }
                 if (cmd_id == 4) { // CreateRequest -> IRequest
-                    const uint32_t req_id = alloc_dom_obj(DomainObjKind::NifmRequest);
-                    nifm_requests_[req_id] = {};
-                    WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, req_id);
+                    if (is_domain) {
+                        const uint32_t req_id = alloc_dom_obj(DomainObjKind::NifmRequest);
+                        nifm_requests_[req_id] = {};
+                        WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, req_id);
+                    } else {
+                        const uint32_t sub_h = AllocHandle(ServiceKind::GenericStub);
+                        if (sub_h != 0) {
+                            std::memcpy(handle_name_[sub_h - 0x10000u], "nifm:req", 9);
+                            nifm_requests_[sub_h] = {};
+                        }
+                        WriteCmifResponse(tls, kResultSuccess, sub_h, nullptr, 0, false);
+                    }
                     return kResultSuccess;
                 }
                 if (cmd_id == 18 || cmd_id == 21) { // GetCurrentIpAddress / GetCurrentIpConfigInfo
-                    WriteCmifResponse(tls, kResultNoInternet, 0, nullptr, 0, true);
+                    WriteCmifResponse(tls, kResultNoInternet, 0, nullptr, 0, is_domain);
                     return kResultSuccess;
                 }
                 const uint32_t zero[4] = {0u, 0u, 0u, 0u};
-                WriteCmifResponse(tls, kResultSuccess, 0, zero, 4, true);
+                WriteCmifResponse(tls, kResultSuccess, 0, zero, 4, is_domain);
                 return kResultSuccess;
             }
-            if (dom_kind == DomainObjKind::NifmRequest) {
+            if (is_req) {
                 constexpr uint64_t kResultPendingConnection = (111ull << 9) | 110ull;
                 constexpr uint64_t kResultNetCommDisabled = (1111ull << 9) | 110ull;
-                auto& req = nifm_requests_[in_dom_obj_id];
+                auto& req = nifm_requests_[is_domain ? in_dom_obj_id : session_handle];
                 if (cmd_id == 0) { // GetRequestState: 1=NotSubmitted/Invalid, 2=OnHold, 3=Accepted
                     const uint32_t st[2] = {req.state, 0u};
-                    WriteCmifResponse(tls, kResultSuccess, 0, st, 2, true);
+                    WriteCmifResponse(tls, kResultSuccess, 0, st, 2, is_domain);
                     return kResultSuccess;
                 }
                 if (cmd_id == 1) { // GetResult
@@ -9684,19 +10622,19 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         if (req.ev0 != 0 && signal_event_fn_) signal_event_fn_(signal_event_ctx_, req.ev0);
                         res = kResultPendingConnection;
                     }
-                    WriteCmifResponse(tls, res, 0, nullptr, 0, true);
+                    WriteCmifResponse(tls, res, 0, nullptr, 0, is_domain);
                     return kResultSuccess;
                 }
                 if (cmd_id == 2) { // GetSystemEventReadableHandles -> 2 copy event handles
                     if (req.ev0 == 0) req.ev0 = AllocEventHandle();
                     if (req.ev1 == 0) req.ev1 = AllocEventHandle();
                     if (req.state != 1u && signal_event_fn_) signal_event_fn_(signal_event_ctx_, req.ev0);
-                    WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, 0, req.ev0, req.ev1);
+                    WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain, 0, req.ev0, req.ev1);
                     return kResultSuccess;
                 }
                 if (cmd_id == 3) { // Cancel
                     req.state = 1u;
-                    WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true);
+                    WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain);
                     return kResultSuccess;
                 }
                 if (cmd_id == 4) { // Submit -> OnHold(2) & signal state event
@@ -9704,11 +10642,11 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         req.state = 2u;
                         if (req.ev0 != 0 && signal_event_fn_) signal_event_fn_(signal_event_ctx_, req.ev0);
                     }
-                    WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true);
+                    WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain);
                     return kResultSuccess;
                 }
                 const uint32_t zero[2] = {0u, 0u};
-                WriteCmifResponse(tls, kResultSuccess, 0, zero, 2, true);
+                WriteCmifResponse(tls, kResultSuccess, 0, zero, 2, is_domain);
                 return kResultSuccess;
             }
         }
@@ -10319,17 +11257,72 @@ bool IpcHle::IsSemDirectWord(uint64_t cpu_va) const {
 }
 
 void IpcHle::AddGpuReg(uint32_t handle, uint64_t cpu_va, uint64_t size) {
-    if (gpu_reg_count_ >= kMaxGpuRegs) return;
-    const uint32_t idx = static_cast<uint32_t>(gpu_reg_count_++);
-    gpu_regs_[idx] = {handle, cpu_va, size};
-    uint32_t slot = static_cast<uint32_t>((handle * 2654435761u) & (kGpuRegHashSize - 1u));
-    for (uint32_t p = 0; p < kGpuRegHashSize; ++p) {
-        const uint32_t i = (slot + p) & (kGpuRegHashSize - 1u);
-        if (gpu_reg_hash_[i] < 0) {
-            gpu_reg_hash_[i] = static_cast<int32_t>(idx);
-            break;
+    if (handle == 0u) return;
+    auto compact_regs = [&]() {
+        size_t live = 0;
+        for (size_t k = 0; k < gpu_reg_count_ && k < kMaxGpuRegs; ++k) {
+            if (gpu_regs_[k].handle != 0u) {
+                if (live != k) gpu_regs_[live] = gpu_regs_[k];
+                ++live;
+            }
+        }
+        for (size_t k = live; k < gpu_reg_count_ && k < kMaxGpuRegs; ++k) gpu_regs_[k] = {};
+        for (size_t i = 0; i < kGpuRegHashSize; ++i) gpu_reg_hash_[i] = -1;
+        for (size_t k = 0; k < live; ++k) {
+            const uint32_t s = static_cast<uint32_t>((gpu_regs_[k].handle * 2654435761u) & (kGpuRegHashSize - 1u));
+            for (uint32_t p = 0; p < kGpuRegHashSize; ++p) {
+                const uint32_t i = (s + p) & (kGpuRegHashSize - 1u);
+                if (gpu_reg_hash_[i] < 0) {
+                    gpu_reg_hash_[i] = static_cast<int32_t>(k);
+                    break;
+                }
+            }
+        }
+        gpu_reg_count_ = live;
+    };
+    if (gpu_reg_count_ >= kMaxGpuRegs) {
+        compact_regs();
+        if (gpu_reg_count_ >= kMaxGpuRegs) {
+            static uint32_t s_reg_full_logs = 0u;
+            if (s_reg_full_logs++ < 8u) {
+                platform::Log("nvdrv: WARNING gpu_regs_ full (%zu/%zu live) — dropping handle=%u",
+                              gpu_reg_count_, kMaxGpuRegs, handle);
+            }
+            return;
         }
     }
+    const uint32_t slot = static_cast<uint32_t>((handle * 2654435761u) & (kGpuRegHashSize - 1u));
+    uint32_t insert_i = kGpuRegHashSize;
+    for (uint32_t p = 0; p < kGpuRegHashSize; ++p) {
+        const uint32_t i = (slot + p) & (kGpuRegHashSize - 1u);
+        const int32_t cur = gpu_reg_hash_[i];
+        if (cur == -1) {
+            if (insert_i == kGpuRegHashSize) insert_i = i;
+            break;
+        }
+        if (cur == -2) {
+            if (insert_i == kGpuRegHashSize) insert_i = i;
+            continue;
+        }
+        if (gpu_regs_[cur].handle == handle) {
+            gpu_regs_[cur] = {handle, cpu_va, size};
+            return;
+        }
+    }
+    if (insert_i == kGpuRegHashSize) {
+        compact_regs();
+        for (uint32_t p = 0; p < kGpuRegHashSize; ++p) {
+            const uint32_t i = (slot + p) & (kGpuRegHashSize - 1u);
+            if (gpu_reg_hash_[i] < 0) {
+                insert_i = i;
+                break;
+            }
+        }
+        if (insert_i == kGpuRegHashSize || gpu_reg_count_ >= kMaxGpuRegs) return;
+    }
+    const uint32_t idx = static_cast<uint32_t>(gpu_reg_count_++);
+    gpu_regs_[idx] = {handle, cpu_va, size};
+    gpu_reg_hash_[insert_i] = static_cast<int32_t>(idx);
 }
 
 const IpcHle::GpuMemReg* IpcHle::FindGpuReg(uint32_t handle) const {
@@ -10338,8 +11331,8 @@ const IpcHle::GpuMemReg* IpcHle::FindGpuReg(uint32_t handle) const {
     for (uint32_t p = 0; p < kGpuRegHashSize; ++p) {
         const uint32_t i = (slot + p) & (kGpuRegHashSize - 1u);
         const int32_t idx = gpu_reg_hash_[i];
-        if (idx < 0) return nullptr;
-        if (gpu_regs_[idx].handle == handle) return &gpu_regs_[idx];
+        if (idx == -1) return nullptr;
+        if (idx >= 0 && gpu_regs_[idx].handle == handle) return &gpu_regs_[idx];
     }
     return nullptr;
 }
@@ -10350,20 +11343,211 @@ bool IpcHle::RemoveGpuReg(uint32_t handle, GpuMemReg* out_removed) {
     for (uint32_t p = 0; p < kGpuRegHashSize; ++p) {
         const uint32_t i = (slot + p) & (kGpuRegHashSize - 1u);
         const int32_t idx = gpu_reg_hash_[i];
-        if (idx < 0) return false;
-        if (gpu_regs_[idx].handle == handle) {
+        if (idx == -1) return false;
+        if (idx >= 0 && gpu_regs_[idx].handle == handle) {
             if (out_removed) *out_removed = gpu_regs_[idx];
-            // Zero handle in-place while keeping gpu_reg_hash_[i] >= 0 so open-addressing chains stay intact.
-            gpu_regs_[idx].handle = 0u;
+            gpu_regs_[idx] = {};
+            // Mark hash slot as tombstone (-2) so open-addressing probe chains stay intact
+            // while AddGpuReg can reuse both hash slots and reclaimed gpu_regs_ entries.
+            gpu_reg_hash_[i] = -2;
+            while (gpu_reg_count_ > 0 && gpu_regs_[gpu_reg_count_ - 1u].handle == 0u) {
+                --gpu_reg_count_;
+            }
             return true;
         }
     }
     return false;
 }
 
+size_t IpcHle::CompactGpuMaps() {
+    return CompactGpuMapsImpl(nullptr);
+}
+
+size_t IpcHle::CompactGpuMapsImpl(const GpuVaMap* extra_unmap) {
+    // Wait for any lock-free GPU/worker readers before rewriting gpu_maps_ and its bucket index.
+    // GpuThreadLoop never acquires ipc_mtx_, so draining here preserves caller references safely.
+    DrainGpuThread();
+    const size_t old_mc = gpu_map_count_.load(std::memory_order_relaxed);
+    if (old_mc == 0u) return 0u;
+
+    std::map<uint64_t, GpuVaMap> live;
+    auto apply_entry = [&](const GpuVaMap& m) {
+        if (m.size == 0ull) return;
+        const uint64_t m_lo = m.gpu_va;
+        if (m_lo > UINT64_MAX - m.size) return;
+        const uint64_t m_hi = m_lo + m.size;
+
+        auto it = live.lower_bound(m_lo);
+        if (it != live.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second.gpu_va + prev->second.size > m_lo) it = prev;
+        }
+
+        std::vector<GpuVaMap> split_pieces;
+        while (it != live.end() && it->second.gpu_va < m_hi) {
+            const GpuVaMap cur = it->second;
+            const uint64_t c_lo = cur.gpu_va;
+            const uint64_t c_hi = c_lo + cur.size;
+            if (c_lo < m_lo) {
+                GpuVaMap left = cur;
+                left.size = m_lo - c_lo;
+                split_pieces.push_back(left);
+            }
+            if (c_hi > m_hi) {
+                GpuVaMap right = cur;
+                const uint64_t delta = m_hi - c_lo;
+                right.gpu_va = m_hi;
+                right.cpu_va = cur.cpu_va + delta;
+                right.mem_offset = cur.mem_offset + delta;
+                right.size = c_hi - m_hi;
+                split_pieces.push_back(right);
+            }
+            it = live.erase(it);
+        }
+        for (const auto& piece : split_pieces) {
+            live[piece.gpu_va] = piece;
+        }
+        if (m.cpu_va != 0ull) {
+            live[m_lo] = m;
+        }
+    };
+    for (size_t i = 0; i < old_mc; ++i) {
+        apply_entry(gpu_maps_[i]);
+    }
+    if (extra_unmap != nullptr && extra_unmap->cpu_va == 0ull && extra_unmap->size != 0ull) {
+        apply_entry(*extra_unmap);
+    }
+
+    std::vector<GpuVaMap> compacted;
+    compacted.reserve(live.size());
+    for (const auto& kv : live) {
+        const GpuVaMap& cur = kv.second;
+        if (!compacted.empty()) {
+            GpuVaMap& prev = compacted.back();
+            const uint64_t prev_end = prev.gpu_va + prev.size;
+            const uint64_t cur_end = cur.gpu_va + cur.size;
+            const uint64_t prev_nb = ((prev_end - 1ull) >> 21) - (prev.gpu_va >> 21) + 1ull;
+            const uint64_t cur_nb = ((cur_end - 1ull) >> 21) - (cur.gpu_va >> 21) + 1ull;
+            const uint64_t merged_nb = ((cur_end - 1ull) >> 21) - (prev.gpu_va >> 21) + 1ull;
+            const bool bucket_ok = (merged_nb <= 128ull) || (prev_nb > 128ull && cur_nb > 128ull);
+            if (bucket_ok &&
+                prev_end == cur.gpu_va &&
+                prev.cpu_va + prev.size == cur.cpu_va &&
+                prev.handle == cur.handle &&
+                prev.mem_offset + prev.size == cur.mem_offset &&
+                prev.alloc_flags == cur.alloc_flags &&
+                prev.map_flags == cur.map_flags &&
+                prev.heap_mask == cur.heap_mask &&
+                prev.nvmap_kind == cur.nvmap_kind) {
+                prev.size += cur.size;
+                continue;
+            }
+        }
+        compacted.push_back(cur);
+    }
+
+    const size_t new_mc = compacted.size();
+    if (new_mc > kMaxGpuMaps) {
+        platform::Log("nvdrv: WARNING CompactGpuMaps produced %zu > %zu entries — keeping existing table",
+                      new_mc, kMaxGpuMaps);
+        gpu_map_next_compact_ = kMaxGpuMaps;
+        return old_mc;
+    }
+
+    for (size_t i = 0; i < kGpuMapBuckets; ++i) {
+        gpu_map_buckets_[i].store(-1, std::memory_order_relaxed);
+    }
+    gpu_map_node_used_ = 0u;
+    gpu_big_map_count_.store(0u, std::memory_order_relaxed);
+    gpu_map_index_overflow_.store(false, std::memory_order_relaxed);
+
+    for (size_t i = 0; i < new_mc; ++i) {
+        const GpuVaMap& cm = compacted[i];
+        gpu_maps_[i] = cm;
+        gpu_map_overlapped_[i].store(0u, std::memory_order_relaxed);
+        const uint64_t b0 = cm.gpu_va >> 21;
+        const uint64_t b1 = (cm.gpu_va + cm.size - 1ull) >> 21;
+        const uint64_t nb = (b1 >= b0) ? (b1 - b0 + 1ull) : 1ull;
+        if (nb <= 128ull && gpu_map_node_used_ + nb <= kMaxGpuMapNodes && !gpu_map_nodes_.empty()) {
+            for (uint64_t b = b0; b <= b1; ++b) {
+                const uint32_t bi = static_cast<uint32_t>(b & (kGpuMapBuckets - 1u));
+                const uint32_t ni = gpu_map_node_used_++;
+                const int32_t prev = gpu_map_buckets_[bi].load(std::memory_order_relaxed);
+                gpu_map_nodes_[ni] = {static_cast<uint32_t>(i), prev};
+                gpu_map_buckets_[bi].store(static_cast<int32_t>(ni), std::memory_order_relaxed);
+            }
+        } else {
+            const size_t bc = gpu_big_map_count_.load(std::memory_order_relaxed);
+            if (bc < kMaxBigGpuMaps) {
+                gpu_big_maps_[bc] = static_cast<uint32_t>(i);
+                gpu_big_map_count_.store(bc + 1u, std::memory_order_relaxed);
+            } else {
+                gpu_map_index_overflow_.store(true, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    gpu_map_count_.store(new_mc, std::memory_order_release);
+    indexed_map_count_.store(new_mc, std::memory_order_release);
+    gpu_tlb_epoch_.fetch_add(1u, std::memory_order_release);
+
+    if (new_mc + 256u < kMaxGpuMaps - 64u) {
+        gpu_map_next_compact_ = kMaxGpuMaps - 64u;
+    } else if (new_mc + 256u < kMaxGpuMaps) {
+        gpu_map_next_compact_ = new_mc + 256u;
+    } else {
+        gpu_map_next_compact_ = kMaxGpuMaps;
+    }
+
+    platform::Log("nvdrv: compacted gpu_maps_ %zu -> %zu (reclaimed=%zu, nodes=%u/%zu, big=%zu/%zu)",
+                  old_mc, new_mc, (old_mc > new_mc) ? (old_mc - new_mc) : 0u,
+                  gpu_map_node_used_, kMaxGpuMapNodes,
+                  gpu_big_map_count_.load(std::memory_order_relaxed), kMaxBigGpuMaps);
+    return new_mc;
+}
+
 void IpcHle::AddGpuMap(const GpuVaMap& m, bool bump_tlb) {
-    const size_t mc = gpu_map_count_.load(std::memory_order_relaxed);
-    if (mc >= kMaxGpuMaps || m.size == 0) return;
+    size_t mc = gpu_map_count_.load(std::memory_order_relaxed);
+    if (m.size == 0) return;
+    if (m.cpu_va == 0ull && (mc >= gpu_map_next_compact_ || mc >= kMaxGpuMaps)) {
+        // Never silently drop unmap tombstones when gpu_maps_ is at/near capacity:
+        // apply the unmap chronologically during compaction so every live entry covered
+        // by [m.gpu_va, m.gpu_va + m.size) is trimmed/removed before any capacity check.
+        (void)CompactGpuMapsImpl(&m);
+        return;
+    }
+    if (mc >= gpu_map_next_compact_ || mc >= kMaxGpuMaps) {
+        mc = CompactGpuMapsImpl(nullptr);
+    }
+    if (mc >= kMaxGpuMaps) {
+        static uint32_t s_map_full_logs = 0u;
+        if (s_map_full_logs++ < 16u) {
+            platform::Log("nvdrv: WARNING gpu_maps_ full (%zu/%zu, nodes=%u/%zu, big=%zu/%zu) — dropping map gva=0x%llx cpu=0x%llx sz=0x%llx",
+                          mc, kMaxGpuMaps, gpu_map_node_used_, kMaxGpuMapNodes,
+                          gpu_big_map_count_.load(std::memory_order_relaxed), kMaxBigGpuMaps,
+                          static_cast<unsigned long long>(m.gpu_va), static_cast<unsigned long long>(m.cpu_va),
+                          static_cast<unsigned long long>(m.size));
+        }
+        return;
+    }
+    {
+        static uint32_t s_map_warn_gen = 0u;
+        static size_t s_map_warn_next = (kMaxGpuMaps * 3u) / 4u;
+        const uint32_t cur_gen = g_ipc_session_gen.load(std::memory_order_relaxed);
+        if (s_map_warn_gen != cur_gen) {
+            s_map_warn_gen = cur_gen;
+            s_map_warn_next = (kMaxGpuMaps * 3u) / 4u;
+        }
+        if (mc >= s_map_warn_next) {
+            platform::Log("nvdrv: WARNING gpu_maps_ high water %zu/%zu (%.0f%%, nodes=%u/%zu, big=%zu/%zu)",
+                          mc, kMaxGpuMaps, (100.0 * static_cast<double>(mc)) / static_cast<double>(kMaxGpuMaps),
+                          gpu_map_node_used_, kMaxGpuMapNodes,
+                          gpu_big_map_count_.load(std::memory_order_relaxed), kMaxBigGpuMaps);
+            if (s_map_warn_next < (kMaxGpuMaps * 9u) / 10u) s_map_warn_next = (kMaxGpuMaps * 9u) / 10u;
+            else if (s_map_warn_next < (kMaxGpuMaps * 19u) / 20u) s_map_warn_next = (kMaxGpuMaps * 19u) / 20u;
+            else s_map_warn_next = kMaxGpuMaps;
+        }
+    }
     const uint64_t m_end = m.gpu_va + m.size;
     const uint64_t b0 = m.gpu_va >> 21;
     const uint64_t b1 = (m_end - 1ull) >> 21;
@@ -10452,6 +11636,9 @@ void IpcHle::AddGpuMap(const GpuVaMap& m, bool bump_tlb) {
         pthread_mutex_unlock(&remap_inval_mtx_);
     }
 
+    if (m.cpu_va == 0ull && !overlapped_any) {
+        return;
+    }
     gpu_maps_[mc] = m;
     gpu_map_overlapped_[mc].store(0, std::memory_order_release);
     gpu_map_count_.store(mc + 1u, std::memory_order_release);
@@ -10711,6 +11898,33 @@ uint64_t IpcHle::TranslateGpuVaSpanIpc(uint64_t gpu_va, uint64_t* out_contig) co
     }
     if (out_contig) *out_contig = 0;
     return 0;
+}
+
+bool IpcHle::TranslateGpuVaFullSpanIpc(uint64_t gpu_va, uint64_t* out_base, uint64_t* out_end, uint64_t* out_cva) const {
+    const uint64_t ep = gpu_tlb_epoch_.load(std::memory_order_acquire);
+    if (ep != ipc_gpu_tlb_seen_epoch_) {
+        std::fill(std::begin(ipc_gpu_tlb_), std::end(ipc_gpu_tlb_), GpuVaMap{});
+        ipc_gpu_tlb_seen_epoch_ = ep;
+    }
+    const size_t slot = static_cast<size_t>(((gpu_va >> 16) ^ (gpu_va >> 28)) & 511u);
+    const auto& t = ipc_gpu_tlb_[slot];
+    if (t.size != 0 && gpu_va >= t.gpu_va && gpu_va < t.gpu_va + t.size) {
+        if (t.cpu_va == 0) return false;
+        *out_base = t.gpu_va;
+        *out_end = t.gpu_va + t.size;
+        *out_cva = t.cpu_va;
+        return true;
+    }
+    if (const GpuVaMap* m = FindGpuMapLockFree(gpu_va)) {
+        const GpuVaMap e = MakeGpuTlbEntry(m, gpu_va);
+        ipc_gpu_tlb_[slot] = e;
+        if (e.cpu_va == 0) return false;
+        *out_base = e.gpu_va;
+        *out_end = e.gpu_va + e.size;
+        *out_cva = e.cpu_va;
+        return true;
+    }
+    return false;
 }
 
 uint64_t IpcHle::TranslateGpuVaSpanTS(uint64_t gpu_va, uint64_t* out_contig, uint32_t worker_id) const {
@@ -11015,7 +12229,8 @@ void IpcHle::DrainSlotReadbacks(uint32_t s, bool prof_log, double fence_ms,
     const bool has_pending_ssbo = (recorder_ != nullptr &&
                                    (smode == 0u ? recorder_->HasPendingSsboReadbacks(s)
                                                 : (smode == 1u ? recorder_->HasCpuVisibleSsboReadbacks(s) : false)));
-    if ((slot_has_dma_rb_[s] || has_pending_ssbo) && !drain_ssbos) {
+    const bool has_pending_occ = (recorder_ != nullptr && recorder_->HasPendingOccQueries(s));
+    if ((slot_has_dma_rb_[s] || has_pending_ssbo || has_pending_occ) && !drain_ssbos) {
         if (smode == 0u || slot_has_dma_rb_[s]) {
             // Hold readback fences (both GPU semaphores and channel syncpoints) until drain_ssbos==true
             // has actually landed this slot's GPU->CPU readback bytes in guest RAM.
@@ -11036,12 +12251,29 @@ void IpcHle::DrainSlotReadbacks(uint32_t s, bool prof_log, double fence_ms,
         }
         return;
     }
+    const bool full_rb_ready = !priority_only || (recorder_ != nullptr && recorder_->PollSlotReadbacks(s));
+    const bool occ_blocks_priority =
+        (recorder_ != nullptr && recorder_->HasPendingOccQueries(s) &&
+         !MidRbOccSatisfied(s, slot_has_dma_rb_[s]));
+    if (priority_only &&
+        ((!full_rb_ready && slot_has_dma_rb_[s]) ||
+         occ_blocks_priority ||
+         (recorder_ != nullptr && recorder_->HasExplicitCopyReadbacks(s)))) {
+        return;
+    }
     if (drain_ssbos) {
+        uint64_t ts_start = 0ull;
+        uint32_t ts_total_work = 0u;
+        const uint64_t ts_end = AnchorSlotGpuTimestamps(s, GuestNowNs(), &ts_start, &ts_total_work);
+        std::atomic_thread_fence(std::memory_order_release);
         pthread_mutex_lock(&gpu_mtx_);
-        slot_has_dma_rb_[s] = false;
+        if (full_rb_ready) {
+            slot_has_dma_rb_[s] = false;
+        }
         slot_rb_sp_mask_[s] = 0u;
+        slot_cpu_rb_woken_[s].store(true, std::memory_order_release);
         pthread_mutex_unlock(&gpu_mtx_);
-        FlushSlotSemaphores(s);
+        FlushSlotSemaphores(s, ts_start, ts_end, ts_total_work);
     }
     uint32_t sp_to_adv[kGpuSyncptEnd]{};
     pthread_mutex_lock(&gpu_mtx_);
@@ -11067,7 +12299,8 @@ void IpcHle::DrainSlotReadbacks(uint32_t s, bool prof_log, double fence_ms,
                                     static_cast<uint8_t>(smode), 0u),
             adv_mask, 0u, 0u, 0u);
     }
-    if (seq && (!priority_only || recorder_ == nullptr || !recorder_->HasPendingSsboReadbacks(s))) {
+    if (seq && (!priority_only || recorder_ == nullptr ||
+                (!recorder_->HasPendingSsboReadbacks(s) && !recorder_->HasPendingOccQueries(s)))) {
         timeline::Set(seq, timeline::GpuDrainEnd, platform::NowNs());
         slot_timing_seq_[s] = 0;
     }
@@ -11076,6 +12309,7 @@ void IpcHle::DrainSlotReadbacks(uint32_t s, bool prof_log, double fence_ms,
 void IpcHle::PollCompletedSlotSyncpt() {
     if (recorder_ == nullptr) return;
     bool slot_has[2]{};
+    bool slot_dma[2]{};
     bool can_drain_ssbo = false;
     bool parallel = false;
     bool any_slot_work = recorder_->HasPendingCopyReadbacks(0u) || recorder_->HasPendingCopyReadbacks(1u) ||
@@ -11085,6 +12319,8 @@ void IpcHle::PollCompletedSlotSyncpt() {
     pthread_mutex_lock(&gpu_mtx_);
     can_drain_ssbo = (frame_phase_ == FramePhase::Idle);
     parallel = can_drain_ssbo && HOT_PARAM(readback_parallel);
+    slot_dma[0] = slot_has_dma_rb_[0];
+    slot_dma[1] = slot_has_dma_rb_[1];
     if (active_syncpt1_waiters_ > 0u || !slot_pending_sems_[0].empty() || !slot_pending_sems_[1].empty()) {
         any_slot_work = true;
     }
@@ -11101,9 +12337,22 @@ void IpcHle::PollCompletedSlotSyncpt() {
     pthread_mutex_unlock(&gpu_mtx_);
     if (!any_slot_work) return;
     for (uint32_t s = 0u; s < 2u; ++s) {
-        if (slot_has[s] && recorder_->PollSlotReadbacks(s)) {
+        if (!slot_has[s]) continue;
+        if (recorder_->PollSlotReadbacks(s)) {
             DrainSlotReadbacks(s, false, 0.0, /*drain_ssbos=*/can_drain_ssbo, /*concurrent_guest=*/true,
                                /*priority_only=*/false, /*allow_parallel=*/parallel);
+        } else if (!slot_cpu_rb_woken_[s].load(std::memory_order_acquire) &&
+                   !slot_dma[s] && !recorder_->HasExplicitCopyReadbacks(s) &&
+                   recorder_->HasMidFrameCpuRb(s) && recorder_->CpuRbEventReady(s) &&
+                   MidRbOccSatisfied(s, slot_dma[s])) {
+            if (can_drain_ssbo) {
+                recorder_->ClearCpuRbEventArmed(s);
+                slot_cpu_rb_woken_[s].store(true, std::memory_order_release);
+                DrainSlotReadbacks(s, false, 0.0, /*drain_ssbos=*/true, /*concurrent_guest=*/true,
+                                   /*priority_only=*/true, /*allow_parallel=*/false);
+            } else {
+                slot_ready_pending_.store(true, std::memory_order_release);
+            }
         }
     }
 }
@@ -11193,7 +12442,55 @@ uint64_t IpcHle::GuestNowTicks() const {
     return static_cast<uint64_t>((static_cast<unsigned __int128>(GuestNowNs()) * 31'250'000ull) / 1'000'000'000ull);
 }
 
-void IpcHle::WriteGpuSemaphoreImmediate(uint64_t gpu_va, uint32_t payload, bool long_report) {
+uint64_t IpcHle::AnchorSlotGpuTimestamps(uint32_t slot, uint64_t t_end_ns,
+                                          uint64_t* out_t_start, uint32_t* out_total_work) {
+    if (out_t_start != nullptr) *out_t_start = 0ull;
+    if (out_total_work != nullptr) *out_total_work = 0u;
+    if (slot >= 2u) return 0ull;
+    const uint64_t game_busy_ns = (recorder_ != nullptr) ? recorder_->SlotGameGpuBusyNs(slot) : 0ull;
+    uint32_t total_work = 0u;
+    uint64_t t_start = 0ull;
+    uint64_t t_end = 0ull;
+    pthread_mutex_lock(&gpu_mtx_);
+    t_start = slot_ts_start_ns_[slot];
+    t_end = slot_ts_end_ns_[slot];
+    total_work = (slot_ts_total_work_[slot] > 0u)
+                     ? slot_ts_total_work_[slot]
+                     : (slot_total_passes_[slot] + slot_total_computes_[slot]);
+    slot_ts_start_ns_[slot] = 0ull;
+    slot_ts_end_ns_[slot] = 0ull;
+    slot_ts_total_work_[slot] = 0u;
+    slot_total_passes_[slot] = 0u;
+    slot_total_computes_[slot] = 0u;
+    bool has_deferred_long = false;
+    for (const auto& sem : slot_pending_sems_[slot]) {
+        if (sem.long_report) {
+            has_deferred_long = true;
+            break;
+        }
+    }
+    if (!has_deferred_long) {
+        pthread_mutex_unlock(&gpu_mtx_);
+        return 0ull;
+    }
+    if (t_end == 0ull || t_end <= t_start) {
+        uint64_t span = game_busy_ns / 4ull;
+        const uint64_t min_span = std::max<uint64_t>(static_cast<uint64_t>(total_work) * 1000ull, 10'000ull);
+        constexpr uint64_t kMaxSpanNs = 4'000'000ull;
+        if (span < min_span) span = min_span;
+        if (span > kMaxSpanNs) span = kMaxSpanNs;
+        t_end = std::max<uint64_t>(t_end_ns, last_gpu_ts_end_ns_ + span + 1000ull);
+        t_start = t_end - span;
+        last_gpu_ts_end_ns_ = t_end;
+    }
+    pthread_mutex_unlock(&gpu_mtx_);
+    if (out_t_start != nullptr) *out_t_start = t_start;
+    if (out_total_work != nullptr) *out_total_work = total_work;
+    return t_end;
+}
+
+void IpcHle::WriteGpuSemaphoreImmediate(uint64_t gpu_va, uint32_t payload, bool long_report,
+                                        uint64_t override_ts_ns) {
     const uint64_t shim_base = (as_va_end_ > 0x10000000ull) ? (as_va_end_ - 0x10000000ull) : 0xBFF0000000ull;
     if (gpu_va >= shim_base && gpu_va < shim_base + static_cast<uint64_t>(kMaxSyncpoints) * 0x1000ull) {
         const uint32_t sp_id = static_cast<uint32_t>((gpu_va - shim_base) >> 12);
@@ -11211,8 +12508,17 @@ void IpcHle::WriteGpuSemaphoreImmediate(uint64_t gpu_va, uint32_t payload, bool 
     if (cpu_va < 0x8000000ull || cpu_va >= 0x4000000000ull) return;
     auto write_at = [&](uint64_t va) {
         if (long_report) {
-            const uint64_t rep[2] = {static_cast<uint64_t>(payload), GuestNowNs()};
-            std::memcpy(fastmem_base_ + va, rep, 16);
+            const uint64_t ts_ns = (override_ts_ns != 0ull) ? override_ts_ns : GuestNowNs();
+            const uint64_t pay64 = static_cast<uint64_t>(payload);
+            if ((va & 7ull) == 0ull) {
+                std::memcpy(fastmem_base_ + va + 8ull, &ts_ns, 8);
+                __atomic_store_n(reinterpret_cast<uint64_t*>(fastmem_base_ + va), pay64, __ATOMIC_RELEASE);
+            } else {
+                const uint64_t rep[2] = {pay64, ts_ns};
+                std::memcpy(fastmem_base_ + va, rep, 16);
+            }
+        } else if ((va & 3ull) == 0ull) {
+            __atomic_store_n(reinterpret_cast<uint32_t*>(fastmem_base_ + va), payload, __ATOMIC_RELEASE);
         } else {
             std::memcpy(fastmem_base_ + va, &payload, 4);
         }
@@ -11258,20 +12564,31 @@ bool IpcHle::HasSlotPendingSems(uint32_t s) {
     return has;
 }
 
-void IpcHle::FlushSlotSemaphores(uint32_t s) {
+void IpcHle::FlushSlotSemaphores(uint32_t s, uint64_t override_ts_start_ns,
+                                 uint64_t override_ts_end_ns, uint32_t total_work) {
     if (s >= 2u) return;
     std::vector<PendingGpuSem> local;
     pthread_mutex_lock(&gpu_mtx_);
     local.swap(slot_pending_sems_[s]);
     pthread_mutex_unlock(&gpu_mtx_);
     for (const auto& sem : local) {
-        WriteGpuSemaphoreImmediate(sem.gpu_va, sem.payload, sem.long_report);
+        uint64_t sem_ts = override_ts_end_ns;
+        if (sem.long_report && sem.payload == 0u &&
+            override_ts_end_ns > override_ts_start_ns && total_work > 0u) {
+            double frac = static_cast<double>(sem.after_pass + sem.after_compute) /
+                          static_cast<double>(total_work);
+            if (frac < 0.0) frac = 0.0;
+            if (frac > 1.0) frac = 1.0;
+            sem_ts = override_ts_start_ns +
+                     static_cast<uint64_t>(static_cast<double>(override_ts_end_ns - override_ts_start_ns) * frac);
+        }
+        WriteGpuSemaphoreImmediate(sem.gpu_va, sem.payload, sem.long_report, sem_ts);
     }
 }
 
 void IpcHle::ExecuteGpfifoEntry(uint64_t gpu_va, uint32_t num_words) {
     const uint64_t cpu_va = TranslateGpuVa(gpu_va);
-    if (cpu_va < 0x100000ull || cpu_va >= 0x4000000000ull || num_words > 0x100000u) return;
+    if (cpu_va < 0x100000ull || cpu_va >= 0x4000000000ull || num_words > 0x1FFFFFu) return;
     ExecuteGpfifoWords(reinterpret_cast<const uint32_t*>(fastmem_base_ + cpu_va), num_words, gpu_va);
 }
 
@@ -11283,8 +12600,63 @@ void IpcHle::ExecuteGpfifoWords(const uint32_t* w, uint32_t num_words, uint64_t 
     }
     uint64_t pull_sem_addr = 0;
     uint32_t pull_sem_payload = 0;
+    uint64_t amp_sem_addr = 0;
+    uint64_t amp_sem_payload = 0;
+    bool wfi_pending = false;
     uint64_t m3d_sem_addr = 0;
     uint32_t m3d_sem_payload = 0;
+    auto reduce_sem32 = [](uint32_t op, bool is_signed, uint32_t cur, uint32_t pay) -> uint32_t {
+        switch (op & 7u) {
+        case 0u: return cur + pay;
+        case 1u: return is_signed
+                            ? static_cast<uint32_t>(std::min(static_cast<int32_t>(cur), static_cast<int32_t>(pay)))
+                            : std::min(cur, pay);
+        case 2u: return is_signed
+                            ? static_cast<uint32_t>(std::max(static_cast<int32_t>(cur), static_cast<int32_t>(pay)))
+                            : std::max(cur, pay);
+        case 3u: return (cur >= pay) ? 0u : (cur + 1u);
+        case 4u: return (cur == 0u || cur > pay) ? pay : (cur - 1u);
+        case 5u: return cur & pay;
+        case 6u: return cur | pay;
+        default: return cur ^ pay;
+        }
+    };
+    auto reduce_sem64 = [](uint32_t op, bool is_signed, uint64_t cur, uint64_t pay) -> uint64_t {
+        switch (op & 7u) {
+        case 0u: return cur + pay;
+        case 1u: return is_signed
+                            ? static_cast<uint64_t>(std::min(static_cast<int64_t>(cur), static_cast<int64_t>(pay)))
+                            : std::min(cur, pay);
+        case 2u: return is_signed
+                            ? static_cast<uint64_t>(std::max(static_cast<int64_t>(cur), static_cast<int64_t>(pay)))
+                            : std::max(cur, pay);
+        case 3u: return (cur >= pay) ? 0ull : (cur + 1ull);
+        case 4u: return (cur == 0ull || cur > pay) ? pay : (cur - 1ull);
+        case 5u: return cur & pay;
+        case 6u: return cur | pay;
+        default: return cur ^ pay;
+        }
+    };
+    static constexpr uint8_t kHostRedMap[8] = {1u, 2u, 7u, 5u, 6u, 0u, 3u, 4u};
+    auto read_sem_u32 = [&](uint64_t gva) -> uint32_t {
+        const uint64_t mapped = TranslateGpuVaLockFree(gva);
+        const uint64_t cva = (mapped != 0ull) ? mapped : gva;
+        if (cva < 0x8000000ull || cva + 4ull > 0x4000000000ull) return 0u;
+        uint32_t v = 0u;
+        std::memcpy(&v, fastmem_base_ + cva, 4);
+        return v;
+    };
+    auto write_sem64 = [&](uint64_t gva, uint64_t pay64, bool long_rep, gpu::ReleasePoint pt) {
+        const uint32_t lo = static_cast<uint32_t>(pay64 & 0xFFFFFFFFull);
+        const uint32_t hi = static_cast<uint32_t>(pay64 >> 32);
+        if (long_rep) {
+            WriteGpuSemaphore(gva, lo, true, pt);
+            WriteGpuSemaphore(gva + 4ull, hi, false, pt);
+        } else {
+            WriteGpuSemaphore(gva + 4ull, hi, false, pt);
+            WriteGpuSemaphore(gva, lo, false, pt);
+        }
+    };
     uint32_t i = 0;
     while (i < num_words) {
         const uint32_t hdr = w[i++];
@@ -11298,20 +12670,71 @@ void IpcHle::ExecuteGpfifoWords(const uint32_t* w, uint32_t num_words, uint64_t 
                 subch_class_[subch] = arg & 0xFFFFu;
                 return;
             }
-            if (m == 0x4u) pull_sem_addr = (pull_sem_addr & 0xFFFFFFFFull) | (static_cast<uint64_t>(arg) << 32);
+            if (m == 0x4u) pull_sem_addr = (pull_sem_addr & 0xFFFFFFFFull) | (static_cast<uint64_t>(arg & 0x1FFFFFFu) << 32);
             else if (m == 0x5u) pull_sem_addr = (pull_sem_addr & 0xFFFFFFFF00000000ull) | arg;
             else if (m == 0x6u) pull_sem_payload = arg;
             else if (m == 0x7u) { // Puller SemaphoreOperation
-                const uint32_t op = arg & 0xFu;
+                const uint32_t op = arg & 0x1Fu;
+                const auto pt = ((arg >> 20) & 1u) != 0u
+                                    ? gpu::ReleasePoint::InputsConsumed
+                                    : gpu::ReleasePoint::Completion;
+                const bool long_rep = ((arg >> 24) & 1u) == 0u;
                 if (op == 2u) { // Release (bit 24 == 0 -> 16B report, bit 24 == 1 -> 4B short release)
-                    const bool long_rep = ((arg >> 24) & 1u) == 0u;
-                    WriteGpuSemaphore(pull_sem_addr, pull_sem_payload, long_rep);
+                    wfi_pending = false;
+                    WriteGpuSemaphore(pull_sem_addr, pull_sem_payload, long_rep, pt);
+                } else if (op == 0x10u) {
+                    const uint32_t rop = kHostRedMap[(arg >> 27) & 7u];
+                    const bool is_signed = ((arg >> 31) & 1u) == 0u;
+                    wfi_pending = false;
+                    WriteGpuSemaphore(pull_sem_addr,
+                                      reduce_sem32(rop, is_signed, read_sem_u32(pull_sem_addr), pull_sem_payload),
+                                      long_rep, pt);
                 }
-            } else if (m == 0x1Bu) { // Puller SemaphoreRelease
-                WriteGpuSemaphore(pull_sem_addr, arg, false);
+            } else if (m == 0x1Eu) {
+                wfi_pending = true;
+            } else if (m == 0x17u) {
+                amp_sem_addr = (amp_sem_addr & ~0xFFFFFFFFull) | (arg & ~3u);
+            } else if (m == 0x18u) {
+                amp_sem_addr = (amp_sem_addr & 0xFFFFFFFFull) | (static_cast<uint64_t>(arg & 0x1FFFFFFu) << 32);
+            } else if (m == 0x19u) {
+                amp_sem_payload = (amp_sem_payload & ~0xFFFFFFFFull) | arg;
+            } else if (m == 0x1Au) {
+                amp_sem_payload = (amp_sem_payload & 0xFFFFFFFFull) | (static_cast<uint64_t>(arg) << 32);
+            } else if (m == 0x1Bu) { // Legacy Maxwell SemaphoreRelease vs Ampere SEM_EXECUTE
+                const bool is_maxwell = subch_class_[0] != 0u && (subch_class_[0] & 0xFFu) == 0x97u &&
+                                        (subch_class_[0] >> 8) < 0xC5u;
+                if (is_maxwell) {
+                    WriteGpuSemaphore(pull_sem_addr, arg, false);
+                } else {
+                    const uint32_t op = arg & 7u;
+                    const bool is_64b = ((arg >> 24) & 1u) != 0u;
+                    const bool long_rep = ((arg >> 25) & 1u) != 0u;
+                    const bool wfi_en = ((arg >> 20) & 1u) != 0u || wfi_pending;
+                    const auto pt = wfi_en ? gpu::ReleasePoint::Completion : gpu::ReleasePoint::InputsConsumed;
+                    if (op == 1u) {
+                        wfi_pending = false;
+                        if (is_64b) write_sem64(amp_sem_addr, amp_sem_payload, long_rep, pt);
+                        else WriteGpuSemaphore(amp_sem_addr, static_cast<uint32_t>(amp_sem_payload), long_rep, pt);
+                    } else if (op == 6u) {
+                        const uint32_t rop = kHostRedMap[(arg >> 27) & 7u];
+                        const bool is_signed = ((arg >> 31) & 1u) == 0u;
+                        wfi_pending = false;
+                        if (is_64b) {
+                            const uint64_t cur64 =
+                                (static_cast<uint64_t>(read_sem_u32(amp_sem_addr + 4ull)) << 32) |
+                                read_sem_u32(amp_sem_addr);
+                            write_sem64(amp_sem_addr, reduce_sem64(rop, is_signed, cur64, amp_sem_payload), long_rep, pt);
+                        } else {
+                            WriteGpuSemaphore(amp_sem_addr,
+                                              reduce_sem32(rop, is_signed, read_sem_u32(amp_sem_addr),
+                                                           static_cast<uint32_t>(amp_sem_payload)),
+                                              long_rep, pt);
+                        }
+                    }
+                }
             } else if (subch < 8u && ((subch_class_[subch] & 0xFFu) == 0xB5u || subch == 4u)) {
                 // AMPERE_DMA_COPY_B / MAXWELL_DMA_COPY_A
-                if (m == 0x90u) dma_sem_addr_ = (dma_sem_addr_ & 0xFFFFFFFFull) | (static_cast<uint64_t>(arg) << 32);
+                if (m == 0x90u) dma_sem_addr_ = (dma_sem_addr_ & 0xFFFFFFFFull) | (static_cast<uint64_t>(arg & 0x1FFFFFFu) << 32);
                 else if (m == 0x91u) dma_sem_addr_ = (dma_sem_addr_ & 0xFFFFFFFF00000000ull) | arg;
                 else if (m == 0x92u) dma_sem_payload_ = arg;
                 else if (m == 0x100u) dma_src_addr_ = (dma_src_addr_ & 0xFFFFFFFFull) | (static_cast<uint64_t>(arg) << 32);
@@ -11351,7 +12774,16 @@ void IpcHle::ExecuteGpfifoWords(const uint32_t* w, uint32_t num_words, uint64_t 
                         }
                     }
                     if (sem_type == 1u || sem_type == 2u) {
-                        WriteGpuSemaphore(dma_sem_addr_, dma_sem_payload_, sem_type == 2u);
+                        uint32_t pay = dma_sem_payload_;
+                        if ((arg & (1u << 19)) != 0u) {
+                            const uint32_t dma_red = (arg >> 14) & 0xFu;
+                            const bool is_signed = ((arg >> 18) & 1u) == 0u;
+                            if (dma_red <= 7u) {
+                                pay = reduce_sem32(kHostRedMap[dma_red], is_signed, read_sem_u32(dma_sem_addr_), pay);
+                            }
+                        }
+                        wfi_pending = false;
+                        WriteGpuSemaphore(dma_sem_addr_, pay, sem_type == 2u);
                     }
                 }
             } else if (m == 0x60u) {
@@ -11383,13 +12815,24 @@ void IpcHle::ExecuteGpfifoWords(const uint32_t* w, uint32_t num_words, uint64_t 
                         i2m_offset_ += 4u;
                     }
                 }
-            } else if (m == 0x06C0u) m3d_sem_addr = (m3d_sem_addr & 0xFFFFFFFFull) | (static_cast<uint64_t>(arg) << 32);
+            } else if (m == 0x06C0u) m3d_sem_addr = (m3d_sem_addr & 0xFFFFFFFFull) | (static_cast<uint64_t>(arg & 0x1FFFFFFu) << 32);
             else if (m == 0x06C1u) m3d_sem_addr = (m3d_sem_addr & 0xFFFFFFFF00000000ull) | arg;
             else if (m == 0x06C2u) m3d_sem_payload = arg;
             else if (m == 0x06C3u) { // Maxwell3D / Compute ReportSemaphore
-                if ((arg & 3u) == 0u) { // Release
-                    const bool long_rep = ((arg >> 12) & 1u) == 0u;
-                    WriteGpuSemaphore(m3d_sem_addr, m3d_sem_payload, long_rep);
+                const uint32_t op = arg & 3u;
+                const uint32_t rpt = (arg >> 23) & 0x1Fu;
+                const uint32_t cls = (subch < 8u) ? subch_class_[subch] : 0u;
+                const bool is_3d = (cls != 0u) ? ((cls & 0xFFu) == 0x97u) : (subch == 0u);
+                if (op == 0u || (op == 2u && (!is_3d || rpt == 0u))) {
+                    const bool long_rep = ((arg >> 28) & 1u) == 0u;
+                    uint32_t pay = m3d_sem_payload;
+                    if ((arg & (1u << 3)) != 0u) {
+                        const uint32_t rop = (arg >> 9) & 7u;
+                        const bool is_signed = ((arg >> 17) & 3u) == 1u;
+                        pay = reduce_sem32(rop, is_signed, read_sem_u32(m3d_sem_addr), pay);
+                    }
+                    wfi_pending = false;
+                    WriteGpuSemaphore(m3d_sem_addr, pay, long_rep);
                 }
             }
         };
@@ -11688,6 +13131,18 @@ void IpcHle::TickVsync() {
         const uint32_t btns = PollDualSenseButtons();
         CheckQuitHotkey(btns);
     }
+#ifndef MARIACHII_HOST_BUILD
+    // Normal frames already composite the keyboard. Only wake an idle producer
+    // if the applet has stopped guest presentation, including one clear on exit.
+    if ((keyboard_.Visible() || keyboard_tick_active_) && pthread_mutex_trylock(&gpu_mtx_) == 0) {
+        keyboard_tick_active_ = keyboard_.Visible();
+        if (!gpu_stop_ && recorder_ && platform::NowNs() >= keyboard_idle_after_) {
+            keyboard_redraw_ = true;
+            pthread_cond_signal(&gpu_cv_);
+        }
+        pthread_mutex_unlock(&gpu_mtx_);
+    }
+#endif
     PollSyncptMemory(true, -1);
 }
 
@@ -11708,6 +13163,167 @@ void IpcHle::LogServiceCounts() const {
                   static_cast<unsigned long long>(svc_counts_[14]),
                   static_cast<unsigned long long>(dma_copies_executed_ + (stage1_ ? stage1_->DmaCopiesExecuted() : 0ull)),
                   static_cast<unsigned long long>(i2m_uploads_executed_ + (stage1_ ? stage1_->I2mUploadsExecuted() : 0ull)));
+
+    // Compact non-zero line for all remaining ServiceKind counters (including audio/aoc/mm/pl/friend/ldr_ro/video).
+    struct ExtraSvc {
+        uint32_t idx;
+        const char* label;
+    };
+    static constexpr ExtraSvc kExtraSvcs[] = {
+        {static_cast<uint32_t>(ServiceKind::Vi), "vi"},
+        {static_cast<uint32_t>(ServiceKind::Time), "time"},
+        {static_cast<uint32_t>(ServiceKind::Set), "set"},
+        {static_cast<uint32_t>(ServiceKind::Apm), "apm"},
+        {static_cast<uint32_t>(ServiceKind::Pctl), "pctl"},
+        {static_cast<uint32_t>(ServiceKind::Nx2Video), "nx2video"},
+        {static_cast<uint32_t>(ServiceKind::LdrRo), "ldrro"},
+        {static_cast<uint32_t>(ServiceKind::Pl), "pl"},
+        {static_cast<uint32_t>(ServiceKind::Aoc), "aoc"},
+        {static_cast<uint32_t>(ServiceKind::Friend), "friend"},
+        {static_cast<uint32_t>(ServiceKind::AudDmg), "auddmg"},
+        {static_cast<uint32_t>(ServiceKind::AudSmx), "audsmx"},
+        {static_cast<uint32_t>(ServiceKind::Mm), "mm"},
+        {static_cast<uint32_t>(ServiceKind::AocPurchaseEvent), "aoc_pe"},
+    };
+    char extra_buf[320]{};
+    size_t epos = 0;
+    for (const auto& s : kExtraSvcs) {
+        const uint64_t v = svc_counts_[s.idx];
+        if (v == 0ull) continue;
+        const int n = std::snprintf(extra_buf + epos, sizeof(extra_buf) - epos,
+                                    "%s%s=%llu", (epos > 0u) ? " " : "", s.label,
+                                    static_cast<unsigned long long>(v));
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(extra_buf) - epos) break;
+        epos += static_cast<size_t>(n);
+    }
+    if (epos > 0u) {
+        platform::Log("ipc: counts_extra %s", extra_buf);
+    }
+
+    // Emit top-12 nx2:vi2 tipc_cmd counts split into <= 300 B lines so vi2 polling loops
+    // immediately reveal the spinning command ID even when GenericStub stats are empty.
+    {
+        size_t vi2_nonzero = 0u;
+        for (size_t i = 0; i < kVi2CmdStatsCap; ++i) {
+            if (vi2_cmd_counts_[i].load(std::memory_order_relaxed) > 0u) ++vi2_nonzero;
+        }
+        const uint64_t vi2_other = vi2_cmd_other_count_.load(std::memory_order_relaxed);
+        if (vi2_other > 0u) ++vi2_nonzero;
+        if (vi2_nonzero > 0u) {
+            static constexpr size_t kVi2TopLimit = 12u;
+            bool vused[kVi2CmdStatsCap]{};
+            bool other_used = (vi2_other == 0u);
+            char vbuf[320]{};
+            size_t vpos = 0u;
+            size_t vstart = 1u;
+            size_t vemitted = 0u;
+            const size_t vwant = (vi2_nonzero < kVi2TopLimit) ? vi2_nonzero : kVi2TopLimit;
+            for (size_t rank = 0; rank < vwant; ++rank) {
+                size_t best_i = kVi2CmdStatsCap;
+                uint64_t best_c = 0u;
+                bool pick_other = false;
+                for (size_t i = 0; i < kVi2CmdStatsCap; ++i) {
+                    const uint64_t c = vi2_cmd_counts_[i].load(std::memory_order_relaxed);
+                    if (!vused[i] && c > best_c) {
+                        best_c = c;
+                        best_i = i;
+                        pick_other = false;
+                    }
+                }
+                if (!other_used && vi2_other > best_c) {
+                    best_c = vi2_other;
+                    pick_other = true;
+                }
+                if (best_c == 0u) break;
+                char entry[64]{};
+                int en = 0;
+                if (pick_other) {
+                    other_used = true;
+                    en = std::snprintf(entry, sizeof(entry), "other=%llu",
+                                       static_cast<unsigned long long>(best_c));
+                } else {
+                    vused[best_i] = true;
+                    en = std::snprintf(entry, sizeof(entry), "cmd#%zu=%llu", best_i,
+                                       static_cast<unsigned long long>(best_c));
+                }
+                if (en <= 0) continue;
+                const size_t elen = (static_cast<size_t>(en) < sizeof(entry))
+                                        ? static_cast<size_t>(en)
+                                        : (sizeof(entry) - 1u);
+                const size_t need = ((vpos > 0u) ? 1u : 0u) + elen;
+                if (vpos > 0u && vpos + need >= sizeof(vbuf)) {
+                    platform::Log("ipc: vi2_top[%zu..%zu/%zu] %s",
+                                  vstart, vemitted, vi2_nonzero, vbuf);
+                    vpos = 0u;
+                    vstart = vemitted + 1u;
+                }
+                const int wr = std::snprintf(vbuf + vpos, sizeof(vbuf) - vpos,
+                                             "%s%s", (vpos > 0u) ? " " : "", entry);
+                if (wr > 0 && static_cast<size_t>(wr) < sizeof(vbuf) - vpos) {
+                    vpos += static_cast<size_t>(wr);
+                    ++vemitted;
+                }
+            }
+            if (vpos > 0u) {
+                platform::Log("ipc: vi2_top[%zu..%zu/%zu] %s",
+                              vstart, vemitted, vi2_nonzero, vbuf);
+            }
+        }
+    }
+
+    // Emit up to top-24 GenericStub (service, cmd, count) entries split into <= 300 B lines
+    // so platform::Log's 384 B ring buffer never truncates low-count stubs during triage.
+    size_t nonzero_total = 0u;
+    for (size_t i = 0; i < kGenericStubStatsCap; ++i) {
+        if (generic_stub_stats_[i].count > 0u) ++nonzero_total;
+    }
+    if (nonzero_total == 0u) return;
+
+    static constexpr size_t kTopLimit = 24u;
+    bool used[kGenericStubStatsCap]{};
+    char line_buf[320]{};
+    size_t lpos = 0;
+    size_t chunk_start = 1u;
+    size_t emitted = 0u;
+    const size_t want = (nonzero_total < kTopLimit) ? nonzero_total : kTopLimit;
+    for (size_t rank = 0; rank < want; ++rank) {
+        size_t best_i = kGenericStubStatsCap;
+        uint32_t best_c = 0u;
+        for (size_t i = 0; i < kGenericStubStatsCap; ++i) {
+            if (!used[i] && generic_stub_stats_[i].count > best_c) {
+                best_c = generic_stub_stats_[i].count;
+                best_i = i;
+            }
+        }
+        if (best_i == kGenericStubStatsCap) break;
+        used[best_i] = true;
+        char entry[80]{};
+        const int en = std::snprintf(entry, sizeof(entry), "%s#%u=%u",
+                                     generic_stub_stats_[best_i].name,
+                                     generic_stub_stats_[best_i].cmd_id,
+                                     best_c);
+        if (en <= 0) continue;
+        const size_t entry_len = (static_cast<size_t>(en) < sizeof(entry))
+                                     ? static_cast<size_t>(en)
+                                     : (sizeof(entry) - 1u);
+        const size_t need = ((lpos > 0u) ? 1u : 0u) + entry_len;
+        if (lpos > 0u && lpos + need >= sizeof(line_buf)) {
+            platform::Log("ipc: gen_top[%zu..%zu/%zu] %s",
+                          chunk_start, emitted, nonzero_total, line_buf);
+            lpos = 0u;
+            chunk_start = emitted + 1u;
+        }
+        const int wr = std::snprintf(line_buf + lpos, sizeof(line_buf) - lpos,
+                                     "%s%s", (lpos > 0u) ? " " : "", entry);
+        if (wr > 0 && static_cast<size_t>(wr) < sizeof(line_buf) - lpos) {
+            lpos += static_cast<size_t>(wr);
+            ++emitted;
+        }
+    }
+    if (lpos > 0u) {
+        platform::Log("ipc: gen_top[%zu..%zu/%zu] %s",
+                      chunk_start, emitted, nonzero_total, line_buf);
+    }
 }
 
 void IpcHle::WaitForVsyncTickCb(uint64_t target_tick, void* user) {
@@ -11871,6 +13487,103 @@ void IpcHle::ParseSubmission(GpuWorkItem& item, bool can_retire) {
                                           : 0u;
             ExecuteGpfifoWords(item.words.data() + off, len, egva, next_hdr);
             off += len;
+        }
+    }
+    // Flush InputsConsumed queue-reclaim fences (SEMAPHORED.RELEASE_WFI_DIS / Ampere
+    // SEM_EXECUTE.RELEASE_WFI_DIS) immediately after GPFIFO words are parsed whenever no prior
+    // Completion/readback semaphore on the same address/mirror or channel is pending.
+    {
+        bool has_inputs_consumed = false;
+        for (const auto& s : pending_sems_) {
+            if (s.point == gpu::ReleasePoint::InputsConsumed) {
+                has_inputs_consumed = true;
+                break;
+            }
+        }
+        if (has_inputs_consumed) {
+            struct PendingGuard {
+                uint64_t gpu_va;
+                uint64_t lo_word;
+                uint64_t hi_word;
+                uint64_t m_lo_word;
+                uint64_t m_hi_word;
+                int32_t channel_id;
+            };
+            auto make_guard = [&](const PendingGpuSem& s) -> PendingGuard {
+                const uint64_t mapped = TranslateGpuVaLockFree(s.gpu_va);
+                const uint64_t cpu_va = (mapped >= 0x8000000ull && mapped < 0x4000000000ull) ? mapped : 0ull;
+                uint64_t mirror_va = 0ull;
+                if (cpu_va != 0ull) {
+                    if (IsSemRegionSecondPage(cpu_va)) {
+                        const uint64_t mva = cpu_va - 0x1000ull;
+                        if (!IsSemDirectWord(mva)) mirror_va = mva;
+                    } else if (IsSemRegionFirstPage(cpu_va)) {
+                        mirror_va = cpu_va + 0x1000ull;
+                    }
+                }
+                const uint64_t wc = gpu::CrossPageSemaphoreOrder::WordCount(cpu_va, s.long_report);
+                const uint64_t lo = cpu_va ? (cpu_va >> 2u) : 0ull;
+                const uint64_t hi = cpu_va ? (lo + wc) : 0ull;
+                const uint64_t mlo = mirror_va ? (mirror_va >> 2u) : 0ull;
+                const uint64_t mhi = mirror_va ? (mlo + wc) : 0ull;
+                return {s.gpu_va, lo, hi, mlo, mhi, s.channel_id};
+            };
+            auto conflicts_with = [](const PendingGuard& prev, const PendingGuard& cand) -> bool {
+                if (prev.channel_id == cand.channel_id) return true;
+                if (prev.gpu_va != 0ull && prev.gpu_va == cand.gpu_va) return true;
+                auto ov = [](uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) {
+                    return a0 < a1 && b0 < b1 && a0 < b1 && b0 < a1;
+                };
+                if (ov(prev.lo_word, prev.hi_word, cand.lo_word, cand.hi_word)) return true;
+                if (ov(prev.m_lo_word, prev.m_hi_word, cand.lo_word, cand.hi_word)) return true;
+                if (ov(prev.lo_word, prev.hi_word, cand.m_lo_word, cand.m_hi_word)) return true;
+                return false;
+            };
+            std::vector<PendingGuard> guards;
+            pthread_mutex_lock(&gpu_mtx_);
+            guards.reserve(slot_pending_sems_[0].size() + slot_pending_sems_[1].size() + pending_sems_.size());
+            for (uint32_t sl = 0u; sl < 2u; ++sl) {
+                for (const auto& sp_sem : slot_pending_sems_[sl]) {
+                    guards.push_back(make_guard(sp_sem));
+                }
+            }
+            pthread_mutex_unlock(&gpu_mtx_);
+            std::vector<PendingGpuSem> kept;
+            kept.reserve(pending_sems_.size());
+            bool snapped_vb_for_batch = false;
+            for (const auto& s : pending_sems_) {
+                const PendingGuard g = make_guard(s);
+                bool can_flush_now = (s.point == gpu::ReleasePoint::InputsConsumed) &&
+                                     s.gpu_va >= 0x100000ull &&
+                                     !(s.long_report && s.payload == 0u);
+                if (can_flush_now) {
+                    for (const auto& prev : guards) {
+                        if (conflicts_with(prev, g)) {
+                            can_flush_now = false;
+                            break;
+                        }
+                    }
+                }
+                if (can_flush_now) {
+                    if (!snapped_vb_for_batch && stage1_ != nullptr) {
+                        snapped_vb_for_batch = true;
+                        stage1_->SnapshotUnsnapshottedVbRanges();
+                    }
+                    WriteGpuSemaphoreImmediate(s.gpu_va, s.payload, s.long_report);
+                    if (sync_trace::Active()) {
+                        sync_trace::Record(
+                            sync_trace::Kind::SemPublished, gpu_present_submitted_ + 1ull, s.gpu_va,
+                            sub_seq, 0u, static_cast<uint32_t>(s.channel_id),
+                            sync_trace::PackSpScope(s.syncpt_id, 1u, s.producer_mask,
+                                                    static_cast<uint8_t>(gpu::SyncVerdict::ReleaseInputConsumed)),
+                            s.payload, 0u, 0u, 0u);
+                    }
+                } else {
+                    guards.push_back(g);
+                    kept.push_back(s);
+                }
+            }
+            pending_sems_.swap(kept);
         }
     }
     const uint64_t end = platform::NowNs();
@@ -12087,7 +13800,28 @@ void IpcHle::CompletePresent() {
     }
     pthread_mutex_lock(&gpu_mtx_);
     if (!is_flush) ++gpu_present_done_;
+#ifndef MARIACHII_HOST_BUILD
+    if (!is_flush) {
+        keyboard_idle_after_ = platform::NowNs() + 50'000'000ull;
+        keyboard_redraw_ = false;
+        keyboard_standalone_ = false;
+    }
+#endif
     frame_phase_ = FramePhase::Idle;
+    if (recorder_ != nullptr &&
+        (recorder_->PollSlotReadbacks(0u) || recorder_->PollSlotReadbacks(1u) ||
+         recorder_->CpuRbEventReady(0u) || recorder_->CpuRbEventReady(1u))) {
+        slot_ready_pending_.store(true, std::memory_order_release);
+    }
+    if (render_started_ && !is_flush && !gpu_stop_ && stage1_ != nullptr &&
+        (HOT_PARAM(stage1_early_prefix) != 0u || MARIACHII_HOT_HAS_ACTIVE(hot::HotSlot::Stage1Prep)) &&
+        (!dbg_state_ || dbg_state_->exp[7].load(std::memory_order_relaxed) == 0)) {
+        const auto pfx = stage1_->CurrentDrawPrefix();
+        if (pfx.count >= gpu::Stage1FrontEnd::kBatchDraws) {
+            pending_prefix_ = pfx;
+            if (!preparing_prefix_) pthread_cond_signal(&render_cv_);
+        }
+    }
     pthread_cond_broadcast(&gpu_done_cv_);
     pthread_cond_signal(&gpu_cv_);
     pthread_mutex_unlock(&gpu_mtx_);
@@ -12097,7 +13831,7 @@ void IpcHle::PublishDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input, void* user
     auto& self = *static_cast<IpcHle*>(user);
     if (HOT_PARAM(stage1_early_prefix) == 0u && !MARIACHII_HOT_HAS_ACTIVE(hot::HotSlot::Stage1Prep)) return;
     if (self.dbg_state_ && self.dbg_state_->exp[7].load(std::memory_order_relaxed) != 0) return;
-    pthread_mutex_lock(&self.gpu_mtx_);
+    if (pthread_mutex_trylock(&self.gpu_mtx_) != 0) return;
     if (!self.gpu_stop_ && self.frame_phase_ == FramePhase::Idle) {
         // Only one notification can be pending. A newer prefix contains all
         // earlier batches. The producer never waits for planning to finish.
@@ -12234,7 +13968,7 @@ void IpcHle::ServiceRenderer() {
             parallel_parse_ns_ += end - begin;
             parallel_parse_end_ns_ = end;
             parse_busy_ = false;
-            if (gpu_free_pool_.size() < 8u) gpu_free_pool_.push_back(std::move(item));
+            if (gpu_free_pool_.size() < 24u) gpu_free_pool_.push_back(std::move(item));
             if (frame_phase_ == FramePhase::Retiring) pthread_cond_signal(&render_cv_);
         } else {
             cpu_trace::Span wait(cpu_trace::Work::WaitRenderer, static_cast<uint32_t>(frame_phase_));

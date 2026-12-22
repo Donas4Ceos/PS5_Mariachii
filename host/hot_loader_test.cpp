@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "platform/hot_abi.h"
 #include "platform/hot_config.h"
 #include "platform/hot_loader.h"

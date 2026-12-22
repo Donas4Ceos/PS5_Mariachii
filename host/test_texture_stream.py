@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+
 """Verify work volume, all tiles and warm-pipeline capture fidelity."""
 from pathlib import Path
 import os

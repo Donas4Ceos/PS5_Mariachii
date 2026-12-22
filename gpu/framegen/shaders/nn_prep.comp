@@ -9,7 +9,7 @@
 // the order dy, then dx, the mean absolute difference between frame 0 at x + flow0 - t d
 // and frame 1 at x + flow1 + (1 - t) d.
 //
-// Copyright (C) 2026 Mihawk
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-or-later
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D pooled0;

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "gpu/parallel_recorder.h"
@@ -79,7 +82,8 @@ struct TexelBufferInfo {
     VkFormat vk_fmt = VK_FORMAT_R32G32B32A32_SFLOAT;
 };
 
-inline TexelBufferInfo DecodeTexelBufferTic(const uint32_t tic[8], uint8_t img_format, bool is_storage) {
+inline TexelBufferInfo DecodeTexelBufferTic(const uint32_t tic[8], uint8_t img_format,
+                                            bool is_storage, bool is_integer_binding = false) {
     TexelBufferInfo out{};
     const uint32_t hdr_ver = (tic[2] >> 21) & 7u;
     const uint32_t tic_fmt = tic[0] & 0x7Fu;
@@ -94,10 +98,11 @@ inline TexelBufferInfo DecodeTexelBufferTic(const uint32_t tic[8], uint8_t img_f
     if (vk_fmt == VK_FORMAT_UNDEFINED) {
         vk_fmt = MapImgFormatToVk(img_format);
     }
-    // Lichii SPIR-V always declares non-storage TextureBuffers (OpTypeImage Buffer Sampled=1)
-    // with Sampled Type = F32 and bitcasts integer loads to U32. Binding an integer VkFormat
-    // (e.g. R32_UINT) to an F32 OpTypeImage is Vulkan UB and corrupts loads on NVIDIA/strict GPUs.
-    if (!is_storage) {
+    // Non-integer SPIR-V TextureBuffers (OpTypeImage Buffer Sampled=1) declare Sampled Type = F32
+    // and bitcast integer loads to U32. Binding an integer VkFormat (e.g. R32_UINT) to an F32
+    // OpTypeImage is Vulkan UB; integer bindings (is_integer_binding=true) declare Sampled Type =
+    // U32 and preserve native integer VkFormats (R8/R16/R32 *_UINT/*_SINT).
+    if (!is_storage && !is_integer_binding) {
         switch (vk_fmt) {
         case VK_FORMAT_R32_UINT:
         case VK_FORMAT_R32_SINT: vk_fmt = VK_FORMAT_R32_SFLOAT; break;
@@ -131,5 +136,73 @@ inline uint32_t ClampTexelBufferRange(uint32_t avail_sz, uint32_t byte_size, uin
     if (bpp > 1u) eff -= (eff % bpp);
     return (eff > 0u) ? eff : (bpp > 0u ? bpp : 16u);
 }
+
+// Immutable per-frame TIC/TSC pool snapshot view published strictly for the duration of
+// ResolveDrawTextures / RenderFrameParallel (null during offline .mframe replay).
+// Mirrors Stage1FrontEnd::PoolSnapDesc layout with zero ABI change to draw_packet.h.
+struct TicTscPoolSnapDesc {
+    uint64_t pool_va = 0ull;
+    uint32_t offset = 0u;
+    uint32_t entry_count = 0u;
+};
+
+struct TicTscSnapView {
+    const uint8_t* tic_bytes = nullptr;
+    size_t tic_bytes_size = 0u;
+    const TicTscPoolSnapDesc* tic_snaps = nullptr;
+    size_t tic_snaps_count = 0u;
+    const uint16_t* draw_tic_snap = nullptr;
+    size_t draw_tic_snap_count = 0u;
+    const uint16_t* comp_tic_snap = nullptr;
+    size_t comp_tic_snap_count = 0u;
+
+    const uint8_t* tsc_bytes = nullptr;
+    size_t tsc_bytes_size = 0u;
+    const TicTscPoolSnapDesc* tsc_snaps = nullptr;
+    size_t tsc_snaps_count = 0u;
+    const uint16_t* draw_tsc_snap = nullptr;
+    size_t draw_tsc_snap_count = 0u;
+    const uint16_t* comp_tsc_snap = nullptr;
+    size_t comp_tsc_snap_count = 0u;
+
+    uint16_t DrawTicId(size_t di) const {
+        return (draw_tic_snap && di < draw_tic_snap_count) ? draw_tic_snap[di] : 0u;
+    }
+    uint16_t DrawTscId(size_t di) const {
+        return (draw_tsc_snap && di < draw_tsc_snap_count) ? draw_tsc_snap[di] : 0u;
+    }
+    uint16_t CompTicId(size_t ci) const {
+        return (comp_tic_snap && ci < comp_tic_snap_count) ? comp_tic_snap[ci] : 0u;
+    }
+    uint16_t CompTscId(size_t ci) const {
+        return (comp_tsc_snap && ci < comp_tsc_snap_count) ? comp_tsc_snap[ci] : 0u;
+    }
+    const uint8_t* ReadEntry(bool is_tsc, uint16_t snap_id, uint64_t pool_va, uint32_t idx) const {
+        if (snap_id == 0u) return nullptr;
+        const auto* snaps = is_tsc ? tsc_snaps : tic_snaps;
+        const size_t scnt = is_tsc ? tsc_snaps_count : tic_snaps_count;
+        const uint8_t* bytes = is_tsc ? tsc_bytes : tic_bytes;
+        const size_t bsz = is_tsc ? tsc_bytes_size : tic_bytes_size;
+        if (!snaps || !bytes || snap_id >= scnt) return nullptr;
+        const auto& s = snaps[snap_id];
+        if (s.pool_va != pool_va || idx >= s.entry_count) return nullptr;
+        const size_t off = static_cast<size_t>(s.offset) + static_cast<size_t>(idx) * 32u;
+        if (off + 32u > bsz) return nullptr;
+        return bytes + off;
+    }
+};
+
+extern std::atomic<const TicTscSnapView*> g_active_tic_tsc_snaps;
+
+struct ScopedTicTscSnapView {
+    const TicTscSnapView* prev;
+    explicit ScopedTicTscSnapView(const TicTscSnapView* cur)
+        : prev(g_active_tic_tsc_snaps.exchange(cur, std::memory_order_release)) {}
+    ~ScopedTicTscSnapView() {
+        g_active_tic_tsc_snaps.store(prev, std::memory_order_release);
+    }
+    ScopedTicTscSnapView(const ScopedTicTscSnapView&) = delete;
+    ScopedTicTscSnapView& operator=(const ScopedTicTscSnapView&) = delete;
+};
 
 } // namespace mariachii::gpu

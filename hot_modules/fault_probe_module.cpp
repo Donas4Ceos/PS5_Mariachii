@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Intentional fault-injection probe module for testing HotLoader async-signal-safe recovery.
 // Build modes (-DFAULT_MODE=N):
 //   0 = SIGSEGV (null dereference) inside classify_sem()

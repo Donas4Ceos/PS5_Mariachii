@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: MIT
 //
 // Switch 2 GPU Conformance Test (OunceVK / Vulkan 1.3):

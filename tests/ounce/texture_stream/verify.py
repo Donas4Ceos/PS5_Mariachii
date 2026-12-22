@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: MIT
 """Check a texture_stream --ctest screenshot using the guest's procedural scene."""
 import argparse

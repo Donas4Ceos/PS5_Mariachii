@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #define VK_NO_PROTOTYPES
@@ -10,10 +13,12 @@ namespace mariachii::gpu::tegra {
 
 // Exact Maxwell3D / Blackwell3D register method indices (byte_offset / 4),
 // matching Lichii's video_core/engines/maxwell_3d.h register map.
+constexpr uint32_t kM3dTessParams = 0x0C8;                // 0x0320: Domain[1:0], Spacing[5:4], OutputPrim[9:8]
 constexpr uint32_t kM3dClearStencil = 0x368;              // 0x0DA0
 constexpr uint32_t kM3dPolygonOffsetPointEnable = 0x370;  // 0x0DC0
 constexpr uint32_t kM3dPolygonOffsetLineEnable = 0x371;   // 0x0DC4
 constexpr uint32_t kM3dPolygonOffsetFillEnable = 0x372;   // 0x0DC8
+constexpr uint32_t kM3dPatchVertices = 0x373;             // 0x0DCC: patch control point count
 constexpr uint32_t kM3dStencilBackRef = 0x3D5;            // 0x0F54
 constexpr uint32_t kM3dStencilBackMask = 0x3D6;           // 0x0F58 (write mask)
 constexpr uint32_t kM3dStencilBackFuncMask = 0x3D7;       // 0x0F5C (compare mask)
@@ -138,6 +143,12 @@ inline bool IsIntegerVkFormat(VkFormat fmt) {
     default:
         return false;
     }
+}
+
+// Maxwell/Tegra TIC depth/stencil texture format enums (0x29 Z24S8 .. 0x3E Z32_X16V8S8__COV8R24V,
+// including Z32=0x2F, Z32_X24S8=0x30, Z16=0x3A).
+inline bool IsDepthStencilTicFormat(uint32_t tic_fmt) {
+    return tic_fmt >= 0x29u && tic_fmt <= 0x3Eu;
 }
 
 // Tegra TIC word 0 bits 19..30: four 3-bit SwizzleSource fields (x, y, z, w).

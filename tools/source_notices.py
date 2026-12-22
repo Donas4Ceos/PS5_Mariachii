@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
 """Keep the PS5_Lichii credits attached to the reviewed distribution inputs."""
 from hashlib import sha256
@@ -5,8 +6,8 @@ from pathlib import Path
 
 LEDGER = "LICENSES/Lichii-history.txt"
 LEDGER_HASH = "548391188e48d1a3e3c4f3eefe4c91b80f2a2ddcba5add3c7cb0486580797dd3"
-# Sorted path, NUL and original file digest, before the notice-only edits.
-INPUT_HASH = "ace0d285ccb9299356dd142d90431a4b3827740b585a74dd32329fe0a1b0c075"
+# Sorted path, NUL and file digest after the recompiler patch and before restoring notices.
+INPUT_HASH = "134087d6b051002103c153eab59319ee3ada056224bdc13310da088b2e1c6180"
 SHADER = "gpu/shaders/astc_decoder.comp"
 # These drivers and legacy RPC interfaces are outside the PS5 build.
 OMIT = ("sources/PS5_Mesa/src/amd/vpelib/",

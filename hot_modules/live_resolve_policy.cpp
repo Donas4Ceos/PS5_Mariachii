@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Freestanding hot-reloadable ResolvePolicy module (ELF64 ET_REL x86-64 .o, ABI v2).
 // Allows live hot-swap tuning of 2D-Array promotion, compute sub-slice routing, and volume clear values
 // without restarting Mariachii or redeploying eboot.bin.

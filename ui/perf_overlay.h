@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "ui/config.h"
+#include "ui/jardin_keyboard.h"
 #include "ui/ui_renderer.h"
 
 #include <atomic>
@@ -8,6 +12,8 @@
 #include <pthread.h>
 
 namespace mariachii::ui {
+
+void DrawOverlayThemes(UiRenderer& renderer, OverlayTheme selected, float right, float cy);
 
 struct PerfFrameSample {
     float frame_dt_ms = 16.67f;
@@ -26,6 +32,8 @@ struct PerfFrameSample {
     uint32_t shaders_compiled_frame = 0;
     uint32_t shaders_cached = 0;
     float shader_compile_ms = 0.0f;
+    uint32_t render_width = 0;
+    uint32_t render_height = 0;
 };
 
 // Live 60 FPS GPU-composited performance overlay rendered onto the WSI swapchain
@@ -47,16 +55,25 @@ public:
     void CycleMode();
     void SetMode(OverlayMode m) { mode_.store(static_cast<uint32_t>(m), std::memory_order_release); }
     OverlayMode Mode() const { return static_cast<OverlayMode>(mode_.load(std::memory_order_acquire)); }
-    bool IsVisible() const { return renderer_ != nullptr && renderer_->IsReady() && Mode() != OverlayMode::Off; }
+    void SetKeyboard(const KeyboardSource* source) { keyboard_ = source; }
+    bool IsVisible() const {
+        return renderer_ && renderer_->IsReady() && (Mode() != OverlayMode::Off || (keyboard_ && keyboard_->Visible()));
+    }
+    bool PresentKeyboard(const GameBackdrop& backdrop, std::vector<uint8_t>* capture, uint32_t scale);
 
     // Called from ParallelRecorder on primary_cb_ right after WSI blit.
     void Render(VkCommandBuffer cb, VkImageView target_view, uint32_t w, uint32_t h, uint32_t frame_slot);
 
 private:
+    void Build();
+    void DrawCounters(OverlayMode m);
+    const KeyboardSource* keyboard_ = nullptr;
     UiRenderer* renderer_ = nullptr;
     std::atomic<uint32_t> mode_{static_cast<uint32_t>(OverlayMode::Full)};
     OverlayPos pos_ = OverlayPos::TopLeft;
+    OverlayTheme theme_ = OverlayTheme::Jardin;
     float opacity_ = 0.82f;
+    float scale_ = MariachiiConfig::kMinOverlaySize * .01f;
     unsigned interface_language_ = 0;
     unsigned hotkey_ = 0;
     char title_buf_[64] = "Mariachii";

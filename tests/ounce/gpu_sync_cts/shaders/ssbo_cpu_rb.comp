@@ -1,0 +1,25 @@
+#version 450
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer CpuReadbackBuf {
+    uvec4 g0;
+    uvec4 g1;
+    uvec4 g2;
+    uvec4 g3;
+} rb;
+
+layout(push_constant) uniform RbPush {
+    uint frame_idx;
+    uint salt;
+} pc;
+
+void main() {
+    uint f1 = pc.frame_idx + 1u;
+    uint hi = f1 * 65536u;
+    rb.g0 = uvec4(0x53594E43u, f1, f1 * 17u + pc.salt, floatBitsToUint(0.125f * float(f1)));
+    rb.g1 = uvec4(hi ^ 0x0404u ^ pc.salt, hi ^ 0x0505u ^ pc.salt, hi ^ 0x0606u ^ pc.salt, hi ^ 0x0707u ^ pc.salt);
+    rb.g2 = uvec4(hi ^ 0x0808u ^ pc.salt, hi ^ 0x0909u ^ pc.salt, hi ^ 0x0A0Au ^ pc.salt, hi ^ 0x0B0Bu ^ pc.salt);
+    rb.g3 = uvec4(hi ^ 0x0C0Cu ^ pc.salt, hi ^ 0x0D0Du ^ pc.salt, hi ^ 0x0E0Eu ^ pc.salt, hi ^ 0x0F0Fu ^ pc.salt);
+}

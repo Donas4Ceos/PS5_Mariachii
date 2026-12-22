@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
-# Build the five ports for the standalone source kit. Keep edits to unpacked files.
+# Build the ports for the standalone source kit. Keep edits to unpacked files.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 src="$root/sources"
@@ -26,6 +27,7 @@ unpack bzip2 bzip2-1.0.8.tar.gz ab5a03176ee106d3f0fa90e381da478ddae405918153cca2
 unpack expat expat-2.11.0.tar.xz 61e7614b602201c28a189dafee78f5bceaee192bbde46a930752ff09cf5542fa
 unpack png libpng-1.6.59.tar.xz d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389
 unpack freetype freetype-2.14.3.tar.xz 36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f
+unpack fribidi fribidi-1.0.18.tar.xz 1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f
 unpack zlib zlib-1.3.2.tar.gz bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16
 
 static_archive() {
@@ -72,3 +74,25 @@ port freetype -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON \
     -DBZIP2_LIBRARY_RELEASE="$prefix/lib/libbz2.a" -DBZIP2_INCLUDE_DIR="$prefix/include"
 cp "$work/src/expat/COPYING" "$prefix/share/licenses/expat.txt"
 cp "$work/src/png/LICENSE" "$prefix/share/licenses/png.txt"
+
+# FriBidi builds its Unicode table generators for the host and the library for PS5.
+cat > "$work/fribidi-cross.ini" <<EOF
+[binaries]
+c = '$sdk/bin/prospero-clang'
+ar = '$sdk/bin/prospero-ar'
+strip = '$sdk/bin/prospero-strip'
+[host_machine]
+system = 'freebsd'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+[properties]
+needs_exe_wrapper = true
+[built-in options]
+c_args = ['-march=znver2', '-ffile-prefix-map=$root=.']
+EOF
+meson setup "$work/fribidi" "$work/src/fribidi" --cross-file "$work/fribidi-cross.ini" \
+    --prefix="$prefix" --libdir=lib --buildtype=release --default-library=static \
+    -Ddocs=false -Dbin=false -Dtests=false --wrap-mode=nodownload
+ninja -j "$jobs" -C "$work/fribidi" install
+cp "$work/src/fribidi/COPYING" "$prefix/share/licenses/fribidi.txt"

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 // A64 JIT instruction tests on the Linux host: each case runs one instruction through cpu::A64Jit and
 // compares the register file with A64 semantics computed natively.
 #include "cpu/a64_jit.h"
@@ -2403,6 +2406,292 @@ uint32_t RunA64JitTests() {
                      static_cast<uint64_t>(mariachii::gpu::SsboReadWatcher::kTierAsyncRing), 0u);
             h.Expect("rw_bulk_unobs_ok", watcher->GetObservedTier(0x1399999900ull), 0ull, 0u);
             rw_jit.Shutdown();
+        }
+    }
+    // Exhaustive differential tests for Pkg C inlined AdvSIMD/NEON opcodes
+    // (ByElem MUL/MLA/MLS & widening, ShiftImm B/USRA/SSRA/URSHR/SRSHR,
+    //  3SameInt URHADD/UQADD/SQADD/UQSUB/SQSUB/UABD/SABD/UABA/SABA,
+    //  TBL1/TBL2 with out-of-range indices, and 2RegMiscInt ABS/NEG).
+    {
+        auto exec_neon = [&](uint32_t insn, const CpuState& init, CpuState& out) {
+            static uint64_t s_slot = 0u;
+            const uint64_t pc = kGuestBase + 0x70000ull + ((s_slot++ & 0xFFFu) * 16ull);
+            const uint32_t prog[2] = {insn, kEnd};
+            std::memcpy(h.fastmem + pc, prog, sizeof(prog));
+            h.jit.InitState(out, 0, pc, kGuestBase + (8u << 20));
+            std::memcpy(out.v, init.v, sizeof(out.v));
+            h.jit.RunUntilHalt(out);
+        };
+        auto check_v = [&](const char* name, uint32_t insn, uint32_t rd,
+                           const uint8_t exp[16], const CpuState& got) {
+            uint64_t elo = 0, ehi = 0;
+            std::memcpy(&elo, exp, 8);
+            std::memcpy(&ehi, exp + 8, 8);
+            h.Expect(name, got.v[rd][0], elo, insn);
+            h.Expect(name, got.v[rd][1], ehi, insn);
+        };
+        uint64_t rng = 0xD00DFEEDCAFEBABEull;
+        auto next_u64 = [&]() -> uint64_t {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            return rng * 2685821657736338717ull;
+        };
+        auto fill_edges = [&](CpuState& st) {
+            static constexpr uint8_t kBEdges[16] = {
+                0x00, 0x01, 0x7E, 0x7F, 0x80, 0x81, 0xFE, 0xFF,
+                0x40, 0xC0, 0x3F, 0xBF, 0x55, 0xAA, 0x10, 0x20};
+            static constexpr uint16_t kHEdges[8] = {
+                0x0000, 0x0001, 0x7FFF, 0x8000, 0x8001, 0xFFFF, 0x4000, 0xC000};
+            static constexpr uint32_t kSEdges[4] = {
+                0x00000000u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu};
+            std::memcpy(&st.v[0], kBEdges, 16);
+            std::memcpy(&st.v[1], kHEdges, 16);
+            std::memcpy(&st.v[2], kSEdges, 16);
+            for (int r = 3; r < 16; ++r) {
+                st.v[r][0] = next_u64();
+                st.v[r][1] = next_u64();
+            }
+        };
+
+        auto enc_by_elem = [](bool q, bool u, uint32_t sz, uint32_t rm, uint32_t opc, uint32_t idx, uint32_t rn, uint32_t rd) {
+            uint32_t H = 0, L = 0, M = 0, rml = rm & 0xFu;
+            if (sz == 1u) { H = (idx >> 2) & 1u; L = (idx >> 1) & 1u; M = idx & 1u; }
+            else { H = (idx >> 1) & 1u; L = idx & 1u; M = (rm >> 4) & 1u; }
+            return 0x0F000000u | (q ? (1u << 30) : 0u) | (u ? (1u << 29) : 0u) | (sz << 22) |
+                   (L << 21) | (M << 20) | (rml << 16) | (opc << 12) | (H << 11) | (rn << 5) | rd;
+        };
+        auto enc_shift_imm = [](bool q, bool u, uint32_t immh, uint32_t immb, uint32_t opc, uint32_t rn, uint32_t rd) {
+            return 0x0F000400u | (q ? (1u << 30) : 0u) | (u ? (1u << 29) : 0u) |
+                   (immh << 19) | (immb << 16) | (opc << 11) | (rn << 5) | rd;
+        };
+        auto enc_3same = [](bool q, bool u, uint32_t sz, uint32_t rm, uint32_t opc, uint32_t rn, uint32_t rd) {
+            return 0x0E200400u | (q ? (1u << 30) : 0u) | (u ? (1u << 29) : 0u) |
+                   (sz << 22) | (rm << 16) | (opc << 11) | (rn << 5) | rd;
+        };
+        auto enc_tbl = [](bool q, uint32_t rm, uint32_t len_m1, uint32_t rn, uint32_t rd) {
+            return 0x0E000000u | (q ? (1u << 30) : 0u) | (rm << 16) | (len_m1 << 13) | (rn << 5) | rd;
+        };
+        auto enc_misc2 = [](bool q, bool u, uint32_t sz, uint32_t opc, uint32_t rn, uint32_t rd) {
+            return 0x0E200800u | (q ? (1u << 30) : 0u) | (u ? (1u << 29) : 0u) |
+                   (sz << 22) | (opc << 12) | (rn << 5) | rd;
+        };
+
+        CpuState st{}, got{};
+        fill_edges(st);
+
+        // 1. ByElem integer MUL / MLA / MLS + widening SMULL/UMULL/SMLAL/UMLAL/SMLSL/UMLSL
+        for (int trial = 0; trial < 4; ++trial) {
+            if (trial > 0) {
+                for (int r = 0; r < 16; ++r) { st.v[r][0] = next_u64(); st.v[r][1] = next_u64(); }
+            }
+            for (bool q : {false, true}) {
+                const uint32_t rn = 1u, rm = (trial == 0 ? 1u : 3u), rd = (trial == 3 ? 1u : 4u);
+                for (uint32_t opc : {0x8u, 0x0u, 0x4u}) {
+                    for (uint32_t idx : {0u, 3u, 4u, 7u}) {
+                        const uint32_t insn = enc_by_elem(q, false, 1u, rm, opc, idx, rn, rd);
+                        exec_neon(insn, st, got);
+                        uint16_t a[8], b[8], d[8], r[8]{};
+                        std::memcpy(a, &st.v[rn], 16); std::memcpy(b, &st.v[rm], 16); std::memcpy(d, &st.v[rd], 16);
+                        const int n = q ? 8 : 4;
+                        for (int i = 0; i < n; ++i) {
+                            const uint16_t p = static_cast<uint16_t>(a[i] * b[idx]);
+                            r[i] = (opc == 0x8u) ? p : (opc == 0x0u ? static_cast<uint16_t>(d[i] + p) : static_cast<uint16_t>(d[i] - p));
+                        }
+                        uint8_t exp[16]{}; std::memcpy(exp, r, 16);
+                        check_v("byelem_h", insn, rd, exp, got);
+                    }
+                    for (uint32_t idx : {0u, 1u, 2u, 3u}) {
+                        const uint32_t rm32 = 2u;
+                        const uint32_t insn = enc_by_elem(q, false, 2u, rm32, opc, idx, 2u, rd);
+                        exec_neon(insn, st, got);
+                        uint32_t a[4], b[4], d[4], r[4]{};
+                        std::memcpy(a, &st.v[2], 16); std::memcpy(b, &st.v[rm32], 16); std::memcpy(d, &st.v[rd], 16);
+                        const int n = q ? 4 : 2;
+                        for (int i = 0; i < n; ++i) {
+                            const uint32_t p = a[i] * b[idx];
+                            r[i] = (opc == 0x8u) ? p : (opc == 0x0u ? (d[i] + p) : (d[i] - p));
+                        }
+                        uint8_t exp[16]{}; std::memcpy(exp, r, 16);
+                        check_v("byelem_s", insn, rd, exp, got);
+                    }
+                }
+                for (bool u : {false, true}) {
+                    for (uint32_t opc : {0xAu, 0x2u, 0x6u}) {
+                        for (uint32_t idx : {0u, 3u, 5u, 7u}) {
+                            const uint32_t insn = enc_by_elem(q, u, 1u, rm, opc, idx, rn, rd);
+                            exec_neon(insn, st, got);
+                            uint16_t a[4], b[8]; uint32_t d[4], r[4]{};
+                            std::memcpy(a, reinterpret_cast<const uint8_t*>(&st.v[rn]) + (q ? 8 : 0), 8);
+                            std::memcpy(b, &st.v[rm], 16); std::memcpy(d, &st.v[rd], 16);
+                            for (int i = 0; i < 4; ++i) {
+                                const uint32_t p = u ? (uint32_t(a[i]) * uint32_t(b[idx]))
+                                                     : uint32_t(int32_t(int16_t(a[i])) * int32_t(int16_t(b[idx])));
+                                r[i] = (opc == 0xAu) ? p : (opc == 0x2u ? (d[i] + p) : (d[i] - p));
+                            }
+                            uint8_t exp[16]{}; std::memcpy(exp, r, 16);
+                            check_v("byelem_widen_hs", insn, rd, exp, got);
+                        }
+                        for (uint32_t idx : {0u, 1u, 2u, 3u}) {
+                            const uint32_t insn = enc_by_elem(q, u, 2u, 2u, opc, idx, 2u, rd);
+                            exec_neon(insn, st, got);
+                            uint32_t a[2], b[4]; uint64_t d[2], r[2]{};
+                            std::memcpy(a, reinterpret_cast<const uint8_t*>(&st.v[2]) + (q ? 8 : 0), 8);
+                            std::memcpy(b, &st.v[2], 16); std::memcpy(d, &st.v[rd], 16);
+                            for (int i = 0; i < 2; ++i) {
+                                const uint64_t p = u ? (uint64_t(a[i]) * uint64_t(b[idx]))
+                                                     : uint64_t(int64_t(int32_t(a[i])) * int64_t(int32_t(b[idx])));
+                                r[i] = (opc == 0xAu) ? p : (opc == 0x2u ? (d[i] + p) : (d[i] - p));
+                            }
+                            uint8_t exp[16]{}; std::memcpy(exp, r, 16);
+                            check_v("byelem_widen_sd", insn, rd, exp, got);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. ShiftImm: 8-bit SHL/USHR, USRA/SSRA (B/H/S), URSHR/SRSHR (B/H/S) across full shift range
+        fill_edges(st);
+        for (bool q : {false, true}) {
+            const uint32_t rd = 5u;
+            for (uint32_t sh = 0u; sh <= 7u; ++sh) { // 8-bit SHL
+                const uint32_t insn = enc_shift_imm(q, false, 1u, sh, 0x0Au, 0u, rd);
+                exec_neon(insn, st, got);
+                uint8_t a[16], exp[16]{}; std::memcpy(a, &st.v[0], 16);
+                for (int i = 0; i < (q ? 16 : 8); ++i) exp[i] = static_cast<uint8_t>(a[i] << sh);
+                check_v("shl_b", insn, rd, exp, got);
+            }
+            for (int esz : {1, 2, 4}) {
+                const int bits = esz * 8;
+                const uint32_t rn = (esz == 1) ? 0u : (esz == 2 ? 1u : 2u);
+                const uint32_t rsh_list[5] = {1u, 2u, static_cast<uint32_t>(bits / 2),
+                                              static_cast<uint32_t>(bits - 1), static_cast<uint32_t>(bits)};
+                for (uint32_t rsh : rsh_list) {
+                    const uint32_t immhb = static_cast<uint32_t>(bits * 2) - rsh;
+                    const uint32_t immh = immhb >> 3, immb = immhb & 7u;
+                    for (uint32_t opc : {0x00u, 0x02u, 0x04u}) {
+                        for (bool u : {false, true}) {
+                            if (opc == 0x00u && (!u || esz != 1)) continue;
+                            const uint32_t insn = enc_shift_imm(q, u, immh, immb, opc, rn, rd);
+                            exec_neon(insn, st, got);
+                            uint8_t a[16], d[16], exp[16]{};
+                            std::memcpy(a, &st.v[rn], 16); std::memcpy(d, &st.v[rd], 16);
+                            const int n = (q ? 16 : 8) / esz;
+                            for (int i = 0; i < n; ++i) {
+                                uint64_t uv = 0, dv = 0;
+                                std::memcpy(&uv, a + i * esz, static_cast<size_t>(esz));
+                                std::memcpy(&dv, d + i * esz, static_cast<size_t>(esz));
+                                const int64_t sv = static_cast<int64_t>(uv << (64 - bits)) >> (64 - bits);
+                                uint64_t res = 0;
+                                if (opc == 0x00u) res = uv >> rsh;
+                                else if (opc == 0x02u) res = dv + (u ? (uv >> rsh) : static_cast<uint64_t>(sv >> rsh));
+                                else {
+                                    const unsigned __int128 rnd = static_cast<unsigned __int128>(1) << (rsh - 1u);
+                                    res = u ? static_cast<uint64_t>((static_cast<unsigned __int128>(uv) + rnd) >> rsh)
+                                            : static_cast<uint64_t>((static_cast<__int128>(sv) + static_cast<__int128>(rnd)) >> rsh);
+                                }
+                                std::memcpy(exp + i * esz, &res, static_cast<size_t>(esz));
+                            }
+                            check_v("shift_imm", insn, rd, exp, got);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 3SameInt: URHADD, UQADD/SQADD/UQSUB/SQSUB, UABD/SABD/UABA/SABA
+        for (bool q : {false, true}) {
+            const uint32_t rd = 6u;
+            for (int sz = 0; sz <= 2; ++sz) {
+                const uint32_t rn = static_cast<uint32_t>(sz);
+                const uint32_t rm = 3u;
+                const int esz = 1 << sz, bits = esz * 8;
+                const int n = (q ? 16 : 8) / esz;
+                const uint64_t umax = (1ull << bits) - 1ull;
+                const __int128 smin = -(static_cast<__int128>(1) << (bits - 1));
+                const __int128 smax = (static_cast<__int128>(1) << (bits - 1)) - 1;
+                const uint32_t opcs[] = {0x02u, 0x01u, 0x05u, 0x0Eu, 0x0Fu};
+                for (uint32_t opc : opcs) {
+                    for (bool u : {false, true}) {
+                        if (opc == 0x02u && (!u || sz == 2)) continue;
+                        if ((opc == 0x01u || opc == 0x05u) && sz == 2) continue;
+                        const uint32_t insn = enc_3same(q, u, static_cast<uint32_t>(sz), rm, opc, rn, rd);
+                        exec_neon(insn, st, got);
+                        uint8_t a[16], b[16], d[16], exp[16]{};
+                        std::memcpy(a, &st.v[rn], 16); std::memcpy(b, &st.v[rm], 16); std::memcpy(d, &st.v[rd], 16);
+                        for (int i = 0; i < n; ++i) {
+                            uint64_t ua = 0, ub = 0, ud = 0;
+                            std::memcpy(&ua, a + i * esz, static_cast<size_t>(esz));
+                            std::memcpy(&ub, b + i * esz, static_cast<size_t>(esz));
+                            std::memcpy(&ud, d + i * esz, static_cast<size_t>(esz));
+                            const int64_t sa = static_cast<int64_t>(ua << (64 - bits)) >> (64 - bits);
+                            const int64_t sb = static_cast<int64_t>(ub << (64 - bits)) >> (64 - bits);
+                            uint64_t res = 0;
+                            if (opc == 0x02u) res = (ua + ub + 1ull) >> 1;
+                            else if (opc == 0x01u) {
+                                if (u) res = std::min<uint64_t>(ua + ub, umax);
+                                else { __int128 s = __int128(sa) + sb; res = static_cast<uint64_t>(std::clamp(s, smin, smax)); }
+                            } else if (opc == 0x05u) {
+                                if (u) res = (ua > ub) ? (ua - ub) : 0ull;
+                                else { __int128 s = __int128(sa) - sb; res = static_cast<uint64_t>(std::clamp(s, smin, smax)); }
+                            } else {
+                                const uint64_t ad = u ? (ua >= ub ? ua - ub : ub - ua)
+                                                      : static_cast<uint64_t>((__int128(sa) - sb) < 0 ? -( __int128(sa) - sb) : (__int128(sa) - sb));
+                                res = (opc == 0x0Fu) ? (ud + ad) : ad;
+                            }
+                            std::memcpy(exp + i * esz, &res, static_cast<size_t>(esz));
+                        }
+                        check_v("3same_int", insn, rd, exp, got);
+                    }
+                }
+            }
+        }
+
+        // 4. TBL1 & TBL2 with in-range and out-of-range indices (0..255)
+        for (int sweep = 0; sweep < 16; ++sweep) {
+            uint8_t idx_bytes[16]{};
+            for (int i = 0; i < 16; ++i) idx_bytes[i] = static_cast<uint8_t>((sweep * 16 + i) & 0xFFu);
+            std::memcpy(&st.v[7], idx_bytes, 16);
+            uint8_t tbl[32]{};
+            std::memcpy(tbl, &st.v[8], 16);
+            std::memcpy(tbl + 16, &st.v[9], 16);
+            for (bool q : {false, true}) {
+                for (uint32_t len_m1 : {0u, 1u}) {
+                    const uint32_t insn = enc_tbl(q, 7u, len_m1, 8u, 10u);
+                    exec_neon(insn, st, got);
+                    uint8_t exp[16]{};
+                    const uint32_t tlen = (len_m1 + 1u) * 16u;
+                    for (int i = 0; i < (q ? 16 : 8); ++i) {
+                        exp[i] = (idx_bytes[i] < tlen) ? tbl[idx_bytes[i]] : 0u;
+                    }
+                    check_v("tbl12", insn, 10u, exp, got);
+                }
+            }
+        }
+
+        // 5. 2RegMiscInt ABS / NEG (B/H/S) including INT_MIN wrap semantics
+        for (bool q : {false, true}) {
+            for (int sz = 0; sz <= 2; ++sz) {
+                const uint32_t rn = static_cast<uint32_t>(sz);
+                const int esz = 1 << sz, bits = esz * 8;
+                const int n = (q ? 16 : 8) / esz;
+                for (bool u : {false, true}) {
+                    const uint32_t insn = enc_misc2(q, u, static_cast<uint32_t>(sz), 0x0Bu, rn, 11u);
+                    exec_neon(insn, st, got);
+                    uint8_t a[16], exp[16]{};
+                    std::memcpy(a, &st.v[rn], 16);
+                    for (int i = 0; i < n; ++i) {
+                        uint64_t uv = 0;
+                        std::memcpy(&uv, a + i * esz, static_cast<size_t>(esz));
+                        const int64_t sv = static_cast<int64_t>(uv << (64 - bits)) >> (64 - bits);
+                        const uint64_t res = u ? static_cast<uint64_t>(-sv)
+                                               : static_cast<uint64_t>(sv < 0 ? -sv : sv);
+                        std::memcpy(exp + i * esz, &res, static_cast<size_t>(esz));
+                    }
+                    check_v("abs_neg", insn, 11u, exp, got);
+                }
+            }
         }
     }
     std::printf("  a64_jit: %u checks, %u failures\n", h.checks, h.failures);

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include <atomic>
@@ -36,8 +39,8 @@ struct alignas(64) HotConfig {
     uint32_t tex_vram_cap_mib = 3200u;
     uint32_t tex_reap_pace = 32u;
     uint32_t tex_warm_sources = 1u;
-    uint32_t dm_pressure_low_mib = 5632u;
-    uint32_t dm_pressure_high_mib = 6144u;
+    uint32_t dm_pressure_low_mib = 1536u;
+    uint32_t dm_pressure_high_mib = 1792u;
     uint32_t prefetch_max_units = 64u;
     uint32_t rt_retire_grace_frames = 600u;
 
@@ -70,13 +73,13 @@ struct alignas(64) HotConfig {
     uint32_t readback_event = 1u;
     uint32_t readback_parallel = 1u;
     uint32_t readback_preempt = 1u;
-    uint32_t readback_hash_min_kib = 16u;
+    uint32_t readback_hash_min_kib = 4u;
     uint32_t arb_direct_wake = 1u;
     uint32_t arb_spin_steps = 0u;
     uint32_t proportional_sleep_budget = 0u;
     uint32_t handoff_spin_steps = 1024u;
     uint32_t guest_wake_yield = 1u;
-    uint32_t dm_park_under_mib = 5120u;
+    uint32_t dm_park_under_mib = 2048u;
     uint32_t scene_residency = 7u;
     uint32_t rescue_slice_us = 350u;
     uint32_t sleeper_grace_us = 100u;

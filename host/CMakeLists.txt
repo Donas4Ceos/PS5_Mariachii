@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+
 cmake_minimum_required(VERSION 3.24)
 project(mariachii_host LANGUAGES C CXX)
 
@@ -17,6 +20,11 @@ file(GLOB BOOST_INCS "${LICHII_DIR}/.cache/cpm/boost/1.92.0/libs/*/include")
 set(SIRIT_DIR "${LICHII_DIR}/.cache/cpm/sirit/v1.0.5")
 set(SPIRV_HEADERS_INC "${LICHII_DIR}/.cache/cpm/spirv-headers/vulkan-sdk-1.4.341.0/include")
 set(FMT_DIR "${LICHII_DIR}/.cache/cpm/fmt/12.1.0")
+set(ZSTD_DIR "${LICHII_DIR}/.cache/cpm/zstd/33618c8")
+set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${ZSTD_DIR}/build/cmake" zstd_host EXCLUDE_FROM_ALL)
 
 # 1. Host sirit + fmt + Lichii shader_recompiler + ASTC decompressor (zero downloads, zero libcommon.a!)
 file(GLOB_RECURSE SIRIT_SRCS "${SIRIT_DIR}/src/*.cpp")
@@ -62,6 +70,10 @@ add_library(mariachii_host_core STATIC
     "${MARIACHII_ROOT}/platform/ps5/audio_out.cpp"
     "${MARIACHII_ROOT}/audio/audren_mixer.cpp"
     "${MARIACHII_ROOT}/video/nx2_vdec.cpp"
+    "${MARIACHII_ROOT}/video/host1x_cdma.cpp"
+    "${MARIACHII_ROOT}/video/host1x_nvdec.cpp"
+    "${MARIACHII_ROOT}/video/host1x_vic.cpp"
+    "${MARIACHII_ROOT}/video/host1x_video.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/video_out_stub.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ps5_host_shim.cpp"
     "${MARIACHII_ROOT}/cpu/x64_emitter.cpp"
@@ -79,7 +91,9 @@ add_library(mariachii_host_core STATIC
     "${MARIACHII_ROOT}/loader/nro_loader.cpp"
     "${MARIACHII_ROOT}/loader/pfs0_romfs.cpp"
     "${MARIACHII_ROOT}/loader/nup_archive.cpp"
+    "${MARIACHII_ROOT}/loader/zstd_seek.cpp"
     "${MARIACHII_ROOT}/loader/virtual_romfs.cpp"
+    "${MARIACHII_ROOT}/loader/system_archive.cpp"
     "${MARIACHII_ROOT}/shader/spirv_builder.cpp"
     "${MARIACHII_ROOT}/shader/nx2_sass_compiler.cpp"
     "${MARIACHII_ROOT}/shader/lichii_sass_bridge.cpp"
@@ -96,7 +110,10 @@ target_compile_options(mariachii_host_core PRIVATE -O2 -Wall -Wextra -Wno-unused
 set_source_files_properties("${MARIACHII_ROOT}/shader/lichii_sass_bridge.cpp" PROPERTIES
     COMPILE_OPTIONS "-fexceptions;-Wno-shadow;-Wno-conversion;-Wno-missing-field-initializers"
 )
-target_link_libraries(mariachii_host_core PUBLIC lichii_shader_host zstd z Threads::Threads)
+set_source_files_properties("${MARIACHII_ROOT}/loader/zstd_seek.cpp" PROPERTIES
+    INCLUDE_DIRECTORIES "${ZSTD_DIR}/lib;${ZSTD_DIR}/lib/common;${ZSTD_DIR}/lib/decompress"
+)
+target_link_libraries(mariachii_host_core PUBLIC lichii_shader_host libzstd_static z Threads::Threads)
 
 # 3. Target (A): Native Linux Unit & Shader Validation Harness (CTest + in-process SPIRV-Tools!)
 enable_testing()
@@ -108,11 +125,28 @@ target_compile_definitions(mariachii-host-tests PRIVATE MARIACHII_HOST_BUILD=1)
 target_compile_options(mariachii-host-tests PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(mariachii-host-tests PRIVATE mariachii_host_core SPIRV-Tools)
 add_test(NAME mariachii_unit_and_shader_tests COMMAND mariachii-host-tests)
+
+add_executable(mariachii-jit-residency jit_residency_test.cpp)
+target_link_libraries(mariachii-jit-residency PRIVATE mariachii_host_core)
+target_compile_options(mariachii-jit-residency PRIVATE -O2 -Wall -Wextra)
+add_test(NAME mariachii_jit_residency COMMAND mariachii-jit-residency)
+set_tests_properties(mariachii_jit_residency PROPERTIES TIMEOUT 15)
+
+add_executable(mariachii-shader-sweep
+    "${CMAKE_CURRENT_SOURCE_DIR}/shader_sweep_main.cpp"
+)
+target_compile_definitions(mariachii-shader-sweep PRIVATE MARIACHII_HOST_BUILD=1)
+target_compile_options(mariachii-shader-sweep PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(mariachii-shader-sweep PRIVATE mariachii_host_core SPIRV-Tools vulkan)
+add_test(NAME mariachii_shader_sweep_self COMMAND mariachii-shader-sweep --self-test)
+set_tests_properties(mariachii_shader_sweep_self PROPERTIES TIMEOUT 15)
 add_executable(mariachii-guest-residency guest_residency_test.cpp "${MARIACHII_ROOT}/memory/guest_memory.cpp")
 target_link_libraries(mariachii-guest-residency PRIVATE mariachii_host_core)
 target_compile_options(mariachii-guest-residency PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 add_test(NAME mariachii_guest_residency COMMAND mariachii-guest-residency)
 set_tests_properties(mariachii_guest_residency PROPERTIES TIMEOUT 30)
+add_test(NAME mariachii_guest_reserve_limits COMMAND mariachii-guest-residency --reserve-limits)
+set_tests_properties(mariachii_guest_reserve_limits PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE)
 add_executable(mariachii-residency-tests residency_tests.cpp "${MARIACHII_ROOT}/memory/guest_memory.cpp")
 target_link_libraries(mariachii-residency-tests PRIVATE mariachii_host_core)
 target_compile_options(mariachii-residency-tests PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
@@ -125,6 +159,11 @@ set_tests_properties(mariachii_fat_slim_simulator PROPERTIES TIMEOUT 15)
 add_executable(mariachii-dm-fragmentation dm_fragmentation_test.cpp)
 target_link_libraries(mariachii-dm-fragmentation PRIVATE mariachii_host_core)
 add_test(NAME mariachii_dm_fragmentation COMMAND mariachii-dm-fragmentation)
+add_executable(mariachii-sparse-backing sparse_backing_test.cpp
+    "${MARIACHII_ROOT}/gpu/vk_context.cpp" "${MARIACHII_ROOT}/gpu/ubo_ring.cpp")
+target_link_libraries(mariachii-sparse-backing PRIVATE mariachii_host_core vulkan)
+target_compile_options(mariachii-sparse-backing PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+add_test(NAME mariachii_sparse_backing COMMAND mariachii-sparse-backing)
 add_executable(mariachii-transition-pressure transition_pressure_test.cpp)
 target_link_libraries(mariachii-transition-pressure PRIVATE mariachii_host_core)
 add_test(NAME mariachii_transition_pressure COMMAND mariachii-transition-pressure)
@@ -164,6 +203,13 @@ target_link_libraries(mariachii-scheduler-tests PRIVATE Threads::Threads)
 add_test(NAME mariachii_scheduler_tests COMMAND mariachii-scheduler-tests)
 set_tests_properties(mariachii_scheduler_tests PROPERTIES TIMEOUT 15)
 
+add_executable(mariachii-zstd-seek-test "${CMAKE_CURRENT_SOURCE_DIR}/zstd_seek_test.cpp")
+target_compile_definitions(mariachii-zstd-seek-test PRIVATE MARIACHII_HOST_BUILD=1)
+target_compile_options(mariachii-zstd-seek-test PRIVATE -O2 -Wall -Wextra -Werror -Wno-unused-parameter)
+target_link_libraries(mariachii-zstd-seek-test PRIVATE mariachii_host_core Threads::Threads)
+add_test(NAME mariachii_zstd_seek COMMAND mariachii-zstd-seek-test)
+set_tests_properties(mariachii_zstd_seek PROPERTIES TIMEOUT 30)
+
 # 4. Target (B): Native Linux Single-Frame Vulkan Replay Tool (RTX 3070 / llvmpipe / RenderDoc!)
 add_executable(mariachii-replay
     "${MARIACHII_ROOT}/gpu/vk_context.cpp"
@@ -199,6 +245,18 @@ target_link_libraries(mariachii-mesh-distribution PRIVATE vulkan)
 add_test(NAME mariachii_vk_mesh_distribution COMMAND mariachii-mesh-distribution)
 set_tests_properties(mariachii_vk_mesh_distribution PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 
+add_executable(mariachii-sparse-volume-test
+    "${CMAKE_CURRENT_SOURCE_DIR}/sparse_volume_test.cpp"
+    "${MARIACHII_ROOT}/gpu/vk_context.cpp"
+    "${MARIACHII_ROOT}/gpu/ubo_ring.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache.cpp"
+)
+target_compile_definitions(mariachii-sparse-volume-test PRIVATE MARIACHII_HOST_BUILD=1)
+target_compile_options(mariachii-sparse-volume-test PRIVATE -O2 -Wall -Wextra -Werror -Wno-unused-parameter)
+target_link_libraries(mariachii-sparse-volume-test PRIVATE mariachii_host_core vulkan)
+add_test(NAME mariachii_vk_sparse_volume COMMAND mariachii-sparse-volume-test)
+set_tests_properties(mariachii_vk_sparse_volume PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
 add_test(NAME mariachii_vk_multiframe_regression COMMAND mariachii-replay --vk-self-test)
 foreach(phase begin end)
     add_test(NAME mariachii_secondary_${phase}_oom COMMAND mariachii-replay --vk-self-test)
@@ -217,6 +275,8 @@ add_executable(mariachii-run-nro
     "${MARIACHII_ROOT}/memory/guest_memory.cpp"
     "${MARIACHII_ROOT}/kernel/microkernel.cpp"
     "${MARIACHII_ROOT}/kernel/ipc_hle.cpp"
+    "${MARIACHII_ROOT}/kernel/software_keyboard.cpp"
+    "${MARIACHII_ROOT}/ui/jardin_keyboard.cpp"
     "${MARIACHII_ROOT}/kernel/ipc_hle_gpu.cpp"
     "${MARIACHII_ROOT}/kernel/vertex_preflight.cpp"
     "${MARIACHII_ROOT}/gpu/vk_context.cpp"
@@ -245,6 +305,20 @@ target_compile_options(mariachii-run-nro PRIVATE -O2 -Wall -Wextra -Wno-unused-p
 target_link_libraries(mariachii-run-nro PRIVATE mariachii_host_core vulkan ${LIBPNG_LIBRARIES} SPIRV-Tools)
 
 set(OUNCE_ROMS_DIR "${CMAKE_CURRENT_BINARY_DIR}/ounce_roms")
+add_test(NAME mariachii_nro_keyboard
+    COMMAND mariachii-run-nro "${OUNCE_ROMS_DIR}/keyboard.nro" --arg "keyboard.nro --ctest"
+            --expect-exit --timeout-ms 4000)
+set_tests_properties(mariachii_nro_keyboard PROPERTIES TIMEOUT 10
+    ENVIRONMENT "VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation"
+    PASS_REGULAR_EXPRESSION "keyboard PASS libounce"
+    FAIL_REGULAR_EXPRESSION "keyboard FAIL|run-nro: FAIL|VUID-|Validation Error")
+add_test(NAME mariachii_nro_keyboard_interactive
+    COMMAND mariachii-run-nro "${OUNCE_ROMS_DIR}/keyboard.nro" --keyboard-playback
+            --expect-exit --frames 30 --timeout-ms 6000)
+set_tests_properties(mariachii_nro_keyboard_interactive PROPERTIES TIMEOUT 12
+    ENVIRONMENT "VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation"
+    PASS_REGULAR_EXPRESSION "keyboard PASS interactive length=9 cursor=9 changes=4 checks=2"
+    FAIL_REGULAR_EXPRESSION "keyboard FAIL|run-nro: FAIL|VUID-|Validation Error")
 add_test(NAME mariachii_nro_vulkan_clear
     COMMAND mariachii-run-nro "${OUNCE_ROMS_DIR}/vulkan-clear.nro"
             --frames 6 --out "${OUNCE_ROMS_DIR}/vulkan-clear.png" --expect-nonblack)
@@ -264,12 +338,30 @@ add_test(NAME mariachii_nro_gpu_conformance
             --expect-rgb 480,810,30,70,235,8
             --expect-rgb 1440,810,235,200,30,8
             --expect-sdmc-file gpu_conformance.txt:GPU_CONFORMANCE_PASS)
+add_test(NAME mariachii_nro_gpu_sync_cts
+    COMMAND mariachii-run-nro "${OUNCE_ROMS_DIR}/gpu_sync_cts.nro"
+            --arg "gpu_sync_cts.nro --ctest"
+            --frames 5 --expect-exit --out "${OUNCE_ROMS_DIR}/gpu_sync_cts.png"
+            --expect-nonblack --expect-varies
+            --expect-rgb 10,10,114,18,22,8
+            --expect-rgb 480,270,228,36,44,8
+            --expect-rgb 1440,270,32,220,64,8
+            --expect-rgb 480,810,36,84,232,8
+            --expect-rgb 1440,810,236,196,28,8
+            --expect-rgb 960,540,20,224,228,8
+            --expect-sdmc-file gpu_sync_cts.txt:GPU_SYNC_CTS_PASS)
+set_tests_properties(mariachii_nro_gpu_sync_cts PROPERTIES TIMEOUT 30)
 add_test(NAME mariachii_nro_kernel_jit_torture
     COMMAND mariachii-run-nro "${OUNCE_ROMS_DIR}/kernel_jit_torture.nro"
             --arg "kernel_jit_torture.nro --ctest"
             --frames 3 --expect-exit --out "${OUNCE_ROMS_DIR}/kernel_jit_torture.png"
             --expect-nonblack --expect-rgb 960,540,20,210,80,8
             --expect-sdmc-file torture_result.txt:PASS)
+add_test(NAME mariachii_nro_dm_page_probe
+    COMMAND mariachii-run-nro "${OUNCE_ROMS_DIR}/dm_scene_transition.nro"
+            --arg "dm_scene_transition.nro --page-probe"
+            --heap-mib 384 --dm-mib 256 --expect-exit --expect-zero-swap
+            --expect-min-unpacks 128 --expect-sdmc-file dm_page_probe.txt:PAGE_PROBE_OK)
 add_test(NAME mariachii_nro_dm_scene_transition
     COMMAND mariachii-run-nro "${OUNCE_ROMS_DIR}/dm_scene_transition.nro"
             --arg "dm_scene_transition.nro --ctest"
@@ -299,6 +391,10 @@ add_test(NAME mariachii_nro_shared_dm
             --expect-zero-swap --expect-min-compacted 4
             --expect-nonblack --expect-rgb 960,540,25,175,235,10
             --expect-sdmc-file transition_result.txt:PASS)
+set_tests_properties(mariachii_nro_dm_page_probe mariachii_nro_dm_scene_transition
+    mariachii_nro_dm_scene_transition_ui_load mariachii_nro_dm_scene_transition_heavy_frag mariachii_nro_shared_dm
+    PROPERTIES ENVIRONMENT "VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation"
+    FAIL_REGULAR_EXPRESSION "Validation Error:|Validation Warning:|VUID-")
 add_test(NAME mariachii_nro_bench
     COMMAND mariachii-run-nro "${OUNCE_ROMS_DIR}/MariachiiBench.nro"
             --arg "MariachiiBench.nro --ctest"
@@ -395,19 +491,31 @@ add_test(NAME mariachii_handle_footprint COMMAND mariachii-handle-footprint)
 add_test(NAME mariachii_core_sched COMMAND mariachii-run-nro --core-sched-self-test)
 set_tests_properties(mariachii_core_sched PROPERTIES TIMEOUT 15)
 add_test(NAME mariachii_multipad_8p COMMAND mariachii-run-nro --multipad-self-test)
+add_test(NAME mariachii_keyboard_ipc COMMAND mariachii-run-nro --keyboard-self-test)
+set_tests_properties(mariachii_keyboard_ipc PROPERTIES TIMEOUT 10)
+add_executable(mariachii-keyboard-test jardin_keyboard_test.cpp
+    "${MARIACHII_ROOT}/kernel/software_keyboard.cpp"
+    "${MARIACHII_ROOT}/ui/jardin_keyboard.cpp")
+target_include_directories(mariachii-keyboard-test PRIVATE "${MARIACHII_ROOT}")
+target_compile_options(mariachii-keyboard-test PRIVATE -Wall -Wextra)
+target_link_libraries(mariachii-keyboard-test PRIVATE Threads::Threads)
+add_test(NAME mariachii_keyboard_limits COMMAND mariachii-keyboard-test)
 add_test(NAME mariachii_local_content_status COMMAND mariachii-run-nro --local-content-self-test)
 add_test(NAME mariachii_game_language COMMAND mariachii-run-nro --game-language-self-test)
 set_tests_properties(mariachii_multipad_8p mariachii_local_content_status mariachii_game_language PROPERTIES TIMEOUT 15)
 
 # Exercise the native menu and controller pipelines without a WSI surface.
 pkg_check_modules(MENU_OPUS REQUIRED IMPORTED_TARGET opus)
-pkg_check_modules(MENU_ART REQUIRED IMPORTED_TARGET libcurl expat minizip zlib freetype2)
+pkg_check_modules(MENU_ART REQUIRED IMPORTED_TARGET libcurl expat minizip zlib freetype2 fribidi)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+include("${MARIACHII_ROOT}/ui/overlay_version.cmake")
 add_executable(mariachii-menu-test
     "${MARIACHII_ROOT}/ui/tests/menu_test.cpp"
     "${MARIACHII_ROOT}/ui/tests/artwork_test.cpp"
     "${MARIACHII_ROOT}/ui/ui_renderer.cpp"
     "${MARIACHII_ROOT}/ui/perf_overlay.cpp"
+    "${MARIACHII_ROOT}/ui/jardin_keyboard.cpp"
+    "${MARIACHII_ROOT}/ui/jardin_keyboard_view.cpp"
     "${MARIACHII_ROOT}/ui/studio.cpp"
     "${MARIACHII_ROOT}/ui/menu_audio.cpp"
     "${MARIACHII_ROOT}/ui/menu_sounds.cpp"
@@ -469,6 +577,20 @@ if(EXISTS "${MARIACHII_EVENTS_DIR}/manifest.txt")
     add_test(NAME events_native COMMAND mariachii-menu-test --events "${MARIACHII_EVENTS_DIR}")
     set_tests_properties(events_native PROPERTIES WORKING_DIRECTORY "${MARIACHII_ROOT}" TIMEOUT 60)
 endif()
+
+add_executable(mariachii-host1x-video-test "${CMAKE_CURRENT_SOURCE_DIR}/host1x_video_test.cpp")
+target_compile_definitions(mariachii-host1x-video-test PRIVATE MARIACHII_HOST_BUILD=1)
+target_compile_options(mariachii-host1x-video-test PRIVATE -O2 -Wall -Wextra -Werror -Wno-unused-parameter -fno-exceptions -fno-rtti)
+target_link_libraries(mariachii-host1x-video-test PRIVATE mariachii_host_core)
+add_test(NAME mariachii_host1x_video COMMAND mariachii-host1x-video-test)
+set_tests_properties(mariachii_host1x_video PROPERTIES TIMEOUT 15)
+
+add_executable(mariachii-system-archive-test "${CMAKE_CURRENT_SOURCE_DIR}/system_archive_test.cpp")
+target_compile_definitions(mariachii-system-archive-test PRIVATE MARIACHII_HOST_BUILD=1)
+target_compile_options(mariachii-system-archive-test PRIVATE -O2 -Wall -Wextra -Werror -Wno-unused-parameter -fno-exceptions -fno-rtti)
+target_link_libraries(mariachii-system-archive-test PRIVATE mariachii_host_core z)
+add_test(NAME mariachii_system_archive COMMAND mariachii-system-archive-test)
+set_tests_properties(mariachii_system_archive PROPERTIES TIMEOUT 15)
 
 # The validation layer can report an invalid operation even when Vulkan returns success.
 get_property(host_tests DIRECTORY PROPERTY TESTS)

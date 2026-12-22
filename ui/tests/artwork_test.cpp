@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "ui/artwork.h"
 #include "ui/application_titles.h"
 #include "ui/artwork_catalog.h"

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "kernel/frame_timeline.h"
 #include "kernel/cpu_trace.h"
 #include "kernel/deadline_sched.h"
@@ -16,6 +19,8 @@ extern "C" int sceKernelUsleep(uint32_t microseconds);
 #include <unistd.h>
 #endif
 #include "platform/memory_account.h"
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <immintrin.h>
 #include <sched.h>
@@ -291,6 +296,23 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                         VkViewport want_vp{st.vp_x * swap_sx, st.vp_y * swap_sy,
                                            st.vp_w * swap_sx, st.vp_h * swap_sy,
                                            st.vp_min_z, st.vp_max_z};
+                        if (st.vp_transform_enabled == 0u) {
+                            // Keep viewport and render_area push constants within RDNA2 limits
+                            // (maxViewportDimensions = 16384, 15-bit scissor). With PositionPass
+                            // ndc = 2*pos/ra - 1, clamping both identically preserves exact pixels.
+                            const uint32_t dev_max_vp_w = ctx_->props.limits.maxViewportDimensions[0] > 0u
+                                                              ? ctx_->props.limits.maxViewportDimensions[0]
+                                                              : 16384u;
+                            const uint32_t dev_max_vp_h = ctx_->props.limits.maxViewportDimensions[1] > 0u
+                                                              ? ctx_->props.limits.maxViewportDimensions[1]
+                                                              : 16384u;
+                            const float max_vp_w = static_cast<float>(std::min(dev_max_vp_w, 16383u));
+                            const float max_vp_h = static_cast<float>(std::min(dev_max_vp_h, 16383u));
+                            if (want_vp.width > max_vp_w) want_vp.width = max_vp_w;
+                            else if (want_vp.width < -max_vp_w) want_vp.width = -max_vp_w;
+                            if (want_vp.height > max_vp_h) want_vp.height = max_vp_h;
+                            else if (want_vp.height < -max_vp_h) want_vp.height = -max_vp_h;
+                        }
                         if (!vp_set || std::memcmp(&want_vp, &cur_vp, sizeof(VkViewport)) != 0) {
                             ctx_->CmdSetViewport(cb, 0, 1, &want_vp);
                             cur_vp = want_vp;
@@ -301,11 +323,24 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                         vp_set = true;
                     }
                     if (st.has_scissor) {
-                        VkRect2D want_sc{
-                            {static_cast<int32_t>(st.sc_x * swap_sx), static_cast<int32_t>(st.sc_y * swap_sy)},
-                            {static_cast<uint32_t>(st.sc_w * swap_sx + 0.5f), static_cast<uint32_t>(st.sc_h * swap_sy + 0.5f)}};
-                        if (want_sc.offset.x < 0) want_sc.offset.x = 0;
-                        if (want_sc.offset.y < 0) want_sc.offset.y = 0;
+                        // Clamp to 15-bit [0..16383] so RDNA2 PA_SC_WINDOW_SCISSOR never wraps
+                        // (32768 & 0x7FFF == 0 silently clips the entire pass to empty).
+                        constexpr int32_t kMaxScCoord = 16383;
+                        const double raw_ox = static_cast<double>(st.sc_x) * static_cast<double>(swap_sx);
+                        const double raw_oy = static_cast<double>(st.sc_y) * static_cast<double>(swap_sy);
+                        const double raw_ew = static_cast<double>(st.sc_w) * static_cast<double>(swap_sx) + 0.5;
+                        const double raw_eh = static_cast<double>(st.sc_h) * static_cast<double>(swap_sy) + 0.5;
+                        int32_t ox = (raw_ox <= 0.0) ? 0
+                                   : (raw_ox >= static_cast<double>(kMaxScCoord) ? kMaxScCoord : static_cast<int32_t>(raw_ox));
+                        int32_t oy = (raw_oy <= 0.0) ? 0
+                                   : (raw_oy >= static_cast<double>(kMaxScCoord) ? kMaxScCoord : static_cast<int32_t>(raw_oy));
+                        const double max_ew = static_cast<double>(kMaxScCoord - ox);
+                        const double max_eh = static_cast<double>(kMaxScCoord - oy);
+                        uint32_t ew = (raw_ew <= 0.0) ? 0u
+                                    : (raw_ew >= max_ew ? static_cast<uint32_t>(kMaxScCoord - ox) : static_cast<uint32_t>(raw_ew));
+                        uint32_t eh = (raw_eh <= 0.0) ? 0u
+                                    : (raw_eh >= max_eh ? static_cast<uint32_t>(kMaxScCoord - oy) : static_cast<uint32_t>(raw_eh));
+                        VkRect2D want_sc{{ox, oy}, {ew, eh}};
                         if (!sc_set || want_sc.offset.x != cur_sc.offset.x || want_sc.offset.y != cur_sc.offset.y ||
                             want_sc.extent.width != cur_sc.extent.width || want_sc.extent.height != cur_sc.extent.height) {
                             ctx_->CmdSetScissor(cb, 0, 1, &want_sc);
@@ -488,16 +523,17 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                     if (diff & 0x800u) ctx_->CmdSetDepthBiasEnable(cb, (want_df & 0x800u) ? VK_TRUE : VK_FALSE);
                     cur_dyn_df = want_df;
                 }
-                if ((cp == nullptr || !cp->is_mesh_emul) && dr->gs_gpu_va == 0) {
-                    if (d.topology != cur_dyn_topo) {
-                        const VkPrimitiveTopology vtopo = tegra::DecodeMaxwellTopology(d.topology);
+                if ((cp == nullptr || (!cp->is_mesh_emul && !cp->has_tess)) && dr->gs_gpu_va == 0) {
+                    const uint32_t eff_topo = (d.topology == 14u) ? 4u : d.topology;
+                    if (eff_topo != cur_dyn_topo) {
+                        const VkPrimitiveTopology vtopo = tegra::DecodeMaxwellTopology(eff_topo);
                         ctx_->CmdSetPrimitiveTopology(cb, vtopo);
                         ctx_->CmdSetPrimitiveRestartEnable(
                             cb, (vtopo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
                                  vtopo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP)
                                     ? VK_TRUE
                                     : VK_FALSE);
-                        cur_dyn_topo = d.topology;
+                        cur_dyn_topo = eff_topo;
                     }
                 } else {
                     cur_dyn_topo = UINT32_MAX;
@@ -579,11 +615,14 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                     ctx_->CmdPushConstants(cb, want_layout, pstages, 0, sizeof(rc), &rc);
                 }
                 if (cp->uses_render_area) {
-                    const float ra[4] = {
-                        static_cast<float>(pass.width > 0 ? pass.width : kRtWidth),
-                        static_cast<float>(pass.height > 0 ? pass.height : kRtHeight),
-                        0.0f, 0.0f,
-                    };
+                    const bool vp_off = (dr != nullptr && dr->State().vp_transform_enabled == 0u);
+                    const float ra_w = (vp_off && cur_vp.width != 0.0f)
+                                           ? std::fabs(cur_vp.width)
+                                           : static_cast<float>(pass.width > 0 ? pass.width : kRtWidth);
+                    const float ra_h = (vp_off && cur_vp.height != 0.0f)
+                                           ? std::fabs(cur_vp.height)
+                                           : static_cast<float>(pass.height > 0 ? pass.height : kRtHeight);
+                    const float ra[4] = {ra_w, ra_h, 0.0f, 0.0f};
                     ctx_->CmdPushConstants(cb, want_layout, pstages, 0, sizeof(ra), ra);
                 }
             }
@@ -636,22 +675,18 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                 const uint64_t csafe_va = cd.ubo_gpu_va != 0 ? cd.ubo_gpu_va : DefaultUboVa();
                 const uint32_t csafe_sz = cd.ubo_size >= 128u ? cd.ubo_size : 128u;
                 const DrawCbufBlock* const cdr_cb = cdr.cbufs;
-                if (!(dr_cb != nullptr && dr_cb == cdr_cb && safe_va == csafe_va && safe_sz == csafe_sz)) {
+                if (!(dr_cb != nullptr && dr_cb == cdr_cb && dr->tess == nullptr && cdr.tess == nullptr &&
+                      safe_va == csafe_va && safe_sz == csafe_sz)) {
                     for (uint8_t bi_u8 : cp->ubo_binding_indices) {
                         const auto& b = cp->bindings[bi_u8];
                         uint64_t uva = safe_va, cuva = csafe_va;
                         uint32_t usz = safe_sz, cusz = csafe_sz;
                         if (b.cbuf_index < 18u) {
-                            const uint32_t st_idx = (b.stage_mask & 8u) ? 2u : ((b.stage_mask & 2u) ? 1u : 0u);
-                            const uint32_t bit = 1u << b.cbuf_index;
-                            if (dr_cb != nullptr && (dr_cb->valid_mask[st_idx] & bit) != 0u) {
-                                const auto& ce = dr_cb->Entry(st_idx, b.cbuf_index);
-                                if (ce.host_va != 0ull) { uva = ce.host_va; usz = ce.size; }
-                            }
-                            if (cdr_cb != nullptr && (cdr_cb->valid_mask[st_idx] & bit) != 0u) {
-                                const auto& cce = cdr_cb->Entry(st_idx, b.cbuf_index);
-                                if (cce.host_va != 0ull) { cuva = cce.host_va; cusz = cce.size; }
-                            }
+                            const uint32_t st_idx = shader::StageMaskToCbufStage(b.stage_mask);
+                            const auto sa = dr->GetCbufSlot(st_idx, b.cbuf_index);
+                            if (sa.has_valid && sa.host_va != 0ull) { uva = sa.host_va; usz = sa.size; }
+                            const auto sb = cdr.GetCbufSlot(st_idx, b.cbuf_index);
+                            if (sb.has_valid && sb.host_va != 0ull) { cuva = sb.host_va; cusz = sb.size; }
                         }
                         if (uva != cuva || usz != cusz) return false;
                     }
@@ -689,12 +724,10 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                     const auto& b = cp->bindings[bi_u8];
                     uint64_t uva = safe_va;
                     uint32_t usz = safe_sz;
-                    if (dr_cb != nullptr && b.cbuf_index < 18u) {
-                        const uint32_t st_idx = (b.stage_mask & 8u) ? 2u : ((b.stage_mask & 2u) ? 1u : 0u);
-                        if ((dr_cb->valid_mask[st_idx] & (1u << b.cbuf_index)) != 0u) {
-                            const auto& ce = dr_cb->Entry(st_idx, b.cbuf_index);
-                            if (ce.host_va != 0ull) { uva = ce.host_va; usz = ce.size; }
-                        }
+                    if (b.cbuf_index < 18u) {
+                        const uint32_t st_idx = shader::StageMaskToCbufStage(b.stage_mask);
+                        const auto sa = dr->GetCbufSlot(st_idx, b.cbuf_index);
+                        if (sa.has_valid && sa.host_va != 0ull) { uva = sa.host_va; usz = sa.size; }
                     }
                     h ^= (uva ^ (static_cast<uint64_t>(usz) << 40));
                     h *= 0x9e3779b97f4a7c15ull;
@@ -754,12 +787,10 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                 if (b.type == 0) {
                     uint64_t uva = safe_va;
                     uint32_t usz = safe_sz;
-                    if (dr_cb != nullptr && b.cbuf_index < 18u) {
-                        const uint32_t st_idx = (b.stage_mask & 8u) ? 2u : ((b.stage_mask & 2u) ? 1u : 0u);
-                        if ((dr_cb->valid_mask[st_idx] & (1u << b.cbuf_index)) != 0u) {
-                            const auto& ce = dr_cb->Entry(st_idx, b.cbuf_index);
-                            if (ce.host_va != 0ull) { uva = ce.host_va; usz = ce.size; }
-                        }
+                    if (dr != nullptr && b.cbuf_index < 18u) {
+                        const uint32_t st_idx = shader::StageMaskToCbufStage(b.stage_mask);
+                        const auto sa = dr->GetCbufSlot(st_idx, b.cbuf_index);
+                        if (sa.has_valid && sa.host_va != 0ull) { uva = sa.host_va; usz = sa.size; }
                     }
                     if (use_buf_cache) {
                         const size_t bs = static_cast<size_t>(((uva >> 8) ^ (uva >> 19) ^ usz) & (Worker::kBufCacheSize - 1u));
@@ -1030,14 +1061,16 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
             if (dr->host_indirect_off != UINT64_MAX) {
                 VkBuffer ind_buf = dr->indirect_in_ssbo ? ssbo_handle : vtx_handle;
                 VkDeviceSize ind_off = dr->host_indirect_off;
-                if (global_di < ind_draw_off_.size() && ind_draw_off_[global_di] != UINT32_MAX &&
+                const bool use_count = (dr->indirect_count_gpu_va != 0ull &&
+                                        dr->host_indirect_count_off != UINT64_MAX);
+                if (!use_count && global_di < ind_draw_off_.size() && ind_draw_off_[global_di] != UINT32_MAX &&
                     ind_clamp_buf_.Handle() != VK_NULL_HANDLE) {
                     ind_buf = ind_clamp_buf_.Handle();
                     ind_off = static_cast<VkDeviceSize>(cur_slot_) * kIndClampSlotBytes +
                               ind_draw_off_[global_di];
                 }
                 if (dr->indexed && dr->host_ib_off != UINT64_MAX &&
-                    ctx_->CmdBindIndexBuffer != nullptr && ctx_->CmdDrawIndexedIndirect != nullptr) {
+                    ctx_->CmdBindIndexBuffer != nullptr) {
                     const VkIndexType itype = (dr->ib_format == 2u) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
                     const VkBuffer ib_buf = dr->ib_in_ssbo ? ssbo_handle : vtx_handle;
                     if (dr->host_ib_off != bound_ib_off || ib_buf != bound_ib_buf || itype != bound_ib_type) {
@@ -1046,9 +1079,37 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                         bound_ib_buf = ib_buf;
                         bound_ib_type = itype;
                     }
-                    ctx_->CmdDrawIndexedIndirect(cb, ind_buf, ind_off, 1u, 20u);
-                } else if (!dr->indexed && ctx_->CmdDrawIndirect != nullptr) {
-                    ctx_->CmdDrawIndirect(cb, ind_buf, ind_off, 1u, 16u);
+                    if (use_count && ctx_->CmdDrawIndexedIndirectCount != nullptr) {
+                        VkBuffer cnt_buf = dr->indirect_count_in_ssbo ? ssbo_handle : vtx_handle;
+                        const uint32_t stride = dr->indirect_stride ? dr->indirect_stride : 20u;
+                        uint32_t max_draws = dr->indirect_max_draws ? dr->indirect_max_draws : 1u;
+                        const uint64_t ind_cap = dr->indirect_in_ssbo ? ssbo_pool_.Capacity() : vtx_ring_.Capacity();
+                        if (ind_off + 20ull <= ind_cap) {
+                            const uint64_t fit = 1ull + (ind_cap - ind_off - 20ull) / stride;
+                            if (max_draws > fit) max_draws = static_cast<uint32_t>(fit);
+                            ctx_->CmdDrawIndexedIndirectCount(cb, ind_buf, ind_off, cnt_buf,
+                                                              dr->host_indirect_count_off, max_draws, stride);
+                        }
+                    } else if (ctx_->CmdDrawIndexedIndirect != nullptr) {
+                        const uint32_t stride = dr->indirect_stride ? dr->indirect_stride : 20u;
+                        ctx_->CmdDrawIndexedIndirect(cb, ind_buf, ind_off, 1u, stride);
+                    }
+                } else if (!dr->indexed) {
+                    if (use_count && ctx_->CmdDrawIndirectCount != nullptr) {
+                        VkBuffer cnt_buf = dr->indirect_count_in_ssbo ? ssbo_handle : vtx_handle;
+                        const uint32_t stride = dr->indirect_stride ? dr->indirect_stride : 16u;
+                        uint32_t max_draws = dr->indirect_max_draws ? dr->indirect_max_draws : 1u;
+                        const uint64_t ind_cap = dr->indirect_in_ssbo ? ssbo_pool_.Capacity() : vtx_ring_.Capacity();
+                        if (ind_off + 16ull <= ind_cap) {
+                            const uint64_t fit = 1ull + (ind_cap - ind_off - 16ull) / stride;
+                            if (max_draws > fit) max_draws = static_cast<uint32_t>(fit);
+                            ctx_->CmdDrawIndirectCount(cb, ind_buf, ind_off, cnt_buf,
+                                                       dr->host_indirect_count_off, max_draws, stride);
+                        }
+                    } else if (ctx_->CmdDrawIndirect != nullptr) {
+                        const uint32_t stride = dr->indirect_stride ? dr->indirect_stride : 16u;
+                        ctx_->CmdDrawIndirect(cb, ind_buf, ind_off, 1u, stride);
+                    }
                 }
             }
         } else if (dr != nullptr && dr->quad_tri_count == UINT32_MAX) {
@@ -1145,12 +1206,40 @@ void ParallelRecorder::DispatchWorkers(WorkerJobKind kind, uint32_t worker_count
 }
 
 void ParallelRecorder::BeginWorkerJob(WorkerJobKind kind, uint32_t worker_count) {
+    while (worker_pool_busy_.exchange(1u, std::memory_order_acquire) != 0u) {
+        _mm_pause();
+    }
     job_kind_.store(static_cast<uint32_t>(kind), std::memory_order_relaxed);
     active_workers_.store(worker_count, std::memory_order_relaxed);
     completed_workers_.Reset();
     if (worker_count > 1u) {
         WakeWorkers();
     }
+}
+
+bool ParallelRecorder::TryRunParallelForExact(uint32_t count, uint32_t max_workers, ParallelForFn fn, void* user) {
+    if (fn == nullptr || count == 0u) return true;
+    uint32_t nw = (max_workers < kMaxWorkers) ? max_workers : kMaxWorkers;
+    if (nw > count) nw = count;
+    if (!initialized_ || nw <= 1u) {
+        fn(0u, count, 0u, user);
+        return true;
+    }
+    uint32_t expected = 0u;
+    if (!worker_pool_busy_.compare_exchange_strong(expected, 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
+        return false;
+    }
+    pfor_count_ = count;
+    pfor_fn_ = fn;
+    pfor_user_ = user;
+    job_kind_.store(static_cast<uint32_t>(WorkerJobKind::CustomFor), std::memory_order_relaxed);
+    active_workers_.store(nw, std::memory_order_relaxed);
+    completed_workers_.Reset();
+    WakeWorkers();
+    const uint32_t b1 = pfor_count_ / nw;
+    if (b1 > 0u) pfor_fn_(0u, b1, 0u, pfor_user_);
+    JoinWorkerJob(nw);
+    return true;
 }
 
 void ParallelRecorder::JoinWorkerJob(uint32_t worker_count) {
@@ -1168,6 +1257,7 @@ void ParallelRecorder::JoinWorkerJob(uint32_t worker_count) {
             break;
         }
     }
+    worker_pool_busy_.store(0u, std::memory_order_release);
 }
 
 void ParallelRecorder::PrepareDeferredConstants(const std::vector<DrawPacket>& draws,
@@ -1542,9 +1632,9 @@ void ParallelRecorder::CopyDeferredConstants(uint32_t wid) {
     const uint32_t want_ready = (dcb_epoch << 2) | 2u;
     uint32_t def_last_pid = 0;
     const shader::CompiledPipeline* def_last_cp = nullptr;
-    uint64_t def_last_gva[3][18]{};
-    uint64_t def_last_hva[3][18]{};
-    uint32_t def_last_sz[3][18]{};
+    uint64_t def_last_gva[5][18]{};
+    uint64_t def_last_hva[5][18]{};
+    uint32_t def_last_sz[5][18]{};
     uint32_t local_dcb_cnt = 0;
     struct WorkerSpanSlot {
         uint64_t gva = 0;
@@ -1592,11 +1682,11 @@ void ParallelRecorder::CopyDeferredConstants(uint32_t wid) {
         }
         constexpr uint32_t kChunk = 65536u;
         // Keep the existing remainder available for small constants.
-        if (al >= kChunk / 2) return ubo_ring_.AllocateAtomicSlot(cur_slot_, al, 256u, out_cpu, out_gpu);
+        if (al >= kChunk / 2) return ubo_ring_.AllocateAtomicSlot(cur_ubo_slot_, al, 256u, out_cpu, out_gpu);
         const uint32_t req = kChunk;
         void* c = nullptr;
         uint64_t g = 0;
-        if (ubo_ring_.AllocateAtomicSlot(cur_slot_, req, 256u, &c, &g)) {
+        if (ubo_ring_.AllocateAtomicSlot(cur_ubo_slot_, req, 256u, &c, &g)) {
             *out_cpu = c;
             *out_gpu = g;
             loc_ubo_cpu = static_cast<uint8_t*>(c) + al;
@@ -1604,7 +1694,7 @@ void ParallelRecorder::CopyDeferredConstants(uint32_t wid) {
             loc_ubo_rem = req - al;
             return true;
         }
-        if (req != al && ubo_ring_.AllocateAtomicSlot(cur_slot_, al, 256u, &c, &g)) {
+        if (req != al && ubo_ring_.AllocateAtomicSlot(cur_ubo_slot_, al, 256u, &c, &g)) {
             *out_cpu = c;
             *out_gpu = g;
             return true;
@@ -1613,6 +1703,94 @@ void ParallelRecorder::CopyDeferredConstants(uint32_t wid) {
     };
     struct LocalDefCb { uint64_t gva; uint64_t hva; uint32_t sz; };
     LocalDefCb loc_dcb[256]{};
+    auto resolve_def_slot = [&](uint32_t st, uint32_t sl, uint64_t gva, uint32_t sz,
+                                uint64_t& out_hva, uint32_t& out_hsz) -> bool {
+        if (gva == def_last_gva[st][sl] && sz <= def_last_sz[st][sl] && def_last_hva[st][sl] != 0) {
+            out_hva = def_last_hva[st][sl];
+            out_hsz = def_last_sz[st][sl];
+            return true;
+        }
+        const uint32_t lslot = static_cast<uint32_t>(((gva >> 8) ^ (gva >> 16)) & 255u);
+        if (loc_dcb[lslot].gva == gva && loc_dcb[lslot].sz >= sz && loc_dcb[lslot].hva != 0) {
+            out_hva = loc_dcb[lslot].hva;
+            out_hsz = loc_dcb[lslot].sz;
+            def_last_gva[st][sl] = gva;
+            def_last_hva[st][sl] = out_hva;
+            def_last_sz[st][sl] = out_hsz;
+            return true;
+        }
+        const uint64_t h64 = ((gva >> 8) ^ (gva >> 22)) * 0x9e3779b97f4a7c15ull;
+        const uint32_t hslot = static_cast<uint32_t>(h64 >> 50) & (kSharedDefCbSlots - 1u);
+        uint64_t hva = 0;
+        uint32_t hsz = sz;
+        bool hit = false;
+        for (uint32_t pr = 0; pr < 16u; ++pr) {
+            const uint32_t s = (hslot + pr) & (kSharedDefCbSlots - 1u);
+            auto& he = shared_def_cb_[s];
+            uint32_t cur_st = he.state.load(std::memory_order_acquire);
+            if ((cur_st >> 2) != dcb_epoch) {
+                if (he.state.compare_exchange_strong(cur_st, want_claim,
+                                                     std::memory_order_acq_rel,
+                                                     std::memory_order_acquire)) {
+                    void* dcpu = nullptr;
+                    if (alloc_def_cb(sz, &dcpu, &hva)) {
+                        copy_def_cb(gva, sz, static_cast<uint8_t*>(dcpu));
+                        ++local_dcb_cnt;
+                    } else {
+                        static std::atomic<uint32_t> s_ubo_ovf{0};
+                        if (s_ubo_ovf.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                            platform::Log("ubo_ring: OVERFLOW need=%u used=%zu/%zu gva=0x%llx",
+                                          sz, ubo_ring_.UsedBytesSlot(cur_ubo_slot_), ubo_ring_.Capacity(),
+                                          static_cast<unsigned long long>(gva));
+                        }
+                    }
+                    he.gva = gva;
+                    he.host_va = hva;
+                    he.sz = hva ? sz : 0u;
+                    he.state.store(want_ready, std::memory_order_release);
+                    hsz = he.sz;
+                    hit = true;
+                    break;
+                }
+            }
+            uint32_t claim_spins = 0u;
+            while (cur_st == want_claim) {
+                WaitSpinOrBackoff(claim_spins, 1024u);
+                cur_st = he.state.load(std::memory_order_acquire);
+            }
+            if (cur_st == want_ready && he.gva == gva) {
+                if (he.sz >= sz && he.host_va != 0) {
+                    hva = he.host_va;
+                    hsz = he.sz;
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if (!hit) {
+            void* dcpu = nullptr;
+            if (alloc_def_cb(sz, &dcpu, &hva)) {
+                copy_def_cb(gva, sz, static_cast<uint8_t*>(dcpu));
+                ++local_dcb_cnt;
+                hsz = sz;
+            } else {
+                static std::atomic<uint32_t> s_ubo_ovf2{0};
+                if (s_ubo_ovf2.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                    platform::Log("ubo_ring: OVERFLOW(miss) need=%u used=%zu/%zu gva=0x%llx",
+                                  sz, ubo_ring_.UsedBytesSlot(cur_ubo_slot_), ubo_ring_.Capacity(),
+                                  static_cast<unsigned long long>(gva));
+                }
+            }
+        }
+        if (hva == 0) return false;
+        out_hva = hva;
+        out_hsz = hsz;
+        def_last_gva[st][sl] = gva;
+        def_last_hva[st][sl] = hva;
+        def_last_sz[st][sl] = hsz;
+        loc_dcb[lslot] = {gva, hva, hsz};
+        return true;
+    };
     uint32_t local_bp_hits_dc = 0u;
     uint32_t local_bp_byp_dc = 0u;
     for (;;) {
@@ -1629,6 +1807,38 @@ void ParallelRecorder::CopyDeferredConstants(uint32_t wid) {
             auto& dr = draw_res[di];
             if (dr.indirect_gpu_va != 0) {
                 indirect[count++] = di;
+            }
+            if (__builtin_expect(d.pipeline_id != 0 && dr.tess != nullptr, 0)) {
+                DrawTessInfo* ti = dr.tess;
+                const uint32_t tp0 = ti->cb_guest_mask[0] & ~ti->cb_valid_mask[0];
+                const uint32_t tp1 = ti->cb_guest_mask[1] & ~ti->cb_valid_mask[1];
+                if ((tp0 | tp1) != 0u) {
+                    const shader::CompiledPipeline* cp_t = (d.pipeline_id == def_last_pid)
+                                                               ? def_last_cp
+                                                               : pipe_cache_.FindById(d.pipeline_id);
+                    def_last_pid = d.pipeline_id;
+                    def_last_cp = cp_t;
+                    if (cp_t != nullptr) {
+                        for (uint32_t ts = 0u; ts < 2u; ++ts) {
+                            const uint32_t st = 3u + ts;
+                            uint32_t dm = (ti->cb_guest_mask[ts] & ~ti->cb_valid_mask[ts]) & cp_t->cbuf_need_mask[st];
+                            while (dm != 0u) {
+                                const uint32_t sl = static_cast<uint32_t>(__builtin_ctz(dm));
+                                dm &= dm - 1u;
+                                const uint64_t gva = ti->cb_guest_va[ts][sl];
+                                if (gva < 0x100000ull) continue;
+                                const uint32_t sz = ConstantExtent(ti->cb_size[ts][sl], cp_t->cbuf_need_sizes[st][sl]);
+                                uint64_t hva = 0ull;
+                                uint32_t hsz = 0u;
+                                if (resolve_def_slot(st, sl, gva, sz, hva, hsz)) {
+                                    ti->cb_host_va[ts][sl] = hva;
+                                    ti->cb_size[ts][sl] = hsz;
+                                    ti->cb_valid_mask[ts] |= (1u << sl);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if (d.pipeline_id == 0 || dr.cbufs == nullptr || dr.cbufs->owner_draw != di) continue;
             if (frame_hot_cfg_.binding_plan_cache != 0u) {
@@ -1665,95 +1875,12 @@ void ParallelRecorder::CopyDeferredConstants(uint32_t wid) {
                     const uint64_t gva = ce.guest_va;
                     if (gva < 0x100000ull) continue;
                     const uint32_t sz = ConstantExtent(ce.size, cp->cbuf_need_sizes[st][sl]);
-                    if (gva == def_last_gva[st][sl] && sz <= def_last_sz[st][sl] && def_last_hva[st][sl] != 0) {
-                        ce.host_va = def_last_hva[st][sl];
-                        ce.size = def_last_sz[st][sl];
-                        blk->valid_mask[st] |= (1u << sl);
-                        continue;
-                    }
-                    const uint32_t lslot = static_cast<uint32_t>(((gva >> 8) ^ (gva >> 16)) & 255u);
-                    if (loc_dcb[lslot].gva == gva && loc_dcb[lslot].sz >= sz && loc_dcb[lslot].hva != 0) {
-                        ce.host_va = loc_dcb[lslot].hva;
-                        ce.size = loc_dcb[lslot].sz;
-                        blk->valid_mask[st] |= (1u << sl);
-                        def_last_gva[st][sl] = gva;
-                        def_last_hva[st][sl] = loc_dcb[lslot].hva;
-                        def_last_sz[st][sl] = loc_dcb[lslot].sz;
-                        continue;
-                    }
-                    const uint64_t h64 = ((gva >> 8) ^ (gva >> 22)) * 0x9e3779b97f4a7c15ull;
-                    const uint32_t hslot = static_cast<uint32_t>(h64 >> 50) & (kSharedDefCbSlots - 1u);
-                    uint64_t hva = 0;
-                    uint32_t hsz = sz;
-                    bool hit = false;
-                    for (uint32_t pr = 0; pr < 16u; ++pr) {
-                        const uint32_t s = (hslot + pr) & (kSharedDefCbSlots - 1u);
-                        auto& he = shared_def_cb_[s];
-                        uint32_t cur_st = he.state.load(std::memory_order_acquire);
-                        if ((cur_st >> 2) != dcb_epoch) {
-                            if (he.state.compare_exchange_strong(cur_st, want_claim,
-                                                                 std::memory_order_acq_rel,
-                                                                 std::memory_order_acquire)) {
-                                void* dcpu = nullptr;
-                                if (alloc_def_cb(sz, &dcpu, &hva)) {
-                                    copy_def_cb(gva, sz, static_cast<uint8_t*>(dcpu));
-                                    ++local_dcb_cnt;
-                                } else {
-                                    static std::atomic<uint32_t> s_ubo_ovf{0};
-                                    if (s_ubo_ovf.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-                                        platform::Log("ubo_ring: OVERFLOW need=%u used=%zu/%zu gva=0x%llx",
-                                                      sz, ubo_ring_.UsedBytesSlot(cur_slot_), ubo_ring_.Capacity(),
-                                                      static_cast<unsigned long long>(gva));
-                                    }
-                                }
-                                he.gva = gva;
-                                he.host_va = hva;
-                                he.sz = hva ? sz : 0u;
-                                he.state.store(want_ready, std::memory_order_release);
-                                hsz = he.sz;
-                                hit = true;
-                                break;
-                            }
-                        }
-                        uint32_t claim_spins = 0u;
-                        while (cur_st == want_claim) {
-                            WaitSpinOrBackoff(claim_spins, 1024u);
-                            cur_st = he.state.load(std::memory_order_acquire);
-                        }
-                        if (cur_st == want_ready && he.gva == gva) {
-                            if (he.sz >= sz && he.host_va != 0) {
-                                hva = he.host_va;
-                                hsz = he.sz;
-                                hit = true;
-                                break;
-                            }
-                            // Existing slot holds a smaller prefix slice; keep probing to insert (gva, sz)
-                            // so subsequent draws needing >= sz share one snapshot instead of re-copying.
-                        }
-                    }
-                    if (!hit) {
-                        void* dcpu = nullptr;
-                        if (alloc_def_cb(sz, &dcpu, &hva)) {
-                            copy_def_cb(gva, sz, static_cast<uint8_t*>(dcpu));
-                            ++local_dcb_cnt;
-                            hsz = sz;
-                        } else {
-                            static std::atomic<uint32_t> s_ubo_ovf2{0};
-                            if (s_ubo_ovf2.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-                                platform::Log("ubo_ring: OVERFLOW(miss) need=%u used=%zu/%zu gva=0x%llx",
-                                              sz, ubo_ring_.UsedBytesSlot(cur_slot_), ubo_ring_.Capacity(),
-                                              static_cast<unsigned long long>(gva));
-                            }
-                        }
-                    }
-                    if (hva != 0) {
+                    uint64_t hva = 0ull;
+                    uint32_t hsz = 0u;
+                    if (resolve_def_slot(st, sl, gva, sz, hva, hsz)) {
                         ce.host_va = hva;
                         ce.size = hsz;
                         blk->valid_mask[st] |= (1u << sl);
-                        def_last_gva[st][sl] = gva;
-                        def_last_hva[st][sl] = hva;
-                        def_last_sz[st][sl] = hsz;
-                        loc_dcb[lslot] = {gva, hva, hsz};
                     }
                 }
             }
@@ -1788,8 +1915,9 @@ void ParallelRecorder::CopyVertexTransfers() {
                 continue;
             }
 #ifdef __AVX2__
-            if (vc.sz >= 32768u) {
+            if (vc.sz >= 4096u) {
                 // Non-temporal AVX2 streaming write avoids RFO write-allocates that evict Zen 2's 4 MiB L3
+                // during heavy streaming scenes (~1000 dynamic VB copies averaging ~9-10 KiB each).
                 uint8_t* dst = vc.dst;
                 const uint8_t* src = vc.src;
                 size_t rem = vc.sz;
@@ -2083,6 +2211,140 @@ void ParallelRecorder::RunWorkerCopyAndRefresh(Worker& w) {
     if (prof_w0) job_prof_w0_ns_[5] = platform::NowNs();
 }
 
+bool ParallelRecorder::Has2DArrayPromoCandidate(uint64_t tex_gva, uint32_t width, uint32_t height,
+                                                 uint32_t depth, const uint32_t tic[8],
+                                                 VkFormat want_vk_fmt, uint32_t tic_fmt, bool srgb) const {
+    const uint32_t nmip_a = ((tic[3] >> 28) & 0xFu) + 1u;
+    if (want_vk_fmt == VK_FORMAT_UNDEFINED || nmip_a > 8u) return false;
+    const uint32_t bpp_a = SurfaceFormatBpp(want_vk_fmt);
+    if (bpp_a == 0u) return true;
+    const uint32_t bh_a = 1u << ((tic[3] >> 3) & 7u);
+    const uint32_t tws_a = (tic[3] >> 10) & 7u;
+    TegraMipLevelInfo tmi_a[16]{};
+    size_t tic_stride_a = 0u;
+    ComputeTegraMipLayout(width, height, 1u, 1u, 1u, bpp_a, bh_a, 1u, tws_a, nmip_a, false, tmi_a, &tic_stride_a);
+    if (tic_stride_a == 0u) return false;
+
+    const auto& entries = image_registry_.Entries();
+    if (entries.empty()) return false;
+    const uint64_t stride = static_cast<uint64_t>(tic_stride_a);
+    const uint64_t cand_end = tex_gva + static_cast<uint64_t>(depth) * stride;
+    size_t lo = 0u, hi = entries.size();
+    while (lo < hi) {
+        const size_t mid = (lo + hi) >> 1;
+        if (entries[mid].gpu_va < tex_gva) lo = mid + 1u;
+        else hi = mid;
+    }
+
+    auto match_slice = [&](uint64_t rva, uint32_t rw, uint32_t rh, uint32_t* out_lyr, uint32_t* out_mip) -> bool {
+        if (rva < tex_gva) return false;
+        const uint64_t rel = rva - tex_gva;
+        const uint64_t lyr = rel / stride;
+        if (lyr >= depth) return false;
+        const uint64_t in_layer = rel % stride;
+        for (uint32_t m = 0u; m < nmip_a; ++m) {
+            const uint64_t moff = (m == 0u) ? 0ull : static_cast<uint64_t>(tmi_a[m].src_offset);
+            if (in_layer != moff) continue;
+            const uint32_t mw = (width >> m) > 0u ? (width >> m) : 1u;
+            const uint32_t mh = (height >> m) > 0u ? (height >> m) : 1u;
+            if (GobPaddedDimScore(rw, rh, mw, mh, bpp_a) < 256u) {
+                *out_lyr = static_cast<uint32_t>(lyr);
+                *out_mip = m;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    uint64_t hit_lo = 0ull, hit_hi = 0ull;
+    auto mark_hit = [&](uint32_t ml) -> int {
+        if (ml < 64u) hit_lo |= (1ull << ml);
+        else if (ml < 128u) hit_hi |= (1ull << (ml - 64u));
+        return __builtin_popcountll(hit_lo) + __builtin_popcountll(hit_hi);
+    };
+
+    for (size_t idx = lo; idx < entries.size(); ++idx) {
+        const auto& e = entries[idx];
+        if (e.gpu_va >= cand_end) break;
+        if (e.kind == SurfaceKind::Rt) {
+            if (e.slot == 0u) continue;
+            if (!SurfaceFmtCompatible(e.vk_fmt, (e.flags & ImageRegistry::kFlagIsSrgb) != 0u,
+                                      want_vk_fmt, tic_fmt, srgb,
+                                      (e.flags & ImageRegistry::kFlagHasR32Uint) != 0u,
+                                      (e.flags & ImageRegistry::kFlagHasE5B9G9R9) != 0u)) {
+                continue;
+            }
+            uint32_t ml = 0u, mm = 0u;
+            if (match_slice(e.gpu_va, e.width, e.height, &ml, &mm)) {
+                if ((ml == 0u && mm == 0u) || mark_hit(ml) >= 2) {
+                    return true;
+                }
+            }
+        } else if (e.kind == SurfaceKind::Vol) {
+            if (e.tex_type == 2u || e.array_layers != 1u) continue;
+            if (!SurfaceFmtCompatible(e.vk_fmt, false, want_vk_fmt, tic_fmt, srgb, false, false)) {
+                continue;
+            }
+            uint32_t ml = 0u, mm = 0u;
+            if (match_slice(e.gpu_va, e.width, e.height, &ml, &mm)) {
+                if ((ml == 0u && mm == 0u) || e.tex_type == 5u || mark_hit(ml) >= 2) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool ParallelRecorder::HasCubePromoCandidate(uint64_t tex_gva, uint32_t width, uint32_t height,
+                                             uint32_t depth, uint32_t tex_type, const uint32_t tic[8],
+                                             VkFormat want_vk_fmt, uint32_t tic_fmt) const {
+    for (uint32_t ovs = 0u; ovs < vol_pool_active_; ++ovs) {
+        const auto& ovl = vol_pool_[ovs];
+        if (ovl.gpu_va != 0ull && ovl.image != VK_NULL_HANDLE &&
+            (ovl.tex_type == 3u || ovl.tex_type == 8u) && ovl.layer_stride != 0ull &&
+            ovl.CubeCovers(tex_gva)) {
+            return false;
+        }
+    }
+    if (has_6rt_mrt_pass_) return true;
+    const uint32_t bpp_g = SurfaceFormatBpp(want_vk_fmt);
+    if (bpp_g == 0u) return false;
+    const uint32_t total_faces = (tex_type == 8u) ? (depth * 6u) : 6u;
+    const uint32_t bh_g = 1u << ((tic[3] >> 3) & 7u);
+    const uint32_t tws_g = (tic[3] >> 10) & 7u;
+    const uint32_t nmip_g = ((tic[3] >> 28) & 0xFu) + 1u;
+    TegraMipLevelInfo tmi[16]{};
+    size_t tic_stride = 0u;
+    ComputeTegraMipLayout(width, height, 1u, 1u, 1u, bpp_g, bh_g, 1u, tws_g, nmip_g, false, tmi, &tic_stride);
+    if (tic_stride == 0u) return false;
+
+    const auto& entries = image_registry_.Entries();
+    if (entries.empty()) return false;
+    const uint64_t stride = static_cast<uint64_t>(tic_stride);
+    const uint64_t cube_end = tex_gva + static_cast<uint64_t>(total_faces) * stride;
+    size_t lo = 0u, hi = entries.size();
+    while (lo < hi) {
+        const size_t mid = (lo + hi) >> 1;
+        if (entries[mid].gpu_va < tex_gva) lo = mid + 1u;
+        else hi = mid;
+    }
+    for (size_t idx = lo; idx < entries.size(); ++idx) {
+        const auto& e = entries[idx];
+        if (e.gpu_va >= cube_end) break;
+        if (e.kind != SurfaceKind::Rt || e.slot == 0u) continue;
+        if (e.width != width || e.height != height) continue;
+        if (!SurfaceFmtCompatible(e.vk_fmt, (e.flags & ImageRegistry::kFlagIsSrgb) != 0u,
+                                  want_vk_fmt, tic_fmt, false,
+                                  (e.flags & ImageRegistry::kFlagHasR32Uint) != 0u,
+                                  (e.flags & ImageRegistry::kFlagHasE5B9G9R9) != 0u)) {
+            continue;
+        }
+        if (((e.gpu_va - tex_gva) % stride) == 0ull) return true;
+    }
+    return false;
+}
+
 void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
     // Aliasing consults the published offsets, never the ring bytes. Workers
     // can start descriptor resolution as soon as all transfers are claimed.
@@ -2114,14 +2376,14 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
             return true;
         }
         constexpr uint32_t kChunk = 131072u;
-        const size_t ubo_used = ubo_ring_.UsedBytesSlot(cur_slot_);
-        const size_t ubo_lim = ubo_ring_.LimitSlot(cur_slot_);
+        const size_t ubo_used = ubo_ring_.UsedBytesSlot(cur_ubo_slot_);
+        const size_t ubo_lim = ubo_ring_.LimitSlot(cur_ubo_slot_);
         const size_t ubo_reserve = (ubo_ring_.Capacity() >= (128ull << 20)) ? (32ull << 20) : 0u;
         if (ubo_used + al + ubo_reserve > ubo_lim) return false;
         void* c_ptr = nullptr;
         uint64_t g_va = 0ull;
         if (al < kChunk / 2u && ubo_used + kChunk + ubo_reserve <= ubo_lim &&
-            ubo_ring_.AllocateAtomicSlot(cur_slot_, kChunk, 64u, &c_ptr, &g_va)) {
+            ubo_ring_.AllocateAtomicSlot(cur_ubo_slot_, kChunk, 64u, &c_ptr, &g_va)) {
             *out_cpu = c_ptr;
             *out_gpu = g_va;
             ephem_ssbo_cpu = static_cast<uint8_t*>(c_ptr) + al;
@@ -2129,7 +2391,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
             ephem_ssbo_rem = kChunk - al;
             return true;
         }
-        return ubo_ring_.AllocateAtomicSlot(cur_slot_, al, 64u, out_cpu, out_gpu);
+        return ubo_ring_.AllocateAtomicSlot(cur_ubo_slot_, al, 64u, out_cpu, out_gpu);
     };
     const bool has_ssbo_hash = !ssbo_hash_.empty();
 
@@ -2140,7 +2402,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
     auto find_ssbo_ro = [&](uint64_t ssbo_gva, uint32_t want_sz, bool is_written, uint32_t* out_sz) -> uint64_t {
         if (!has_ssbo_hash || ssbo_gva < 0x100000ull) return 0ull;
         if (want_sz < 256u) want_sz = 256u;
-        if (want_sz > 32u * 1024u * 1024u) want_sz = 32u * 1024u * 1024u;
+        if (want_sz > 64u * 1024u * 1024u) want_sz = 64u * 1024u * 1024u;
         uint64_t h = (ssbo_gva >> 4) * 0x9e3779b97f4a7c15ull;
         h ^= h >> 33;
         size_t slot = static_cast<size_t>(h) & (kSsboCacheBuckets - 1u);
@@ -2149,15 +2411,18 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
             if (idx < 0) break;
             auto& e = ssbo_entries_[static_cast<size_t>(idx)];
             if (e.guest_va == ssbo_gva) {
-                if (is_written && (!e.gpu_written || e.last_presync_frame != cur_frame)) return 0ull;
+                if (e.gpu_written && !e.cpu_no_access && e.last_presync_frame != cur_frame) return 0ull;
+                if (is_written && !e.gpu_written) return 0ull;
                 if (!e.gpu_written && (want_sz > e.size || e.last_checked_frame != cur_frame)) return 0ull;
                 e.TouchFromWorker(cur_frame);
                 if (e.gpu_written && !e.in_gw_range && e.size < 4096u) {
                     gw_small_reactivated_.store(true, std::memory_order_relaxed);
                 }
-                if (is_written && e.gpu_written &&
-                    __atomic_load_n(&e.last_gpu_write_frame, __ATOMIC_RELAXED) != cur_frame) {
-                    __atomic_store_n(&e.last_gpu_write_frame, cur_frame, __ATOMIC_RELAXED);
+                if (is_written && e.gpu_written) {
+                    MarkGwWrittenFromWorker(wid, static_cast<uint32_t>(idx), cur_frame);
+                    if (__atomic_load_n(&e.last_gpu_write_cs_idx, __ATOMIC_RELAXED) != UINT32_MAX) {
+                        __atomic_store_n(&e.last_gpu_write_cs_idx, UINT32_MAX, __ATOMIC_RELAXED);
+                    }
                 }
                 const uint32_t ret_s = e.gpu_written ? 0u : ((e.host_va[e.active_slot] != 0) ? e.active_slot : 0u);
                 if (out_sz) *out_sz = e.size;
@@ -2181,7 +2446,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 // The range index may have been built before this frame's PreSync.
                 if (r.entry_idx >= ssbo_entries_.size()) continue;
                 auto& re = ssbo_entries_[r.entry_idx];
-                if (ssbo_gva < r.end && (!is_written || re.last_presync_frame == cur_frame)) {
+                if (ssbo_gva < r.end && (re.cpu_no_access || re.last_presync_frame == cur_frame)) {
                     const uint64_t off = ssbo_gva - r.gva;
                     const uint32_t avail = static_cast<uint32_t>(r.end - ssbo_gva);
                     if (avail >= want_sz || (want_sz == 65536u && off < 4096u && avail >= 256u)) {
@@ -2192,9 +2457,11 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                             }
                         }
                         re.TouchFromWorker(cur_frame);
-                        if (is_written &&
-                            __atomic_load_n(&re.last_gpu_write_frame, __ATOMIC_RELAXED) != cur_frame) {
-                            __atomic_store_n(&re.last_gpu_write_frame, cur_frame, __ATOMIC_RELAXED);
+                        if (is_written) {
+                            MarkGwWrittenFromWorker(wid, r.entry_idx, cur_frame);
+                            if (__atomic_load_n(&re.last_gpu_write_cs_idx, __ATOMIC_RELAXED) != UINT32_MAX) {
+                                __atomic_store_n(&re.last_gpu_write_cs_idx, UINT32_MAX, __ATOMIC_RELAXED);
+                            }
                         }
                         if (out_sz) *out_sz = avail;
                         return r.hva + off;
@@ -2209,12 +2476,13 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 if (ssbo_gva >= e.guest_va && ssbo_gva < e.guest_va + e.size) {
                     const uint64_t off = ssbo_gva - e.guest_va;
                     const uint32_t avail = static_cast<uint32_t>(e.size - off);
-                    if (avail >= want_sz) {
+                    const uint32_t min_accept = (e.clamped_ro || want_sz >= 64u * 1024u * 1024u)
+                                                    ? std::min<uint32_t>(want_sz, 16u * 1024u * 1024u)
+                                                    : want_sz;
+                    if (avail >= min_accept ||
+                        (want_sz >= 256u * 1024u * 1024u && avail >= 64u * 1024u * 1024u)) {
                         if (e.last_checked_frame != cur_frame) return 0ull;
                         e.TouchFromWorker(cur_frame);
-                if (e.gpu_written && !e.in_gw_range && e.size < 4096u) {
-                    gw_small_reactivated_.store(true, std::memory_order_relaxed);
-                }
                         const uint32_t ret_s = (e.host_va[e.active_slot] != 0) ? e.active_slot : 0u;
                         if (out_sz) *out_sz = avail;
                         return e.host_va[ret_s] + off;
@@ -2236,45 +2504,84 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
     const uint32_t s_tic_claim = (epoch << 2) | 1u;
     const uint32_t s_tic_ready = (epoch << 2) | 2u;
     uint64_t l_tic_pool_va = 0ull;
+    const TicTscSnapView* const snap_view = g_active_tic_tsc_snaps.load(std::memory_order_acquire);
     const bool gw_bloom_all = gpu_written_bloom_all_;
     const bool allow_bset_cache = (capture_reads_ == nullptr);
     const bool patch_views = HOT_PARAM(defer_image_views) != 0u;
     auto& pending = pending_views_[wid];
     pending.Reset();
 
-    auto match_cbufs = [&](const DrawResources& a, const DrawResources& b, const uint32_t mask[3]) -> bool {
+    auto match_cbufs = [&](const DrawResources& a, const DrawResources& b, const uint32_t mask[5]) -> bool {
         const DrawCbufBlock* ab = a.cbufs;
         const DrawCbufBlock* bb = b.cbufs;
-        if (ab == bb) return true;
-        if (ab == nullptr || bb == nullptr) {
-            const DrawCbufBlock* nb = ab ? ab : bb;
-            for (uint32_t st = 0; st < 3u; ++st) {
-                if ((nb->present_mask[st] & mask[st]) != 0u) return false;
-            }
-            return true;
-        }
-        for (uint32_t st = 0; st < 3u; ++st) {
-            uint32_t m = mask[st];
-            if (m == 0u) continue;
-            if (((ab->guest_mask[st] ^ bb->guest_mask[st]) & m) != 0u) return false;
-            const uint32_t am = ab->present_mask[st] & m;
-            const uint32_t bm = bb->present_mask[st] & m;
-            if (am != bm) return false;
-            m = am;
-            while (m != 0u) {
-                const uint32_t sl = static_cast<uint32_t>(__builtin_ctz(m));
-                m &= m - 1u;
-                const uint32_t bit = 1u << sl;
-                const auto& ace = ab->Entry(st, sl);
-                const auto& bce = bb->Entry(st, sl);
-                const bool a_ring = ((ab->valid_mask[st] & bit) != 0u) && (ace.host_va >= ubo_base);
-                const bool b_ring = ((bb->valid_mask[st] & bit) != 0u) && (bce.host_va >= ubo_base);
-                if (a_ring != b_ring) return false;
-                if (a_ring) {
-                    if (ace.host_va != bce.host_va || ace.size != bce.size) return false;
+        if (ab != bb) {
+            if (ab == nullptr || bb == nullptr) {
+                const DrawCbufBlock* nb = ab ? ab : bb;
+                for (uint32_t st = 0; st < 3u; ++st) {
+                    if ((nb->present_mask[st] & mask[st]) != 0u) return false;
                 }
-                if ((ab->guest_mask[st] & bit) != 0u && ace.guest_va != bce.guest_va) {
-                    return false;
+            } else {
+                for (uint32_t st = 0; st < 3u; ++st) {
+                    uint32_t m = mask[st];
+                    if (m == 0u) continue;
+                    if (((ab->guest_mask[st] ^ bb->guest_mask[st]) & m) != 0u) return false;
+                    const uint32_t am = ab->present_mask[st] & m;
+                    const uint32_t bm = bb->present_mask[st] & m;
+                    if (am != bm) return false;
+                    m = am;
+                    while (m != 0u) {
+                        const uint32_t sl = static_cast<uint32_t>(__builtin_ctz(m));
+                        m &= m - 1u;
+                        const uint32_t bit = 1u << sl;
+                        const auto& ace = ab->Entry(st, sl);
+                        const auto& bce = bb->Entry(st, sl);
+                        const bool a_ring = ((ab->valid_mask[st] & bit) != 0u) && (ace.host_va >= ubo_base);
+                        const bool b_ring = ((bb->valid_mask[st] & bit) != 0u) && (bce.host_va >= ubo_base);
+                        if (a_ring != b_ring) return false;
+                        if (a_ring) {
+                            if (ace.host_va != bce.host_va || ace.size != bce.size) return false;
+                        }
+                        if ((ab->guest_mask[st] & bit) != 0u && ace.guest_va != bce.guest_va) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        if (__builtin_expect((mask[3] | mask[4]) != 0u, 0)) {
+            const DrawTessInfo* at = a.tess;
+            const DrawTessInfo* bt = b.tess;
+            if (at == bt) return true;
+            if (at == nullptr || bt == nullptr) {
+                const DrawTessInfo* nt = at ? at : bt;
+                for (uint32_t ts = 0u; ts < 2u; ++ts) {
+                    if (((nt->cb_valid_mask[ts] | nt->cb_guest_mask[ts]) & mask[3u + ts]) != 0u) return false;
+                }
+                return true;
+            }
+            for (uint32_t ts = 0u; ts < 2u; ++ts) {
+                uint32_t m = mask[3u + ts];
+                if (m == 0u) continue;
+                if (((at->cb_guest_mask[ts] ^ bt->cb_guest_mask[ts]) & m) != 0u) return false;
+                const uint32_t am = (at->cb_valid_mask[ts] | at->cb_guest_mask[ts]) & m;
+                const uint32_t bm = (bt->cb_valid_mask[ts] | bt->cb_guest_mask[ts]) & m;
+                if (am != bm) return false;
+                m = am;
+                while (m != 0u) {
+                    const uint32_t sl = static_cast<uint32_t>(__builtin_ctz(m));
+                    m &= m - 1u;
+                    const uint32_t bit = 1u << sl;
+                    const bool a_ring = ((at->cb_valid_mask[ts] & bit) != 0u) && (at->cb_host_va[ts][sl] >= ubo_base);
+                    const bool b_ring = ((bt->cb_valid_mask[ts] & bit) != 0u) && (bt->cb_host_va[ts][sl] >= ubo_base);
+                    if (a_ring != b_ring) return false;
+                    if (a_ring) {
+                        if (at->cb_host_va[ts][sl] != bt->cb_host_va[ts][sl] ||
+                            at->cb_size[ts][sl] != bt->cb_size[ts][sl]) return false;
+                    }
+                    if ((at->cb_guest_mask[ts] & bit) != 0u &&
+                        at->cb_guest_va[ts][sl] != bt->cb_guest_va[ts][sl]) {
+                        return false;
+                    }
                 }
             }
         }
@@ -2294,6 +2601,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
     uint32_t prev_ok_pass = UINT32_MAX;
     bool prev_ok_wd = false;
     uint32_t prev_ok_live_flags = 0;
+    uint64_t prev_ok_tic_key = 0ull;
+    uint64_t prev_ok_tsc_key = 0ull;
     auto is_depth_pool_tex = [&](const CachedTexture* t) -> bool {
         return t != nullptr && t >= &depth_pool_[0].tex && t <= &depth_pool_[kMaxDepthSlots - 2u].tex_array;
     };
@@ -2343,6 +2652,10 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                                 ? (static_cast<uint64_t>(dr.vb_vertex_bias) * stride)
                                 : 0ull;
                         const uint64_t vgva = dr.vb_gpu_va[s] + vb_bias_b;
+                        if (vgva < min_g || vgva >= max_e ||
+                            (!gw_bloom_all && !GwBloomMayContain(gpu_written_bloom_, vgva & ~0xFFFFull))) {
+                            continue;
+                        }
                         uint64_t vb_need = 4ull;
                         if (stride == 0u) {
                             vb_need = tegra::ZeroStrideStreamBytes(st_vb.vtx_attrib_regs, s, kMaxVtxAttribs);
@@ -2369,15 +2682,11 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                              (vgva >= last_gw_vb_r[s]->gva && vgva + vb_need32 <= last_gw_vb_r[s]->end))) {
                             r = last_gw_vb_r[s];
                         } else {
-                            if (vgva >= min_g && vgva < max_e &&
-                                (gw_bloom_all || GwBloomMayContain(gpu_written_bloom_, vgva & ~0xFFFFull))) {
-                                r = FindCoveringGpuWrittenRange(vgva, vb_need32);
-                            }
+                            r = FindCoveringGpuWrittenRange(vgva, vb_need32);
                             last_gw_vb_va[s] = vgva;
                             last_gw_vb_r[s] = r;
                         }
-                        if (r != nullptr && r->hva >= ssbo_base) {
-                            ssbo_entries_[r->entry_idx].TouchFromWorker(cur_frame);
+                        if (r != nullptr && r->hva >= ssbo_base && !r->xfb_only) {
                             dr.host_vb_off[s] = (r->hva - ssbo_base) + (vgva - r->gva);
                             dr.vb_in_ssbo_mask |= static_cast<uint16_t>(1u << s);
                         }
@@ -2387,51 +2696,68 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     dr.ib_format != kIbWidenedFromU8) {
                     const uint32_t isz = (dr.ib_format == 2u) ? 4u : ((dr.ib_format == 0u) ? 1u : 2u);
                     const uint64_t ib_va = dr.ib_gpu_va + static_cast<uint64_t>(dr.ib_first) * isz;
-                    const uint64_t ib_need64 = (d.vertex_count > 0u)
-                                                   ? (static_cast<uint64_t>(d.vertex_count) * isz)
-                                                   : 4ull;
-                    const uint32_t ib_need = static_cast<uint32_t>(ib_need64 > 0xFFFFFFFFull ? 0xFFFFFFFFull : (ib_need64 < 4ull ? 4ull : ib_need64));
-                    const GpuSsboRange* r = nullptr;
-                    if (ib_va == last_gw_ib_va &&
-                        (last_gw_ib_r == nullptr ||
-                         (ib_va >= last_gw_ib_r->gva && ib_va + ib_need <= last_gw_ib_r->end))) {
-                        r = last_gw_ib_r;
-                    } else {
-                        if (ib_va >= min_g && ib_va < max_e &&
-                            (gw_bloom_all || GwBloomMayContain(gpu_written_bloom_, ib_va & ~0xFFFFull))) {
+                    if (ib_va >= min_g && ib_va < max_e &&
+                        (gw_bloom_all || GwBloomMayContain(gpu_written_bloom_, ib_va & ~0xFFFFull))) {
+                        const uint64_t ib_need64 = (d.vertex_count > 0u)
+                                                       ? (static_cast<uint64_t>(d.vertex_count) * isz)
+                                                       : 4ull;
+                        const uint32_t ib_need = static_cast<uint32_t>(ib_need64 > 0xFFFFFFFFull ? 0xFFFFFFFFull : (ib_need64 < 4ull ? 4ull : ib_need64));
+                        const GpuSsboRange* r = nullptr;
+                        if (ib_va == last_gw_ib_va &&
+                            (last_gw_ib_r == nullptr ||
+                             (ib_va >= last_gw_ib_r->gva && ib_va + ib_need <= last_gw_ib_r->end))) {
+                            r = last_gw_ib_r;
+                        } else {
                             r = FindCoveringGpuWrittenRange(ib_va, ib_need);
+                            last_gw_ib_va = ib_va;
+                            last_gw_ib_r = r;
                         }
-                        last_gw_ib_va = ib_va;
-                        last_gw_ib_r = r;
-                    }
-                    if (r != nullptr && !r->xfb_only && r->hva >= ssbo_base) {
-                        ssbo_entries_[r->entry_idx].TouchFromWorker(cur_frame);
-                        dr.host_ib_off = (r->hva - ssbo_base) + (ib_va - r->gva);
-                        dr.ib_in_ssbo = true;
+                        if (r != nullptr && !r->xfb_only && r->hva >= ssbo_base) {
+                            dr.host_ib_off = (r->hva - ssbo_base) + (ib_va - r->gva);
+                            dr.ib_in_ssbo = true;
+                        }
                     }
                 }
             }
-            if (dr.tic_pool_va != last_tic_pool_va) {
+            const uint16_t cur_tic_snap_id = snap_view ? snap_view->DrawTicId(di) : 0u;
+            const uint16_t cur_tsc_snap_id = snap_view ? snap_view->DrawTscId(di) : 0u;
+            if (cur_tic_snap_id == 0u && dr.tic_pool_va != last_tic_pool_va) {
                 last_tic_pool_va = dr.tic_pool_va;
                 last_tic_pool_contig = 0;
                 last_tic_pool_cpu = (dr.tic_pool_va != 0)
                                         ? tspan(dr.tic_pool_va, &last_tic_pool_contig, wid, user)
                                         : 0ull;
             }
-            if (dr.tsc_pool_va != last_tsc_pool_va) {
+            if (cur_tsc_snap_id == 0u && dr.tsc_pool_va != last_tsc_pool_va) {
                 last_tsc_pool_va = dr.tsc_pool_va;
                 last_tsc_pool_contig = 0;
                 last_tsc_pool_cpu = (dr.tsc_pool_va != 0)
                                         ? tspan(dr.tsc_pool_va, &last_tsc_pool_contig, wid, user)
                                         : 0ull;
             }
-            const uint64_t tic_pool_cpu = last_tic_pool_cpu;
-            const bool has_tic_pool = (tic_pool_cpu >= 0x100000ull && tic_pool_cpu < 0x4000000000ull);
-            const bool has_tsc_pool = (last_tsc_pool_cpu >= 0x100000ull && last_tsc_pool_cpu < 0x4000000000ull);
+            const uint64_t tic_pool_key = dr.tic_pool_va | (static_cast<uint64_t>(cur_tic_snap_id) << 48);
+            const uint64_t tsc_pool_key = dr.tsc_pool_va | (static_cast<uint64_t>(cur_tsc_snap_id) << 48);
+            const bool has_tic_pool = (cur_tic_snap_id != 0u) ||
+                                      (last_tic_pool_cpu >= 0x100000ull && last_tic_pool_cpu < 0x4000000000ull);
+            const bool has_tsc_pool = (cur_tsc_snap_id != 0u) ||
+                                      (last_tsc_pool_cpu >= 0x100000ull && last_tsc_pool_cpu < 0x4000000000ull);
             auto read_tic_w = [&](uint32_t tidx, uint32_t out_tic[8]) -> bool {
+                if (cur_tic_snap_id != 0u) {
+                    if (const uint8_t* sp = snap_view->ReadEntry(false, cur_tic_snap_id, dr.tic_pool_va, tidx)) {
+                        std::memcpy(out_tic, sp, 32);
+                        return true;
+                    }
+                }
+                if (dr.tic_pool_va != last_tic_pool_va) {
+                    last_tic_pool_va = dr.tic_pool_va;
+                    last_tic_pool_contig = 0;
+                    last_tic_pool_cpu = (dr.tic_pool_va != 0)
+                                            ? tspan(dr.tic_pool_va, &last_tic_pool_contig, wid, user)
+                                            : 0ull;
+                }
                 const uint64_t off = static_cast<uint64_t>(tidx) * 32ull;
                 const uint64_t ecpu = (off + 32ull <= last_tic_pool_contig)
-                                          ? (tic_pool_cpu + off)
+                                          ? (last_tic_pool_cpu + off)
                                           : ((dr.tic_pool_va != 0) ? translate_ro(dr.tic_pool_va + off) : 0ull);
                 if (ecpu < 0x100000ull || ecpu >= 0x4000000000ull) return false;
                 if (capture_reads_) capture_reads_->Observe(ecpu, 32);
@@ -2439,6 +2765,19 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 return true;
             };
             auto read_tsc_w = [&](uint32_t sidx, uint32_t out_tsc[8]) -> bool {
+                if (cur_tsc_snap_id != 0u) {
+                    if (const uint8_t* sp = snap_view->ReadEntry(true, cur_tsc_snap_id, dr.tsc_pool_va, sidx)) {
+                        std::memcpy(out_tsc, sp, 32);
+                        return true;
+                    }
+                }
+                if (dr.tsc_pool_va != last_tsc_pool_va) {
+                    last_tsc_pool_va = dr.tsc_pool_va;
+                    last_tsc_pool_contig = 0;
+                    last_tsc_pool_cpu = (dr.tsc_pool_va != 0)
+                                            ? tspan(dr.tsc_pool_va, &last_tsc_pool_contig, wid, user)
+                                            : 0ull;
+                }
                 const uint64_t off = static_cast<uint64_t>(sidx) * 32ull;
                 const uint64_t ecpu = (off + 32ull <= last_tsc_pool_contig)
                                           ? (last_tsc_pool_cpu + off)
@@ -2488,7 +2827,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
             if (allow_bset_cache && prev_ok_di != UINT32_MAX && d.pipeline_id == prev_ok_pid &&
                 ((prev_ok_live_flags & 1u) == 0u || (prev_ok_pass == d.pass_index && prev_ok_wd == draw_writes_depth))) {
                 const auto& cdr = draw_res[prev_ok_di];
-                if (cdr.tic_pool_va == dr.tic_pool_va && cdr.tsc_pool_va == dr.tsc_pool_va &&
+                if (prev_ok_tic_key == tic_pool_key && prev_ok_tsc_key == tsc_pool_key &&
                     match_cbufs(dr, cdr, cp->binding_cbuf_mask)) {
                     const DrawBoundSlot* const cdb = DrawBoundsFor(prev_ok_di);
                     for (uint8_t bi_u8 : cp->ssbo_binding_indices) db[bi_u8] = cdb[bi_u8];
@@ -2502,9 +2841,11 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
             }
             if (allow_bset_cache) {
                 const uint64_t pid_h = static_cast<uint64_t>(d.pipeline_id) * 0x9e3779b97f4a7c15ull;
-                const uint64_t pool_h = (dr.tic_pool_va * 0x517cc1b727220a95ull) ^
-                                        (dr.tsc_pool_va * 0x2545f4914f6cdd1dull);
+                const uint64_t pool_h = (tic_pool_key * 0x517cc1b727220a95ull) ^
+                                        (tsc_pool_key * 0x2545f4914f6cdd1dull);
                 all_bset_h = pid_h ^ pool_h;
+                ssbo_bset_h = pid_h;
+                tex_bset_h = pid_h ^ pool_h;
                 if (const DrawCbufBlock* blk = dr.cbufs) {
                     const DrawCbufEntry* entries = blk->Entries();
                     const uint32_t cnt = blk->count;
@@ -2518,6 +2859,35 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                                                 : (((blk->guest_mask[st] & bit) != 0u) ? ce.guest_va : 0ull);
                         const uint64_t term = v + (static_cast<uint64_t>((st << 5) | ce.slot) << 56);
                         all_bset_h = (all_bset_h ^ term) * 0x9e3779b97f4a7c15ull;
+                        if (can_ssbo_cache && (cp->ssbo_cbuf_mask[st] & bit) != 0u) {
+                            ssbo_bset_h = (ssbo_bset_h ^ term) * 0x9e3779b97f4a7c15ull;
+                        }
+                        if (can_tex_cache && (cp->tex_cbuf_mask[st] & bit) != 0u) {
+                            tex_bset_h = (tex_bset_h ^ term) * 0x9e3779b97f4a7c15ull;
+                        }
+                    }
+                }
+                if (__builtin_expect(dr.tess != nullptr, 0)) {
+                    const DrawTessInfo* ti = dr.tess;
+                    for (uint32_t ts = 0u; ts < 2u; ++ts) {
+                        const uint32_t st = 3u + ts;
+                        uint32_t pm = (ti->cb_valid_mask[ts] | ti->cb_guest_mask[ts]) & cp->binding_cbuf_mask[st];
+                        while (pm != 0u) {
+                            const uint32_t sl = static_cast<uint32_t>(__builtin_ctz(pm));
+                            pm &= pm - 1u;
+                            const uint32_t bit = 1u << sl;
+                            const bool ring = ((ti->cb_valid_mask[ts] & bit) != 0u) && (ti->cb_host_va[ts][sl] >= ubo_base);
+                            const uint64_t v = ring ? (ti->cb_host_va[ts][sl] ^ (static_cast<uint64_t>(ti->cb_size[ts][sl]) << 40))
+                                                    : (((ti->cb_guest_mask[ts] & bit) != 0u) ? ti->cb_guest_va[ts][sl] : 0ull);
+                            const uint64_t term = v + (static_cast<uint64_t>((st << 5) | sl) << 56);
+                            all_bset_h = (all_bset_h ^ term) * 0x9e3779b97f4a7c15ull;
+                            if (can_ssbo_cache && (cp->ssbo_cbuf_mask[st] & bit) != 0u) {
+                                ssbo_bset_h = (ssbo_bset_h ^ term) * 0x9e3779b97f4a7c15ull;
+                            }
+                            if (can_tex_cache && (cp->tex_cbuf_mask[st] & bit) != 0u) {
+                                tex_bset_h = (tex_bset_h ^ term) * 0x9e3779b97f4a7c15ull;
+                            }
+                        }
                     }
                 }
                 all_bset_h ^= all_bset_h >> 33;
@@ -2530,8 +2900,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     const bool cd_wd = ((cd.draw_flags & 2u) != 0u) && ((cd.draw_flags & 4u) != 0u);
                     if (cd.pipeline_id == d.pipeline_id &&
                         ((bs_live & 1u) == 0u || (cd.pass_index == d.pass_index && cd_wd == draw_writes_depth)) &&
-                        cdr.tic_pool_va == dr.tic_pool_va &&
-                        cdr.tsc_pool_va == dr.tsc_pool_va &&
+                        (cdr.tic_pool_va | (static_cast<uint64_t>(snap_view ? snap_view->DrawTicId(cdi) : 0u) << 48)) == tic_pool_key &&
+                        (cdr.tsc_pool_va | (static_cast<uint64_t>(snap_view ? snap_view->DrawTscId(cdi) : 0u) << 48)) == tsc_pool_key &&
                         match_cbufs(dr, cdr, cp->binding_cbuf_mask)) {
                         const DrawBoundSlot* const cdb = DrawBoundsFor(cdi);
                         for (uint8_t bi_u8 : cp->ssbo_binding_indices) db[bi_u8] = cdb[bi_u8];
@@ -2545,32 +2915,12 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                         prev_ok_pass = d.pass_index;
                         prev_ok_wd = draw_writes_depth;
                         prev_ok_live_flags = bs_live;
+                        prev_ok_tic_key = tic_pool_key;
+                        prev_ok_tsc_key = tsc_pool_key;
                         continue;
                     }
                 }
                 if (can_ssbo_cache || can_tex_cache) {
-                    ssbo_bset_h = pid_h;
-                    tex_bset_h = pid_h ^ pool_h;
-                    if (const DrawCbufBlock* blk = dr.cbufs) {
-                        const DrawCbufEntry* entries = blk->Entries();
-                        const uint32_t cnt = blk->count;
-                        for (uint32_t ei = 0; ei < cnt; ++ei) {
-                            const auto& ce = entries[ei];
-                            const uint32_t st = ce.stage;
-                            const uint32_t bit = 1u << ce.slot;
-                            if ((cp->binding_cbuf_mask[st] & bit) == 0u) continue;
-                            const bool ring = ((blk->valid_mask[st] & bit) != 0u) && (ce.host_va >= ubo_base);
-                            const uint64_t v = ring ? (ce.host_va ^ (static_cast<uint64_t>(ce.size) << 40))
-                                                    : (((blk->guest_mask[st] & bit) != 0u) ? ce.guest_va : 0ull);
-                            const uint64_t term = v + (static_cast<uint64_t>((st << 5) | ce.slot) << 56);
-                            if (can_ssbo_cache && (cp->ssbo_cbuf_mask[st] & bit) != 0u) {
-                                ssbo_bset_h = (ssbo_bset_h ^ term) * 0x9e3779b97f4a7c15ull;
-                            }
-                            if (can_tex_cache && (cp->tex_cbuf_mask[st] & bit) != 0u) {
-                                tex_bset_h = (tex_bset_h ^ term) * 0x9e3779b97f4a7c15ull;
-                            }
-                        }
-                    }
                     ssbo_bset_h ^= ssbo_bset_h >> 33;
                     tex_bset_h ^= tex_bset_h >> 33;
                 }
@@ -2597,8 +2947,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                         const bool cd_wd = ((cd.draw_flags & 2u) != 0u) && ((cd.draw_flags & 4u) != 0u);
                         if (cd.pipeline_id == d.pipeline_id &&
                             ((tbs_live & 1u) == 0u || (cd.pass_index == d.pass_index && cd_wd == draw_writes_depth)) &&
-                            cdr.tic_pool_va == dr.tic_pool_va &&
-                            cdr.tsc_pool_va == dr.tsc_pool_va &&
+                            (cdr.tic_pool_va | (static_cast<uint64_t>(snap_view ? snap_view->DrawTicId(cdi) : 0u) << 48)) == tic_pool_key &&
+                            (cdr.tsc_pool_va | (static_cast<uint64_t>(snap_view ? snap_view->DrawTscId(cdi) : 0u) << 48)) == tsc_pool_key &&
                             match_cbufs(dr, cdr, cp->tex_cbuf_mask)) {
                             const DrawBoundSlot* const cdb = DrawBoundsFor(cdi);
                             copy_tex_slots(cdb);
@@ -2609,39 +2959,34 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 }
             }
 
-            uint64_t stage_ssbo_gva[3][kMaxShaderBindings];
-            uint32_t stage_ssbo_cnt[3]{};
+            uint64_t stage_ssbo_gva[5][kMaxShaderBindings];
+            uint32_t stage_ssbo_cnt[5]{};
             uint8_t need_serial = 0u;
             const uint32_t view_begin = pending.Size();
             uint32_t cached_cb_key = UINT32_MAX;
             const uint8_t* cached_cb_ptr = nullptr;
             uint32_t cached_cb_sz = 0;
 
-            const DrawCbufBlock* const dr_cb = dr.cbufs;
             if (!ssbo_cached) {
                 for (uint8_t bi_u8 : cp->ssbo_binding_indices) {
                     const size_t bi = bi_u8;
                     const auto& b = cp->bindings[bi];
                     db[bi] = {0ull, 0ull};
-                    if (dr_cb == nullptr || b.cbuf_index >= 18u) continue;
-                    const uint32_t st_idx = (b.stage_mask & 8u) ? 2u : ((b.stage_mask & 2u) ? 1u : 0u);
+                    if (b.cbuf_index >= 18u) continue;
+                    const uint32_t st_idx = shader::StageMaskToCbufStage(b.stage_mask);
                     uint64_t ssbo_gva = 0, ssbo_sz_raw = 0;
-                    const uint32_t cb_bit = 1u << b.cbuf_index;
-                    if ((dr_cb->present_mask[st_idx] & cb_bit) != 0u) {
-                        const auto& ce = dr_cb->Entry(st_idx, b.cbuf_index);
-                        if ((dr_cb->valid_mask[st_idx] & cb_bit) != 0u &&
-                            ce.host_va >= ubo_base && b.cbuf_offset + 8u <= ce.size) {
-                            const uint64_t roff = ce.host_va - ubo_base;
-                            std::memcpy(&ssbo_gva, ubo_cpu + roff + b.cbuf_offset, 8);
-                            if (b.cbuf_offset + 16u <= ce.size) {
-                                std::memcpy(&ssbo_sz_raw, ubo_cpu + roff + b.cbuf_offset + 8u, 8);
-                            }
-                        } else if ((dr_cb->guest_mask[st_idx] & cb_bit) != 0u && ce.guest_va != 0ull) {
-                            const uint64_t cb_cpu = translate_ro(ce.guest_va);
-                            if (cb_cpu >= 0x100000ull && cb_cpu < 0x4000000000ull) {
-                                std::memcpy(&ssbo_gva, fastmem + cb_cpu + b.cbuf_offset, 8);
-                                std::memcpy(&ssbo_sz_raw, fastmem + cb_cpu + b.cbuf_offset + 8u, 8);
-                            }
+                    const auto slot = dr.GetCbufSlot(st_idx, b.cbuf_index);
+                    if (slot.has_valid && slot.host_va >= ubo_base && b.cbuf_offset + 8u <= slot.size) {
+                        const uint64_t roff = slot.host_va - ubo_base;
+                        std::memcpy(&ssbo_gva, ubo_cpu + roff + b.cbuf_offset, 8);
+                        if (b.cbuf_offset + 16u <= slot.size) {
+                            std::memcpy(&ssbo_sz_raw, ubo_cpu + roff + b.cbuf_offset + 8u, 8);
+                        }
+                    } else if (slot.has_guest && slot.guest_va != 0ull) {
+                        const uint64_t cb_cpu = translate_ro(slot.guest_va);
+                        if (cb_cpu >= 0x100000ull && cb_cpu < 0x4000000000ull) {
+                            std::memcpy(&ssbo_gva, fastmem + cb_cpu + b.cbuf_offset, 8);
+                            std::memcpy(&ssbo_sz_raw, fastmem + cb_cpu + b.cbuf_offset + 8u, 8);
                         }
                     }
                     ssbo_gva &= 0xFFFFFFFFFFull;
@@ -2660,12 +3005,12 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     if (ssbo_gva >= 0x100000ull) {
                         uint32_t want_sz = 65536u;
                         if (b.indirect_offset == 0xFFFFFFFFu && ssbo_sz_raw >= 4u && (ssbo_sz_raw & 3u) == 0u &&
-                            ssbo_sz_raw <= 32u * 1024u * 1024u) {
+                            ssbo_sz_raw <= 64u * 1024u * 1024u) {
                             want_sz = static_cast<uint32_t>(ssbo_sz_raw);
-                        } else if (ssbo_sz_raw >= 16u && ssbo_sz_raw <= 32u * 1024u * 1024u) {
+                        } else if (ssbo_sz_raw >= 16u && ssbo_sz_raw <= 64u * 1024u * 1024u) {
                             want_sz = static_cast<uint32_t>(ssbo_sz_raw);
-                        } else if (ssbo_sz_raw > 32u * 1024u * 1024u && ssbo_sz_raw <= 256ull * 1024u * 1024u) {
-                            want_sz = 32u * 1024u * 1024u;
+                        } else if (ssbo_sz_raw > 64u * 1024u * 1024u && ssbo_sz_raw <= 256ull * 1024u * 1024u) {
+                            want_sz = 64u * 1024u * 1024u;
                         }
                         const uint32_t ss = static_cast<uint32_t>((((ssbo_gva >> 4) * 0x9e3779b9u) >> 21) & (kWorkerSsboSlots - 1u));
                         if (l_ssbo[ss].epoch == epoch && l_ssbo[ss].gva == ssbo_gva &&
@@ -2738,7 +3083,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     if (arr_base + (ai - 1u) < db_cnt) db[arr_base + (ai - 1u)] = {0ull, 0ull};
                 }
                 if (!has_tic_pool || b.cbuf_index >= 18u) continue;
-                const uint32_t st_idx = (b.stage_mask & 8u) ? 2u : ((b.stage_mask & 2u) ? 1u : 0u);
+                const uint32_t st_idx = shader::StageMaskToCbufStage(b.stage_mask);
                 auto read_cb_u32 = [&](uint32_t cidx, uint32_t coff, bool* ok_out) -> uint32_t {
                     uint32_t v = 0;
                     if (cidx < 18u) {
@@ -2748,23 +3093,19 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                             if (ok_out) *ok_out = true;
                             return v;
                         }
-                        const uint32_t cbit = 1u << cidx;
-                        if (dr_cb != nullptr && (dr_cb->present_mask[st_idx] & cbit) != 0u) {
-                            const auto& ce = dr_cb->Entry(st_idx, cidx);
-                            if ((dr_cb->valid_mask[st_idx] & cbit) != 0u &&
-                                ce.host_va >= ubo_base && coff + 4u <= ce.size) {
-                                const uint8_t* ptr = ubo_cpu + (ce.host_va - ubo_base);
-                                cached_cb_key = cb_key;
-                                cached_cb_ptr = ptr;
-                                cached_cb_sz = ce.size;
-                                std::memcpy(&v, ptr + coff, 4);
+                        const auto slot = dr.GetCbufSlot(st_idx, cidx);
+                        if (slot.has_valid && slot.host_va >= ubo_base && coff + 4u <= slot.size) {
+                            const uint8_t* ptr = ubo_cpu + (slot.host_va - ubo_base);
+                            cached_cb_key = cb_key;
+                            cached_cb_ptr = ptr;
+                            cached_cb_sz = slot.size;
+                            std::memcpy(&v, ptr + coff, 4);
+                            if (ok_out) *ok_out = true;
+                        } else if (slot.has_guest && slot.guest_va != 0ull) {
+                            const uint64_t cb_cpu = translate_ro(slot.guest_va + coff);
+                            if (cb_cpu >= 0x100000ull && cb_cpu < 0x4000000000ull) {
+                                std::memcpy(&v, fastmem + cb_cpu, 4);
                                 if (ok_out) *ok_out = true;
-                            } else if ((dr_cb->guest_mask[st_idx] & cbit) != 0u && ce.guest_va != 0ull) {
-                                const uint64_t cb_cpu = translate_ro(ce.guest_va + coff);
-                                if (cb_cpu >= 0x100000ull && cb_cpu < 0x4000000000ull) {
-                                    std::memcpy(&v, fastmem + cb_cpu, 4);
-                                    if (ok_out) *ok_out = true;
-                                }
                             }
                         }
                     }
@@ -2819,7 +3160,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 if (b.type == 4u || b.type == 5u) {
                     uint32_t tic[8]{};
                     if (!read_tic_w(tic_idx, tic)) continue;
-                    const TexelBufferInfo tb = DecodeTexelBufferTic(tic, b.img_format, b.type == 5u);
+                    const TexelBufferInfo tb = DecodeTexelBufferTic(tic, b.img_format, b.type == 5u,
+                                                                    b.type == 4u && b.tex_type != 0u);
                     uint32_t hsz = 0;
                     const uint64_t hva = find_ssbo_ro(tb.gva, tb.want_sz, b.type == 5u, &hsz);
                     if (hva == 0ull) { need_serial = 4u; break; }
@@ -2831,7 +3173,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 const uint32_t tsc_idx = (handle >> 20) & 0xFFFu;
                 if (has_tsc_pool) {
                     const uint32_t ss = tsc_idx & 511u;
-                    if (l_tsc[ss].epoch == epoch && l_tsc[ss].pool_va == dr.tsc_pool_va && l_tsc[ss].tsc_idx == tsc_idx) {
+                    if (l_tsc[ss].epoch == epoch && l_tsc[ss].pool_va == tsc_pool_key && l_tsc[ss].tsc_idx == tsc_idx) {
                         out_slot.b = l_tsc[ss].sampler;
                     } else {
                         uint32_t tsc[8]{};
@@ -2841,15 +3183,15 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                                 if (s == VK_NULL_HANDLE) { need_serial = 3u; break; }
                                 const uint64_t sh = reinterpret_cast<uint64_t>(s);
                                 out_slot.b = sh;
-                                l_tsc[ss] = {dr.tsc_pool_va, tsc_idx, epoch, sh};
+                                l_tsc[ss] = {tsc_pool_key, tsc_idx, epoch, sh};
                             } else {
-                                l_tsc[ss] = {dr.tsc_pool_va, tsc_idx, epoch, 0ull};
+                                l_tsc[ss] = {tsc_pool_key, tsc_idx, epoch, 0ull};
                             }
                         }
                     }
                 }
-                if (l_tic_pool_va == 0ull) l_tic_pool_va = dr.tic_pool_va;
-                const bool use_l_tic = (dr.tic_pool_va == l_tic_pool_va);
+                if (l_tic_pool_va == 0ull) l_tic_pool_va = tic_pool_key;
+                const bool use_l_tic = (tic_pool_key == l_tic_pool_va);
                 const uint32_t tic_key = tic_idx | ((b.tex_type == 3u) ? (1u << 20) : 0u);
                 const uint32_t ts = (tic_idx ^ ((b.tex_type == 3u) ? (kWorkerTicSlots >> 1) : 0u)) & (kWorkerTicSlots - 1u);
                 const uint32_t shs = (tic_idx ^ ((b.tex_type == 3u) ? (kSharedTicSlots >> 1) : 0u)) & (kSharedTicSlots - 1u);
@@ -2862,7 +3204,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                             sh.state.compare_exchange_strong(cur_st, s_tic_claim, std::memory_order_acq_rel,
                                                              std::memory_order_relaxed)) {
                             sh.tic_idx_live = (tic_key << 1) | (live_f & 1u);
-                            sh.pool_va = dr.tic_pool_va;
+                            sh.pool_va = tic_pool_key;
                             sh.tex = tex_p;
                             sh.state.store(s_tic_ready, std::memory_order_release);
                         }
@@ -2877,7 +3219,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 } else if (s_tic != nullptr) {
                     const auto& sh = s_tic[shs];
                     if (sh.state.load(std::memory_order_acquire) == s_tic_ready &&
-                        (sh.tic_idx_live >> 1) == tic_key && sh.pool_va == dr.tic_pool_va &&
+                        (sh.tic_idx_live >> 1) == tic_key && sh.pool_va == tic_pool_key &&
                         sh.tex != nullptr) {
                         hit_tex = sh.tex;
                         hit_live = static_cast<uint8_t>(sh.tic_idx_live & 1u);
@@ -2954,27 +3296,45 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                             if (sh > kMaxRtDimH) sh = kMaxRtDimH;
                             constexpr uint32_t kScratchFirst = kMaxRtSlots - 11u;
                             constexpr uint32_t kScratchLast = kMaxRtSlots - 2u;
-                            uint16_t picked[8]{};
-                            for (uint32_t k = 0u; k <= rti; ++k) {
-                                const VkFormat kfmt = ResolvePassRtFormat(pb_r, k, false);
-                                uint16_t chosen = 0u;
-                                for (uint32_t ss = kScratchFirst; ss <= kScratchLast; ++ss) {
-                                    bool clash = false;
-                                    for (uint32_t p = 0u; p < k; ++p) {
-                                        if (picked[p] == ss) { clash = true; break; }
-                                    }
-                                    if (clash) continue;
-                                    const auto& sl = rt_pool_[ss];
-                                    if (sl.image != VK_NULL_HANDLE && sl.width == sw && sl.height == sh &&
-                                        (sl.vk_fmt == kfmt ||
-                                         (sl.is_srgb && tegra::SrgbToUnormAlias(sl.vk_fmt) == kfmt))) {
-                                        chosen = static_cast<uint16_t>(ss);
-                                        break;
-                                    }
+                            const VkFormat rti_fmt = ResolvePassRtFormat(pb_r, rti, false);
+                            uint32_t scratch_s = 0u;
+                            // Fast exact-identity match: distinct MRTs have distinct tex_gva, so
+                            // matching (width, height, exact vk_fmt, tex.gpu_va == tex_gva) is
+                            // lock-free, collision-free, and never lets non-self-sampled MRTs steal slots.
+                            for (uint32_t ss = kScratchFirst; ss <= kScratchLast; ++ss) {
+                                const auto& sl = rt_pool_[ss];
+                                if (sl.image != VK_NULL_HANDLE && sl.width == sw && sl.height == sh &&
+                                    sl.vk_fmt == rti_fmt && sl.tex.gpu_va == tex_gva) {
+                                    scratch_s = ss;
+                                    break;
                                 }
-                                picked[k] = chosen;
                             }
-                            const uint32_t scratch_s = picked[rti];
+                            if (scratch_s == 0u) {
+                                uint16_t picked[8]{};
+                                for (uint32_t k = 0u; k <= rti; ++k) {
+                                    if (k < rti) {
+                                        const uint64_t kva = (k == 0u && pb_r.rt_vas[0] == 0ull) ? pb_r.rt_va : pb_r.rt_vas[k];
+                                        if (kva == 0ull || kva == tex_gva) continue;
+                                    }
+                                    const VkFormat kfmt = (k == rti) ? rti_fmt : ResolvePassRtFormat(pb_r, k, false);
+                                    uint16_t chosen = 0u;
+                                    for (uint32_t ss = kScratchFirst; ss <= kScratchLast; ++ss) {
+                                        bool clash = false;
+                                        for (uint32_t p = 0u; p < k; ++p) {
+                                            if (picked[p] == ss) { clash = true; break; }
+                                        }
+                                        if (clash) continue;
+                                        const auto& sl = rt_pool_[ss];
+                                        if (sl.image != VK_NULL_HANDLE && sl.width == sw && sl.height == sh &&
+                                            sl.vk_fmt == kfmt) {
+                                            chosen = static_cast<uint16_t>(ss);
+                                            break;
+                                        }
+                                    }
+                                    picked[k] = chosen;
+                                }
+                                scratch_s = picked[rti];
+                            }
                             if (scratch_s >= kScratchFirst && scratch_s <= kScratchLast) {
                                 auto& sr = rt_pool_[scratch_s];
                                 const uint32_t swiz_r = (tic[0] >> 19) & 0xFFFu;
@@ -2989,6 +3349,13 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                                                      static_cast<uint16_t>(scratch_s), __ATOMIC_RELAXED);
                                     __atomic_fetch_or(&pass_self_sample_rt_[d.pass_index],
                                                       static_cast<uint8_t>(1u << rti), __ATOMIC_RELAXED);
+                                    if (d.pass_index < pass_first_self_sample_draw_.size()) {
+                                        uint32_t* fslot = &pass_first_self_sample_draw_[d.pass_index];
+                                        uint32_t cur_f = __atomic_load_n(fslot, __ATOMIC_RELAXED);
+                                        while (di < cur_f &&
+                                               !__atomic_compare_exchange_n(fslot, &cur_f, di, true,
+                                                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+                                    }
                                     draw_live_flags |= 1u;
                                     out_slot.a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stex));
                                     continue;
@@ -3017,6 +3384,13 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                                 /*allow_create=*/false, tex_gva);
                             if (dtex != nullptr) {
                                 __atomic_store_n(&pass_self_sample_depth_[d.pass_index], 1u, __ATOMIC_RELAXED);
+                                if (d.pass_index < pass_first_self_sample_draw_.size()) {
+                                    uint32_t* fslot = &pass_first_self_sample_draw_[d.pass_index];
+                                    uint32_t cur_f = __atomic_load_n(fslot, __ATOMIC_RELAXED);
+                                    while (di < cur_f &&
+                                           !__atomic_compare_exchange_n(fslot, &cur_f, di, true,
+                                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+                                }
                                 draw_live_flags |= 3u;
                                 out_slot.a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dtex));
                                 continue;
@@ -3029,8 +3403,10 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
 
                 if (tex_type == 3u) {
                     bool cube_need_serial = false;
+                    const uint64_t cube_cva = image_registry_.HasAnyCpuVa() ? translate_ro(tex_gva) : 0ull;
                     if (const auto* view = ResolveSingleCubeMip(tic, cur_rt_frame, nullptr,
-                                                                /*allow_create=*/false, &cube_need_serial)) {
+                                                                /*allow_create=*/false, &cube_need_serial,
+                                                                (cube_cva >= 0x100000ull && cube_cva < 0x4000000000ull) ? cube_cva : 0ull)) {
                         draw_live_flags |= 1u;
                         out_slot.a = reinterpret_cast<uintptr_t>(view);
                         publish_tic(view, 1u);
@@ -3060,7 +3436,13 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     }
                 }
                 sq.exclude_depth_va = cur_pass_zeta;
-                const SurfaceMatch sm = image_registry_.Find(sq);
+                SurfaceMatch sm = image_registry_.Find(sq);
+                if (!sm.matched && image_registry_.HasAnyCpuVa()) {
+                    const uint64_t tcva = translate_ro(tex_gva);
+                    if (tcva >= 0x100000ull && tcva < 0x4000000000ull) {
+                        sm = image_registry_.FindByCpuVa(tcva, sq);
+                    }
+                }
                 bool skip_sm_to_tex_cache = false;
                 if (sm.matched && sm.kind == SurfaceKind::Rt) {
                     const auto& prt = rt_pool_[sm.slot];
@@ -3069,16 +3451,34 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                          prt.promo_no_promote_tex_type == tex_type &&
                          prt.promo_no_promote_depth == depth &&
                          prt.promo_fallback_kind != 0u);
+                    const bool elig_2d_arr =
+                        (tex_type == 5u) &&
+                        ((depth >= 2u && depth <= 24u && width <= 2048u && height <= 2048u) ||
+                         (depth > 24u && depth <= 128u && width <= 512u && height <= 512u));
+                    const bool elig_cube =
+                        ((tex_type == 3u || tex_type == 8u) && width == height &&
+                         width >= 16u && width <= 512u && depth >= 1u && depth <= 4u);
                     if (cached_no_promo) {
                         if (prt.promo_fallback_kind == 2u) {
                             skip_sm_to_tex_cache = true;
                         }
                         // promo_fallback_kind == 1u: serial already verified single-layer 2D-Array RT fallback -> resolve sm in parallel!
-                    } else if (((tex_type == 5u && depth >= 2u && depth <= 24u) ||
-                                ((tex_type == 3u || tex_type == 8u) && width == height &&
-                                 width >= 16u && width <= 512u && depth >= 1u && depth <= 4u))) {
+                    } else if (tex_type == 5u && depth >= 2u && MARIACHII_HOT_HAS_ACTIVE(hot::HotSlot::ResolvePolicy)) {
                         need_serial = 10u;
                         break;
+                    } else if (elig_2d_arr) {
+                        if (Has2DArrayPromoCandidate(tex_gva, width, height, depth, tic,
+                                                     sq.want_vk_fmt, tic_fmt, srgb)) {
+                            need_serial = 10u;
+                            break;
+                        }
+                    } else if (elig_cube) {
+                        if (HasCubePromoCandidate(tex_gva, width, height, depth, tex_type, tic,
+                                                  sq.want_vk_fmt, tic_fmt)) {
+                            need_serial = 10u;
+                            break;
+                        }
+                        skip_sm_to_tex_cache = true;
                     } else if ((tex_type == 1u || tex_type == 7u) && ((tic[3] >> 28) & 0xFu) >= 1u &&
                                width <= 2048u && height <= 2048u && sq.want_vk_fmt != VK_FORMAT_UNDEFINED) {
                         const uint32_t bh_2 = 1u << ((tic[3] >> 3) & 7u);
@@ -3102,7 +3502,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                                                 ? tegra::TicSampledCompType(tic[0]) : comp_type;
                     const CachedTexture* found = ResolveRegistryMatchSwizzled(
                         sm, swizzle_bits, tic_fmt, reg_ct, cur_rt_frame, /*allow_create=*/false,
-                        b.tex_type == 3u, d.pass_index);
+                        b.tex_type == 3u, d.pass_index, sq.want_vk_fmt);
                     if (found != nullptr) {
                         draw_live_flags |= (sm.kind == SurfaceKind::Depth || is_depth_pool_tex(found)) ? 3u : 1u;
                         out_slot.a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(found));
@@ -3114,7 +3514,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     // a pending binding through the worker or shared TIC cache.
                     if (patch_views && pending.Append({sm, ViewOwner(sm), di,
                             static_cast<uint16_t>(&out_slot - db), static_cast<uint16_t>(swizzle_bits),
-                            static_cast<uint8_t>(tic_fmt), static_cast<uint8_t>(reg_ct), b.tex_type == 3u})) {
+                            static_cast<uint8_t>(tic_fmt), static_cast<uint8_t>(reg_ct), b.tex_type == 3u,
+                            sq.want_vk_fmt})) {
                         draw_live_flags |= sm.kind == SurfaceKind::Depth ? 3u : 1u;
                         continue;
                     }
@@ -3188,7 +3589,49 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                                       ((static_cast<uint64_t>((tic[2] >> 24) & 1u)) << 52);
                 const auto* cached = tex_cache_.Find(tex_gva, width, height, vkey);
                 if (cached == nullptr) {
-                    if (!(tex_type == 5u && depth >= 2u)) {
+                    const uint32_t hdr_ver_w = (tic[2] >> 21) & 7u;
+                    const bool bl_w = (hdr_ver_w == 3u || hdr_ver_w == 4u);
+                    const uint32_t max_3d_w = (ctx_ && ctx_->max_image_dim_3d > 0u) ? ctx_->max_image_dim_3d : 2048u;
+                    const bool is_bl_3d_w = (tex_type == 2u && depth >= 2u &&
+                                             width <= max_3d_w && height <= max_3d_w && depth <= max_3d_w &&
+                                             bl_w && !TextureCache::IsAstcTicFormat(tic_fmt));
+                    if (tex_type == 5u && depth >= 2u) {
+                        // Sparse 2D-Array: layer 0 may be unmapped; defer to serial resolver.
+                    } else if (is_bl_3d_w) {
+                        uint64_t contig = 0;
+                        const uint64_t tcpu = tspan(tex_gva, &contig, wid, user);
+                        if (tcpu < 0x100000ull || tcpu >= 0x4000000000ull) {
+                            const uint32_t bh_w = 1u << ((tic[3] >> 3) & 7u);
+                            const uint32_t bd_w = 1u << ((tic[3] >> 6) & 7u);
+                            const uint32_t tws_w = (tic[3] >> 10) & 7u;
+                            const uint32_t mm_w = (tic[3] >> 28) & 0xFu;
+                            uint64_t lin_b = 0ull, src_b = 0ull;
+                            bool any_mapped = false;
+                            if (TextureCache::EstimateVolumeBytes(width, height, depth, tic_fmt, comp_type, srgb,
+                                                                  bh_w, bd_w, tws_w, mm_w, &lin_b, &src_b)) {
+                                uint64_t off = 0ull;
+                                while (off < src_b) {
+                                    uint64_t pc = 0ull;
+                                    const uint64_t cur_va = tex_gva + off;
+                                    const uint64_t pcpu = tspan(cur_va, &pc, wid, user);
+                                    if (pcpu >= 0x100000ull && pcpu < 0x4000000000ull && pc > 0ull) {
+                                        any_mapped = true;
+                                        break;
+                                    }
+                                    uint64_t step = (pc > 0ull && pcpu < 0x100000ull)
+                                                        ? pc
+                                                        : (65536ull - (cur_va & 65535ull));
+                                    if (step == 0ull) step = 65536ull;
+                                    if (step >= src_b - off) break;
+                                    off += step;
+                                }
+                            }
+                            if (!any_mapped) {
+                                publish_tic(kUnmappedTexSentinel, 0u);
+                                continue;
+                            }
+                        }
+                    } else {
                         uint64_t contig = 0;
                         const uint64_t tcpu = tspan(tex_gva, &contig, wid, user);
                         if (tcpu < 0x100000ull || tcpu >= 0x4000000000ull) {
@@ -3201,10 +3644,26 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     need_serial = 6u;
                     break;
                 }
-                if (cached->cpu_dirty_pending ||
-                    ((cached->track_cpu_dirty || cached->has_content_hash) &&
-                     cached->created_frame != static_cast<uint32_t>(gpu_submit_seq_) &&
-                     cached->last_dirty_check_frame != static_cast<uint32_t>(gpu_submit_seq_))) {
+                const uint32_t cur_tex_f = static_cast<uint32_t>(gpu_submit_seq_);
+                bool tex_dirty_check = cached->cpu_dirty_pending != 0u;
+                if (!tex_dirty_check && (cached->track_cpu_dirty || cached->has_content_hash) &&
+                    cached->created_frame != cur_tex_f &&
+                    __atomic_load_n(&cached->last_dirty_check_frame, __ATOMIC_RELAXED) != cur_tex_f) {
+                    if (!cached->track_cpu_dirty && cached->has_content_hash &&
+                        HasDirtyPageTracking() && use_dirty_ring_ &&
+                        cached->hash_bytes > 0u && cached->hash_bytes <= (256u << 20)) {
+                        const uint32_t ldf = __atomic_load_n(&cached->last_dirty_check_frame, __ATOMIC_RELAXED);
+                        const uint32_t since_f = (ldf != UINT32_MAX) ? ldf : cached->created_frame;
+                        if (!WasGvaRangeDirtySinceWorker(tex_gva, cached->hash_bytes, since_f, tspan, wid, user)) {
+                            __atomic_store_n(&cached->last_dirty_check_frame, cur_tex_f, __ATOMIC_RELAXED);
+                        } else {
+                            tex_dirty_check = true;
+                        }
+                    } else {
+                        tex_dirty_check = true;
+                    }
+                }
+                if (tex_dirty_check) {
                     need_serial = 7u;
                     break;
                 }
@@ -3263,6 +3722,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     prev_ok_pass = d.pass_index;
                     prev_ok_wd = draw_writes_depth;
                     prev_ok_live_flags = draw_live_flags;
+                    prev_ok_tic_key = tic_pool_key;
+                    prev_ok_tsc_key = tsc_pool_key;
                 }
             }
         }

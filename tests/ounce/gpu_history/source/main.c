@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: MIT
 // Render a texture once, then sample that previous frame's image using
 // compute-generated indirect draws. The second submission never binds the

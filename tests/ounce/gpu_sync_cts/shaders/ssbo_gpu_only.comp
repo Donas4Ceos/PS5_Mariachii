@@ -1,0 +1,36 @@
+#version 450
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer GpuOnlyBuf {
+    vec4 badge_color;
+    uint frame_tag;
+    uint checksum;
+    uint status_word;
+    uint pad0;
+} gpu_buf;
+
+layout(push_constant) uniform GpuOnlyPush {
+    uint frame_idx;
+    uint status_ok;
+    uint salt;
+    uint pad0;
+} pc;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    if (lane == 0u) {
+        gpu_buf.badge_color.r = (pc.status_ok != 0u) ? (20.0 / 255.0) : (220.0 / 255.0);
+    } else if (lane == 1u) {
+        gpu_buf.badge_color.g = (pc.status_ok != 0u) ? (224.0 / 255.0) : (20.0 / 255.0);
+    } else if (lane == 2u) {
+        gpu_buf.badge_color.b = (pc.status_ok != 0u) ? (228.0 / 255.0) : (20.0 / 255.0);
+    } else if (lane == 3u) {
+        gpu_buf.badge_color.a = 1.0;
+        gpu_buf.frame_tag = 0xA5000000u | (pc.frame_idx + 1u);
+        gpu_buf.checksum = (pc.frame_idx + 1u) * 29u + pc.salt;
+        gpu_buf.status_word = pc.status_ok;
+        gpu_buf.pad0 = 0u;
+    }
+}

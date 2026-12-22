@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
 """Detect changed release inputs. The checks apply to publishing, never to private relinks."""
 from collections import defaultdict

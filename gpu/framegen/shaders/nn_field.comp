@@ -6,7 +6,7 @@
 // It does not depend on the picture's instant, so what every picture of the pair does with a pixel agrees.
 // Written per source pixel: displacement x, y, 1 when taken, 1 when it changes.
 //
-// Copyright (C) 2026 Mihawk
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-or-later
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D frame0;

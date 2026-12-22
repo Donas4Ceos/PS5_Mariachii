@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Linux host implementation of PS5 Direct Memory, virtual range reservation,
 // protection query, thread scheduling, and controller stubs for headless NRO testing.
 
@@ -25,6 +28,7 @@ namespace {
 
 constexpr uint64_t kUnitBytes = PS5_KERNEL_PAGE_SIZE;
 std::atomic<void*> g_fail_next_map_at{nullptr};
+std::atomic<size_t> g_flex_available{512ull << 20};
 constexpr uint64_t kMaxDmBytes = 16ull << 30; // 16 GiB max physical window
 constexpr size_t kMaxDmUnits = static_cast<size_t>(kMaxDmBytes / kUnitBytes);
 constexpr size_t kBitmapWords = kMaxDmUnits / 64u;
@@ -290,8 +294,12 @@ int32_t sceKernelQueryMemoryProtection(void* address, void** start, void** end, 
     return 0;
 }
 
+void mariachii_host_set_flex_available(size_t bytes) {
+    g_flex_available.store(bytes, std::memory_order_relaxed);
+}
+
 int32_t sceKernelAvailableFlexibleMemorySize(size_t* available) {
-    if (available) *available = 512ull << 20;
+    if (available) *available = g_flex_available.load(std::memory_order_relaxed);
     return 0;
 }
 

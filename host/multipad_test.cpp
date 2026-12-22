@@ -1,10 +1,16 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "gpu/debug_server.h"
 #include "kernel/ipc_hle.h"
+#include "loader/nup_archive.h"
 #include "platform/ps5/pad_state.h"
 
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 extern "C" {
@@ -529,6 +535,8 @@ int RunLocalContentSelfTest() {
             const uint32_t child = root ? ReadSfcoWord(tls, 4) : 0;
             const uint32_t session = root ? manager : ReadMoveHandle(tls);
             ok &= root ? (tls[4] == 1 && child > 1) : session != 0;
+            request(session, child, 0, 0);
+            request(session, child, 1, 0);
             request(session, child, 2, 0);
             ok &= ReadCopyHandle(tls) != 0;
             for (uint32_t cmd : {3u, 4u}) request(session, child, cmd, no_purchase);
@@ -538,6 +546,163 @@ int RunLocalContentSelfTest() {
         std::memset(tls, 0, 256);
         tls[0] = 16u + 7u;
         ok &= !ipc->SendSyncRequest(manager, tls_va) && tls[2] == unsupported;
+    }
+
+    // Verify local addon data storages bundled inside the active NUP archive
+    // can be enumerated, prepared, and mounted while non-existent indices remain unsupported.
+    {
+        constexpr uint64_t kProgTid = 0x0400000000020001ull;
+        constexpr uint64_t kAddonTid = 0x0100000000021003ull;
+        struct DirRec {
+            std::string name;
+            std::vector<uint32_t> kids;
+        };
+        struct FileRec {
+            std::string name;
+            std::string data;
+        };
+        struct PkgRec {
+            uint64_t tid;
+            uint32_t rdir, edir, rfdir, ver;
+            uint8_t kind, flags;
+        };
+        std::vector<DirRec> dirs = {
+            {"", {}}, {"exefs", {}}, {"romfs", {}},
+            {"", {}}, {"romfs", {}},
+        };
+        std::vector<FileRec> files = {
+            {"main", "NSO0"},
+            {"main.npdm", "META"},
+            {"addon.bin", "ADDON_DATA_OK"},
+        };
+        const uint32_t dc = static_cast<uint32_t>(dirs.size());
+        dirs[0].kids = {1u, 2u};
+        dirs[1].kids = {dc + 0u, dc + 1u};
+        dirs[3].kids = {4u};
+        dirs[4].kids = {dc + 2u};
+        const std::vector<PkgRec> pkgs = {
+            {kProgTid, 0u, 1u, 2u, 0u, loader::NupArchive::kPkgBase, 0u},
+            {kAddonTid, 3u, UINT32_MAX, 4u, 0u, loader::NupArchive::kPkgAddon, 0u},
+        };
+        std::string pool;
+        auto add_str = [&](const std::string& s) -> std::pair<uint32_t, uint32_t> {
+            const uint32_t o = static_cast<uint32_t>(pool.size());
+            pool.append(s);
+            return {o, static_cast<uint32_t>(s.size())};
+        };
+        std::vector<std::pair<uint32_t, uint32_t>> dnames, fnames;
+        for (const auto& d : dirs) dnames.push_back(add_str(d.name));
+        for (const auto& f : files) fnames.push_back(add_str(f.name));
+        std::vector<uint32_t> kids_flat;
+        std::vector<std::pair<uint32_t, uint32_t>> dir_kid_spans;
+        for (const auto& d : dirs) {
+            dir_kid_spans.push_back({static_cast<uint32_t>(kids_flat.size()), static_cast<uint32_t>(d.kids.size())});
+            kids_flat.insert(kids_flat.end(), d.kids.begin(), d.kids.end());
+        }
+        auto align16 = [](uint64_t v) { return (v + 15ull) & ~15ull; };
+        const uint64_t toc_off = 0x80ull;
+        const uint64_t fixed_sz = 0x30ull + pkgs.size() * 0x40ull + dirs.size() * 0x18ull + files.size() * 0x50ull;
+        const uint64_t pool_off = fixed_sz + kids_flat.size() * 4ull;
+        const uint64_t toc_size = pool_off + pool.size();
+        const uint64_t blob_off = align16(toc_off + toc_size);
+        std::vector<uint64_t> foffs;
+        uint64_t cur = blob_off;
+        for (const auto& f : files) {
+            foffs.push_back(cur);
+            cur = align16(cur + f.data.size());
+        }
+        std::vector<uint8_t> img(static_cast<size_t>(cur), 0u);
+        std::memcpy(img.data(), "NUP\x01", 4);
+        const uint16_t hsz = 0x80u, hver = 1u;
+        const uint32_t pcnt = static_cast<uint32_t>(pkgs.size());
+        std::memcpy(img.data() + 0x04, &hsz, 2);
+        std::memcpy(img.data() + 0x06, &hver, 2);
+        std::memcpy(img.data() + 0x08, &toc_off, 8);
+        std::memcpy(img.data() + 0x10, &toc_size, 8);
+        std::memcpy(img.data() + 0x38, &blob_off, 8);
+        std::memcpy(img.data() + 0x40, &cur, 8);
+        std::memcpy(img.data() + 0x48, &pcnt, 4);
+        uint8_t* t = img.data() + toc_off;
+        const uint32_t tmagic = 0x01434F54u;
+        const uint64_t dcnt64 = dirs.size(), fcnt64 = files.size(), psz64 = pool.size();
+        std::memcpy(t + 0x00, &tmagic, 4);
+        std::memcpy(t + 0x04, &pcnt, 4);
+        std::memcpy(t + 0x08, &dcnt64, 8);
+        std::memcpy(t + 0x10, &fcnt64, 8);
+        std::memcpy(t + 0x18, &pool_off, 8);
+        std::memcpy(t + 0x20, &psz64, 8);
+        size_t pos = 0x30u;
+        for (const auto& p : pkgs) {
+            std::memcpy(t + pos + 0x00, &p.tid, 8);
+            std::memcpy(t + pos + 0x08, &p.rdir, 4);
+            std::memcpy(t + pos + 0x0C, &p.edir, 4);
+            std::memcpy(t + pos + 0x10, &p.rfdir, 4);
+            std::memcpy(t + pos + 0x14, &p.ver, 4);
+            t[pos + 0x18] = p.kind;
+            t[pos + 0x19] = p.flags;
+            pos += 0x40u;
+        }
+        for (size_t i = 0; i < dirs.size(); ++i) {
+            std::memcpy(t + pos + 0x00, &dnames[i].first, 4);
+            std::memcpy(t + pos + 0x04, &dnames[i].second, 4);
+            std::memcpy(t + pos + 0x08, &dir_kid_spans[i].first, 4);
+            std::memcpy(t + pos + 0x0C, &dir_kid_spans[i].second, 4);
+            pos += 0x18u;
+        }
+        for (size_t i = 0; i < files.size(); ++i) {
+            const uint64_t sz = files[i].data.size();
+            std::memcpy(t + pos + 0x00, &fnames[i].first, 4);
+            std::memcpy(t + pos + 0x04, &fnames[i].second, 4);
+            std::memcpy(t + pos + 0x08, &sz, 8);
+            std::memcpy(t + pos + 0x10, &foffs[i], 8);
+            std::memcpy(t + pos + 0x18, &sz, 8);
+            t[pos + 0x40] = 0u;
+            pos += 0x50u;
+            std::memcpy(img.data() + foffs[i], files[i].data.data(), files[i].data.size());
+        }
+        std::memcpy(t + pos, kids_flat.data(), kids_flat.size() * 4u);
+        std::memcpy(t + pool_off, pool.data(), pool.size());
+
+        const std::string tmp_nup = "/tmp/mariachii_aoc_test_" + std::to_string(::getpid()) + ".nup";
+        FILE* fp = std::fopen(tmp_nup.c_str(), "wb");
+        ok &= (fp != nullptr);
+        if (fp) {
+            std::fwrite(img.data(), 1, img.size(), fp);
+            std::fclose(fp);
+        }
+        loader::NupArchive nup;
+        ok &= nup.Open(tmp_nup.c_str());
+        if (nup.IsOpen()) {
+            ipc->SetProgramId(kProgTid);
+            ipc->MountNupArchive(&nup);
+            uint32_t name[2]{};
+            std::memcpy(name, "aoc:u", 5);
+            BuildCmifReq(tls, 1, name, 2);
+            ok &= !ipc->SendSyncRequest(sm, tls_va) && ReadSfcoWord(tls, 2) == 0;
+            const uint32_t aoc = ReadMoveHandle(tls);
+            ok &= (aoc != 0);
+            BuildCmifReq(tls, 0, nullptr, 0);
+            tls[0] = 5;
+            ok &= !ipc->SendSyncRequest(aoc, tls_va) && ReadSfcoWord(tls, 4) == 1u;
+            request(aoc, 1u, 2u, 0u);
+            ok &= (ReadSfcoWord(tls, 4) == 1u);
+            constexpr uint32_t list_dst = 0x3000;
+            std::memset(ram.data() + list_dst, 0, 16);
+            const uint32_t list_args[] = {0u, 4u};
+            BuildDomainReq(tls, 1u, 3u, list_args, 2u, 0u, 0, 0, list_dst, 16);
+            ok &= !ipc->SendSyncRequest(aoc, tls_va) && ReadSfcoWord(tls, 2) == 0 &&
+                  ReadSfcoWord(tls, 4) == 1u && ReadU32(ram.data() + list_dst) == 3u;
+            request(aoc, 1u, 5u, 0u);
+            ok &= (ReadSfcoWord(tls, 4) == 0x21000u && ReadSfcoWord(tls, 5) == 0x01000000u);
+            request(aoc, 1u, 7u, 0u, 3u);
+            request(aoc, 1u, 7u, unsupported, 9u);
+            request(aoc, 1u, 11u, 0u, 0x21003u);
+            request(aoc, 1u, 12u, 0u, 0x21003u);
+            request(aoc, 1u, 110u, unsupported);
+            ipc->MountNupArchive(nullptr);
+            nup.Close();
+        }
+        ::unlink(tmp_nup.c_str());
     }
     ipc->Shutdown();
     if (!ok) std::fprintf(stderr, "FAIL: local inventory and purchase event state\n");
@@ -652,4 +817,291 @@ int RunGameLanguageSelfTest() {
           ram[dest + 16] == 0xff, "legacy list does not write partial codes");
     ipc->Shutdown();
     return ok ? 0 : 1;
+}
+
+// Adapted from the PR #17 storage tests. Use real CMIF requests, the HID ticker
+// and a mock physical pad, without a fake dialog or timing-dependent sleeps.
+int RunKeyboardSelfTest() {
+#define KB_CHECK(x) do { if (!(x)) { std::fprintf(stderr, "keyboard:%d: %s\n", __LINE__, #x); return 1; } } while (0)
+    using Buffer = std::vector<uint8_t>;
+    using Keyboard = ui::JardinKeyboard;
+    constexpr uint64_t tls_va = 0x80000, buf_va = 0x90000, hid_va = 0x10000;
+    Buffer ram(0x100000);
+    auto* tls = reinterpret_cast<uint32_t*>(ram.data() + tls_va);
+    mariachii_host_reset_mock_pads();
+    auto pad = MakePad(0, 128, 128, 128, 128);
+    auto send = [&] { mariachii_host_set_mock_pad(0, 100, platform::kPadPortStandard, &pad, true); };
+    send();
+    auto ipc = std::make_unique<kernel::IpcHle>();
+    ipc->Init(ram.data(), nullptr, nullptr, nullptr, nullptr);
+    std::vector<uint32_t> signals;
+    ipc->SetEventSignaler([](void* c, uint32_t h) { static_cast<std::vector<uint32_t>*>(c)->push_back(h); },
+                          &signals);
+    ipc->SetEventClearer([](void* c, uint32_t h) { std::erase(*static_cast<std::vector<uint32_t>*>(c), h); });
+    auto signaled = [&](uint32_t h) { return std::find(signals.begin(), signals.end(), h) != signals.end(); };
+    ipc->PopulateSharedMemory(kernel::IpcHle::kHidShmemHandle, hid_va, kernel::IpcHle::kHidShmemSize);
+    std::memcpy(ram.data() + buf_va, "sm:", 4);
+    uint32_t sm = 0;
+    KB_CHECK(!ipc->ConnectToNamedPort(&sm, buf_va));
+    uint32_t name[2];
+    std::memcpy(name, "appletOE", 8);
+    BuildCmifReq(tls, 1, name, 2);
+    ipc->SendSyncRequest(sm, tls_va);
+    const auto am = ReadMoveHandle(tls);
+    BuildCmifReq(tls, 0, nullptr, 0);
+    tls[0] = 5;
+    ipc->SendSyncRequest(am, tls_va);
+    auto call = [&](uint32_t obj, uint32_t cmd, const uint32_t* args = nullptr, uint32_t n = 0, uint32_t in = 0) {
+        BuildDomainReq(tls, obj, cmd, args, n, in);
+        ipc->SendSyncRequest(am, tls_va);
+        return ReadSfcoWord(tls, 4);
+    };
+    const auto creator = call(call(1, 0), 11);
+    auto result = [&] { return ReadSfcoWord(tls, 2); };
+    const uint32_t zero[]{0u, 0u};
+    auto storage = [&](const Buffer& data) {
+        const uint32_t size[]{static_cast<uint32_t>(data.size()), 0u};
+        const auto obj = call(creator, 10, size, 2);
+        const auto acc = call(obj, 0);
+        std::memcpy(ram.data() + buf_va, data.data(), data.size());
+        BuildDomainReq(tls, acc, 10, zero, 2, 0, buf_va, data.size());
+        ipc->SendSyncRequest(am, tls_va);
+        return obj;
+    };
+    auto pop = [&](uint32_t app, uint32_t cmd) {
+        const auto obj = call(app, cmd);
+        if (result() != 0) return Buffer{};
+        const auto acc = call(obj, 0);
+        const auto size = call(acc, 0);
+        if (size > 4096) return Buffer{};
+        BuildDomainReq(tls, acc, 11, zero, 2, 0, 0, 0, buf_va, size);
+        ipc->SendSyncRequest(am, tls_va);
+        return Buffer(ram.begin() + buf_va, ram.begin() + buf_va + size);
+    };
+    auto start = [&](uint32_t mode, Buffer config, Buffer work = {}) {
+        const uint32_t args[]{0x11u, mode};
+        const auto app = call(creator, 0, args, 2);
+        call(app, 100, nullptr, 0, storage(Buffer(0x20)));
+        call(app, 100, nullptr, 0, storage(config));
+        if (!work.empty()) call(app, 100, nullptr, 0, storage(work));
+        call(app, 10);
+        ipc->TickVsync();
+        return app;
+    };
+    auto put = [](Buffer& data, size_t off, uint32_t v) { std::memcpy(data.data() + off, &v, 4); };
+    auto full = [&](bool nx2, bool check, bool no_cancel = false) {
+        Buffer config(nx2 ? 0x530 : 0x4c8), work(64);
+        put(config, 0x20, 1);
+        std::memcpy(config.data() + 0x24, u"Name", 8);
+        put(config, 0x3ac, 12);
+        put(config, 0x3b0, 2);
+        put(config, nx2 ? 0x3bc : 0x3c0, 16);
+        put(config, nx2 ? 0x3c0 : 0x3c4, 2);
+        config[nx2 ? 0x3aa : 0x3bd] = nx2;
+        config[nx2 ? 0x48d : 0x3d0] = check;
+        config[nx2 ? 0x48e : 0x4b5] = no_cancel;
+        std::memcpy(work.data() + 16, u"Ñu", 4);
+        return start(0, config, work);
+    };
+    auto hold = [&](uint32_t b, uint8_t rx = 128) {
+        pad.buttons = b;
+        pad.right_x = rx;
+        send();
+        ipc->TickVsync();
+    };
+    auto key = [&](uint32_t b) { hold(b); hold(0); };
+    auto guest_buttons = [&] {
+        const auto* lifo = ram.data() + hid_va + 0x9a00 + 0x28;
+        return ReadU64(lifo + 0x30 + ReadU64(lifo + 0x10) * 0x30);
+    };
+    Keyboard view;
+    auto visible = [&] { return ipc->Keyboard().Snapshot(view); };
+    auto push = [&](uint32_t app, Buffer b) { call(app, 103, nullptr, 0, storage(b)); };
+    constexpr uint32_t cross = 0x4000, circle = 0x2000, square = 0x8000, done = 0x200, shift = 0x100;
+    uint32_t app = full(true, true, true);
+    KB_CHECK(visible() && view.maximum == 12 && view.minimum == 2 && view.hint == u"Name" && view.text == u"Ñu");
+    key(cross);
+    key(square);
+    key(done);
+    KB_CHECK(visible() && view.text == u"Ñ" && pop(app, 104).empty());
+    key(circle);
+    key(done);
+    auto check = pop(app, 104);
+    KB_CHECK(check.size() >= 12 && ReadU64(check.data()) == 4 && !std::memcmp(check.data() + 8, "Ñq", 4));
+    Buffer verdict(0x7d8);
+    verdict[0] = 1;
+    std::memcpy(verdict.data() + 4, "Try again", 9);
+    push(app, verdict);
+    KB_CHECK(visible() && view.prompt == Keyboard::Prompt::Error && view.message == u"Try again");
+    hold(0);
+    key(circle);
+    key(done);
+    KB_CHECK(!pop(app, 104).empty());
+    verdict[0] = 2;
+    std::memcpy(verdict.data() + 4, "Use this?", 9);
+    push(app, verdict);
+    KB_CHECK(visible() && view.prompt == Keyboard::Prompt::Confirm && view.message == u"Use this?");
+    KB_CHECK(!call(app, 1) && pop(app, 101).empty() && result() == 0x480);
+    hold(0);
+    key(cross);
+    KB_CHECK(visible() && view.text == u"Ñq" && view.prompt == Keyboard::Prompt::Editing);
+    key(done);
+    KB_CHECK(!pop(app, 104).empty());
+    push(app, verdict);
+    hold(0);
+    key(circle);
+    auto out = pop(app, 101);
+    KB_CHECK(out.size() == 0x7d8 && !ReadU32(out.data()) && !std::memcmp(out.data() + 4, "Ñq", 4));
+    KB_CHECK(pop(app, 101).empty() && result() == 0x480 && !visible());
+    for (const auto exit_cmd : {20u, 25u}) {
+        app = full(true, true);
+        key(done);
+        KB_CHECK(!pop(app, 104).empty());
+        call(app, 30);
+        KB_CHECK(!call(app, 1));
+        call(app, exit_cmd);
+        call(app, exit_cmd);
+        push(app, Buffer(0x7d8));
+        out = pop(app, 101);
+        KB_CHECK(out.size() == 0x7d8 && ReadU32(out.data()) == 1 && ReadU32(out.data() + 4) == 0);
+        KB_CHECK(pop(app, 101).empty() && !visible());
+    }
+    app = full(false, false);
+    key(done);
+    out = pop(app, 101);
+    KB_CHECK(out.size() == 0x7d8 && !ReadU32(out.data()) && !std::memcmp(out.data() + 4, u"Ñu", 6));
+    app = full(true, false);
+    key(cross);
+    out = pop(app, 101);
+    KB_CHECK(out.size() == 0x7d8 && ReadU32(out.data()) == 1);
+    app = full(true, true);
+    key(done);
+    KB_CHECK(!pop(app, 104).empty());
+    push(app, Buffer(0x7d8));
+    KB_CHECK(call(app, 1) && pop(app, 101).size() == 0x7d8);
+    // Match gameplay A and B after swapping the face buttons, including
+    // confirmation and input suppression until the selecting button is up.
+    ipc->SetUiRuntimeConfig(ui::PadMap::Default(false), 10, 0, nullptr);
+    app = full(true, true);
+    KB_CHECK(visible() && view.Source(Keyboard::Shortcut::Select) == 0 &&
+             view.Source(Keyboard::Shortcut::Back) == 1);
+    key(cross);
+    KB_CHECK(visible() && view.text == u"Ñuq");
+    key(done);
+    KB_CHECK(!pop(app, 104).empty());
+    push(app, verdict);
+    hold(0);
+    key(circle);
+    KB_CHECK(visible() && view.prompt == Keyboard::Prompt::Editing && view.text == u"Ñuq");
+    key(done);
+    KB_CHECK(!pop(app, 104).empty());
+    push(app, verdict);
+    hold(0);
+    hold(cross);
+    KB_CHECK(!visible() && guest_buttons() == 0);
+    hold(cross);
+    KB_CHECK(guest_buttons() == 0);
+    hold(0);
+    hold(cross);
+    KB_CHECK(guest_buttons() == 1);
+    hold(0);
+    out = pop(app, 101);
+    KB_CHECK(out.size() == 0x7d8 && !ReadU32(out.data()) && !std::memcmp(out.data() + 4, "Ñuq", 5));
+    // Both actions moved off their original buttons. Cancel must stay
+    // captured until release, just like confirmation.
+    ui::PadMap custom;
+    custom.Assign(2, 1); // Square selects.
+    custom.Assign(3, 0); // Triangle cancels.
+    constexpr uint32_t triangle = 0x1000;
+    ipc->SetUiRuntimeConfig(custom, 10, 0, nullptr);
+    app = full(true, false);
+    key(square);
+    KB_CHECK(visible() && view.text == u"Ñuq");
+    hold(triangle);
+    KB_CHECK(!visible() && guest_buttons() == 0);
+    hold(triangle);
+    KB_CHECK(guest_buttons() == 0);
+    hold(0);
+    hold(triangle);
+    KB_CHECK(guest_buttons() == 2);
+    hold(0);
+    out = pop(app, 101);
+    KB_CHECK(out.size() == 0x7d8 && ReadU32(out.data()) == 1);
+    ipc->SetUiRuntimeConfig({}, 10, 0, nullptr);
+    for (const bool modern : {false, true}) {
+        app = start(modern ? 3 : 1, Buffer(8));
+        call(app, 106);
+        const auto event = ReadCopyHandle(tls);
+        KB_CHECK(event && !signaled(event) && !visible() && !call(app, 1));
+        if (modern) {
+            push(app, {13, 0, 0, 0, 1});
+            push(app, {14, 0, 0, 0, 1});
+        }
+        const size_t len = modern ? 0x4e8 : 0x4a0;
+        const size_t appear = 4 + (modern ? 0x18 : 0x20);
+        Buffer calc(4 + len);
+        put(calc, 0, 10);
+        put(calc, 8, len);
+        put(calc, 12, 1 | 4 | 0x20);
+        put(calc, appear + 0x20, 2);
+        calc[4 + (modern ? 0x484 : 0x45c)] = modern;
+        push(app, Buffer(calc.begin(), calc.end() - 1));
+        KB_CHECK(!visible());
+        push(app, calc);
+        KB_CHECK(visible() && view.maximum == 2 && signaled(event));
+        while (!pop(app, 104).empty()) {}
+        KB_CHECK(!signaled(event));
+        hold(0);
+        key(shift);
+        key(shift);
+        hold(circle);
+        KB_CHECK(guest_buttons() == 0 && visible() && view.text == u"Q" && view.shift == Keyboard::Shift::Locked);
+        hold(0);
+        key(circle);
+        key(circle);
+        KB_CHECK(visible() && view.text == u"QQ" && signaled(event));
+        const size_t end = 8 + (modern ? 0x7d4 : 0x3ec);
+        for (unsigned n = 1; n <= 2; ++n) {
+            out = pop(app, 104);
+            KB_CHECK(out.size() == end + 16 + modern && ReadU32(out.data()) == 3);
+            KB_CHECK(ReadU32(out.data() + 4) == (modern ? 15 : 2) && ReadU32(out.data() + end) == n);
+            KB_CHECK(ReadU32(out.data() + end + 12) == n && signaled(event) == (n == 1));
+        }
+        KB_CHECK(pop(app, 104).empty());
+        hold(0, 0);
+        hold(0);
+        out = pop(app, 104);
+        KB_CHECK(out.size() == end + 8 + modern && ReadU32(out.data() + 4) == (modern ? 16 : 3));
+        KB_CHECK(ReadU32(out.data() + end + 4) == 1);
+        key(square);
+        KB_CHECK(pop(app, 104).size() == end + 16 + modern);
+        hold(done);
+        KB_CHECK(!visible() && guest_buttons() == 0 && !call(app, 1));
+        hold(done);
+        KB_CHECK(guest_buttons() == 0);
+        hold(0);
+        hold(circle);
+        KB_CHECK(guest_buttons() == 1);
+        hold(0);
+        out = pop(app, 104);
+        KB_CHECK(out.size() == end + 4 && ReadU32(out.data() + 4) == (modern ? 9 : 5));
+        KB_CHECK(ReadU32(out.data() + end) == 1 && out[8] == 'Q');
+        while (!pop(app, 104).empty()) {}
+        put(calc, 12, 4);
+        put(calc, appear + 0x20, 24);
+        push(app, calc);
+        KB_CHECK(visible() && view.maximum == 24);
+        while (!pop(app, 104).empty()) {}
+        hold(0);
+        key(cross);
+        out = pop(app, 104);
+        KB_CHECK(out.size() == 8 && ReadU32(out.data() + 4) == 6 && !visible() && !call(app, 1));
+        push(app, {4, 0, 0, 0});
+        KB_CHECK(call(app, 1) && pop(app, 101).empty() && !signaled(event));
+    }
+    ipc->Shutdown();
+    mariachii_host_reset_mock_pads();
+    std::puts("PASS: keyboard full-screen, validation, cancellation, live UTF-8/UTF-16 and HID isolation");
+    return 0;
+#undef KB_CHECK
 }

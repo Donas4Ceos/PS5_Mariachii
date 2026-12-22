@@ -3,7 +3,7 @@
 // it has stayed the same in (a HUD, a score, a frame around the picture). Run once for each pair of new frames. The count
 // is kept in an image between pairs; nn_motion.comp does not move such a pixel and does not take motion from one.
 //
-// Copyright (C) 2026 Mihawk
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-or-later
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D frame0;

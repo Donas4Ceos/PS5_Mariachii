@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: MIT
 //
 // MariachiiBench.nro — 100% Open-Source Switch 2 1080p60 3D + Compute + DualSense + Audio Benchmark

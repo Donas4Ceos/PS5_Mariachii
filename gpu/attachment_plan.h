@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "gpu/arena_allocator.h"
@@ -36,6 +39,13 @@ public:
         if (clamped > wanted_[slot]) wanted_[slot] = static_cast<uint8_t>(clamped);
     }
 
+    template<class Match>
+    bool Contains(Match match) const {
+        for (uint32_t i = 0; i < count_; ++i)
+            if (match(order_[i], wanted_[order_[i]])) return true;
+        return false;
+    }
+
     template<class Area, class Allocate>
     void Apply(Area area, Allocate allocate) {
         std::sort(order_, order_ + count_, [&](uint16_t a, uint16_t b) {
@@ -54,6 +64,38 @@ private:
     uint8_t wanted_[Slots]{};
     uint16_t order_[Slots];
     uint32_t count_ = 0;
+};
+
+struct AttachmentPlacement {
+    // Keep whole empty arenas releasable. Prefer the tightest aligned hole
+    // among partially occupied arenas, breaking ties toward fuller arenas.
+    int arena = -1;
+    uint64_t offset = 0;
+    uint64_t slack = UINT64_MAX;
+    uint64_t free = UINT64_MAX;
+    bool empty = true;
+
+    void Consider(int index, const FreeListAllocator& pool, uint64_t bytes, uint64_t alignment, bool high) {
+        const bool unused = !pool.UsedBytes();
+        if (!empty && unused) return;
+        uint64_t pos = 0, waste = 0;
+        if (!pool.BestHole(bytes, alignment, high, pos, waste)) return;
+        if ((empty && !unused) || waste < slack || (waste == slack && pool.FreeBytes() < free)) {
+            *this = {index, pos, waste, pool.FreeBytes(), unused};
+        }
+    }
+
+    static constexpr uint64_t Growth(uint64_t request, uint64_t arena_bytes, uint64_t available,
+                                     uint64_t largest) {
+        const uint64_t usual = request <= arena_bytes / 2 ? arena_bytes / 2 : arena_bytes;
+        if (available >= (2048ull << 20) && largest >= usual) return usual;
+        // Keep small allocations pooled. When fragmented, avoid buying an
+        // extra 64-128 MiB solely for the tail of a single large attachment.
+        constexpr uint64_t quantum = 2ull << 20;
+        const auto rounded = (request + quantum - 1) & ~(quantum - 1);
+        const uint64_t floor = available < (768ull << 20) ? 16ull << 20 : 32ull << 20;
+        return std::min(usual, std::max(floor, rounded));
+    }
 };
 
 // The top of each boot arena normally holds one large atlas. Lend unbound

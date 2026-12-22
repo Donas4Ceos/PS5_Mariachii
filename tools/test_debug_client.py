@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
 """Offline debug transport, private publication and stick-only route checks."""
 
 import contextlib
@@ -110,6 +112,20 @@ class Downloads(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "no matching"):
             self.fetch(b"STREAM\nERR no matching render target\n", cmd="capture_mframe 0 41")
         self.assertEqual(self.path.read_bytes(), b"frame")
+
+    def test_mseq_capture_cli(self):
+        reply = Reply(b"STREAM\nBIN 8\nMSEQ01\x00\x00BIN 4\nbodyEND\n")
+        argv = ["client", "capture_mseq", "--frames", "6", "--trigger-pass-delta", "--out", str(self.path)]
+        with patch.object(client.socket, "create_connection", return_value=reply), \
+                patch.object(client.sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
+            client.main()
+        self.assertEqual(reply.sent, b"capture_mseq 6 1\n")
+        self.assertEqual(self.path.read_bytes(), b"MSEQ01\x00\x00body")
+        with self.assertRaisesRegex(ValueError, "download"):
+            client.send_cmd("offline", 1, "capture_mseq 4 0")
+        with self.assertRaisesRegex(RuntimeError, "no pass count transition"):
+            self.fetch(b"STREAM\nERR no pass count transition within 12 seconds\n", cmd="capture_mseq 4 1")
+        self.assertEqual(self.path.read_bytes(), b"MSEQ01\x00\x00body")
 
     def test_partial_error_and_bad_chunk_keep_previous(self):
         for wire in (b"", b"BIN 20\nshort", b"BIN 21474836481\n", b"STREAM\nEND\n",

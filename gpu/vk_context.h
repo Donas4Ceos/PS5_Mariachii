@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #define VK_NO_PROTOTYPES
@@ -21,6 +24,10 @@ namespace mariachii::gpu {
 // - VK_EXT_external_memory_host (zero-copy direct-memory import)
 struct VkContext {
     VkInstance instance = VK_NULL_HANDLE;
+#if !defined(MARIACHII_PUBLIC_BUILD) && !defined(MARIACHII_HOST_BUILD)
+    VkDebugReportCallbackEXT debug_report_callback = VK_NULL_HANDLE;
+    PFN_vkDestroyDebugReportCallbackEXT DestroyDebugReportCallbackEXT = nullptr;
+#endif
     VkPhysicalDevice physical_device = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
     VkQueue graphics_queue = VK_NULL_HANDLE;
@@ -39,6 +46,7 @@ struct VkContext {
     bool has_anisotropy = false;
     bool has_sparse_buffer = false;
     bool has_sparse_image_2d = false;
+    bool has_sparse_image_3d = false;
     bool has_sparse_aliased = false;
     bool has_subgroup_size_control = false;
     bool has_compute_full_subgroups = false;
@@ -46,11 +54,14 @@ struct VkContext {
     bool has_cooperative_hmma_16x16x16 = false;
     bool has_maximal_reconvergence = false;
     bool has_occlusion_query_precise = false;
+    bool has_tessellation_shader = false;
+    uint32_t max_tessellation_patch_size = 32u;
     uint32_t subgroup_size_stages = 0;
     bool swapchain_can_transfer_dst = false;
     float max_anisotropy = 1.0f;
     float max_lod_bias = 15.0f;
     uint32_t max_image_dim_2d = 4096u;
+    uint32_t max_image_dim_3d = 2048u;
 
     // Zero-copy PS5 WSI (VK_KHR_display + VK_KHR_swapchain)
     VkSurfaceKHR surface = VK_NULL_HANDLE;
@@ -70,6 +81,7 @@ struct VkContext {
     // Device function pointers (direct RADV ICD dispatch, zero loader overhead)
     PFN_vkDestroyInstance DestroyInstance = nullptr;
     PFN_vkDestroySurfaceKHR DestroySurfaceKHR = nullptr;
+    PFN_vkGetPhysicalDeviceSparseImageFormatProperties GetPhysicalDeviceSparseImageFormatProperties = nullptr;
     PFN_vkDestroyDevice DestroyDevice = nullptr;
     PFN_vkDeviceWaitIdle DeviceWaitIdle = nullptr;
     PFN_vkCreateSwapchainKHR CreateSwapchainKHR = nullptr;
@@ -92,25 +104,26 @@ struct VkContext {
     PFN_vkQueueBindSparse QueueBindSparse = nullptr;
     PFN_vkCreateImageView CreateImageView = nullptr;
     PFN_vkDestroyImageView DestroyImageView = nullptr;
+    PFN_vkAllocateMemory driver_allocate = nullptr;
+    VkResult AllocateMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*,
+                            VkDeviceMemory*, bool extra_capacity = false);
 #ifdef MARIACHII_HOST_BUILD
     // When enabled, each live desktop Vulkan allocation also owns a simulated DM extent.
     bool shared_dm = false;
-    PFN_vkAllocateMemory driver_allocate = nullptr;
     PFN_vkFreeMemory driver_free = nullptr;
     using DmExtent = platform::MemoryAccount::HostDmExtent;
     std::mutex dm_mutex;
     std::unordered_map<VkDeviceMemory, DmExtent> dm_extents;
     size_t dm_live = 0, dm_peak = 0;
-    VkResult AllocateMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory*);
     void FreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*);
 #else
-    PFN_vkAllocateMemory AllocateMemory = nullptr;
     PFN_vkFreeMemory FreeMemory = nullptr;
 #endif
     PFN_vkBindBufferMemory BindBufferMemory = nullptr;
     PFN_vkMapMemory MapMemory = nullptr;
     PFN_vkUnmapMemory UnmapMemory = nullptr;
     PFN_vkFlushMappedMemoryRanges FlushMappedMemoryRanges = nullptr;
+    PFN_vkInvalidateMappedMemoryRanges InvalidateMappedMemoryRanges = nullptr;
     PFN_vkCreateShaderModule CreateShaderModule = nullptr;
     PFN_vkDestroyShaderModule DestroyShaderModule = nullptr;
     PFN_vkCreateDescriptorSetLayout CreateDescriptorSetLayout = nullptr;
@@ -207,6 +220,8 @@ struct VkContext {
     PFN_vkCmdDraw CmdDraw = nullptr;
     PFN_vkCmdDrawIndirect CmdDrawIndirect = nullptr;
     PFN_vkCmdDrawIndexedIndirect CmdDrawIndexedIndirect = nullptr;
+    PFN_vkCmdDrawIndirectCount CmdDrawIndirectCount = nullptr;
+    PFN_vkCmdDrawIndexedIndirectCount CmdDrawIndexedIndirectCount = nullptr;
     PFN_vkCmdBindVertexBuffers CmdBindVertexBuffers = nullptr;
     PFN_vkCmdBindIndexBuffer CmdBindIndexBuffer = nullptr;
     PFN_vkCmdDrawIndexed CmdDrawIndexed = nullptr;
@@ -262,6 +277,9 @@ struct VkContext {
     void WaitFence(VkFence fence) const { WaitSubmitted(WaitForFences, device, fence); }
     void ResetFence(VkFence fence) const;
     void WaitDevice() const;
+    // The caller owns an idle pool for this slot. Never reset a pending pool.
+    [[nodiscard]] VkResult TryBeginOneShot(VkCommandPool pool, VkCommandBuffer cb) const;
+    void BeginOneShot(VkCommandPool pool, VkCommandBuffer cb) const;
     [[noreturn]] static void StopOnGpuError(const char* operation, VkResult error);
 
     pthread_mutex_t queue_mtx = PTHREAD_MUTEX_INITIALIZER;

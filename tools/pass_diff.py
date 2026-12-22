@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
 """Pass-by-pass comparison of a live Mariachii frame against a Lichii EDEN_NX2_FRAME_DUMP.
 
   pull REMOTE_DIR REF_DIR [--kinds pass,buffer] [--keys raw,png]   fetch a Lichii dump from the console (FTP, no NLST)

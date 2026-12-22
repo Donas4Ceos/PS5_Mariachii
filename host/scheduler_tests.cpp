@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: MIT
 #include "kernel/deadline_sched.h"
 #include "kernel/guest_trace.h"
@@ -145,9 +146,13 @@ void TestAffinityTopology() {
     CHECK(GuestDispatchMask(4, 2, 0x55d, 0) == 0x10);
     CHECK(GuestDispatchMask(4, 2, 0x55d, 5) == 0x10);
     CHECK(GuestDispatchMask(6, 2, 0x55d, 1) == 0x1c);
-    CHECK(GuestDispatchMask(1, 0, 0xfdd, 1) == 1);
+    CHECK(GuestDispatchMask(1, 0, 0xfdd, 1) == 0x3);
+    CHECK(GuestDispatchMask(1, 0, 0xfdd, 0) == 0x1);
     CHECK(GuestDispatchMask(4, 2, 0xfdd, 1) == 0x12);
     CHECK(GuestDispatchMask(0x38, 4, 0xfdd, 1) == 0xfc0);
+    for (uint32_t core = 0; core < 6; ++core) {
+        CHECK(__builtin_popcountll(GuestDispatchMask(1ull << core, core, 0xfdd, 1)) >= 2);
+    }
     for (uint64_t lanes = 0; lanes <= kAllCpusMask; ++lanes) {
         for (uint32_t core = 0; core < 6; ++core) {
             const uint64_t mask = GuestDispatchMask(1ull << core, core, lanes, 1);

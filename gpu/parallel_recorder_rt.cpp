@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "gpu/parallel_recorder_internal.h"
 #include "gpu/attachment.hpp"
 #include "gpu/attachment_plan.h"
+#include "gpu/depth_reservation.h"
 #include "gpu/tegra_swizzle.h"
 #include "platform/memory_account.h"
 #include "platform/ps5/log.h"
@@ -338,7 +342,14 @@ bool ParallelRecorder::CaptureImageHistory(ImageHistorySink sink, void* user) {
         h.z_block_depth = vl.z_block_depth;
         h.face_bytes = vl.face_bytes;
         h.layer_used_mask = vl.layer_used_mask;
-        h.mip_written_mask = vl.mip_written_mask;
+        const uint32_t mip_cap = (vl.mip_levels < 8u) ? vl.mip_levels : 8u;
+        const uint32_t mip_valid_mask = (mip_cap < 32u) ? ((1u << mip_cap) - 1u) : UINT32_MAX;
+        uint32_t agg_mip_mask = vl.mip_written_mask;
+        const uint32_t nl = (vl.array_layers < VolSlot::kMaxVolLayerMasks) ? vl.array_layers : VolSlot::kMaxVolLayerMasks;
+        for (uint32_t l = 0u; l < nl; ++l) {
+            agg_mip_mask |= vl.ever_layer_mip_written_mask[l];
+        }
+        h.mip_written_mask = static_cast<uint8_t>(agg_mip_mask & mip_valid_mask);
         h.last_used_frame = vl.last_used_frame;
         if ((vl.tex_type == 5u || vl.tex_type == 1u || vl.tex_type == 7u) && vl.mip_levels > 1u) {
             std::memcpy(h.mip_offsets, vl.cube_offsets, sizeof(h.mip_offsets));
@@ -401,6 +412,11 @@ bool ParallelRecorder::RestoreImageHistory(const std::vector<ImageHistoryRecord>
         vl.face_bytes = h.face_bytes;
         vl.layer_used_mask = static_cast<uint16_t>(h.layer_used_mask);
         vl.mip_written_mask = static_cast<uint8_t>(h.mip_written_mask);
+        vl.ClearEverMipWritten();
+        const uint32_t nl = (vl.array_layers < VolSlot::kMaxVolLayerMasks) ? vl.array_layers : VolSlot::kMaxVolLayerMasks;
+        for (uint32_t l = 0u; l < nl; ++l) {
+            vl.ever_layer_mip_written_mask[l] = vl.mip_written_mask;
+        }
         vl.last_used_frame = h.last_used_frame;
         if ((vl.tex_type == 5u || vl.tex_type == 1u || vl.tex_type == 7u) && vl.mip_levels > 1u &&
             h.mip_offsets[1] != 0u) {
@@ -639,7 +655,9 @@ void ParallelRecorder::RetireRtSlot(uint32_t s, uint64_t retire_frame) {
     if (s >= kAllocatedRtSlots) return;
     auto& sl = rt_pool_[s];
     if (sl.view || sl.image || sl.mem) {
-        if (++rt_struct_epoch_ == 0ull) rt_struct_epoch_ = 1ull;
+        if (s >= 1u && s < kMaxRtSlots - 11u && sl.rt_va != 0ull) {
+            if (++rt_struct_epoch_ == 0ull) rt_struct_epoch_ = 1ull;
+        }
         RetiredRtImg rr{};
         rr.view = sl.view;
         rr.view_unorm = sl.view_unorm;
@@ -802,47 +820,38 @@ bool ParallelRecorder::AllocRtMemory(uint64_t size, uint64_t align, uint32_t mem
             }
             return false;
         };
+        // Fill permanent pools first so small long-lived images do not
+        // pin the last allocation in an otherwise empty overflow arena.
         if (jumbo_rt) {
-            if (try_arena_top(1u)) return true;
-            if (try_arena_top(0u)) return true;
-            for (uint32_t a = 2u; a < rt_arena_count_; ++a) {
-                if (try_arena_top(a)) return true;
+            if (try_arena_top(1u) || try_arena_top(0u)) return true;
+        } else {
+            if (large_rt) {
+                for (uint32_t a = 0; a < 2u && a < rt_arena_count_; ++a) {
+                    if (small_ceil_for(a) == rt_arenas_[a].alloc.TotalSize() && try_arena_top(a)) return true;
+                }
             }
-            return false;
-        }
-        if (large_rt) {
-            // Prefer permanent boot arenas [0..1] first so overflow arenas [2..N-1] drain back
-            // to zero after scene transitions and return contiguous blocks to Direct Memory.
-            for (uint32_t a = 0u; a <= 1u && a < rt_arena_count_; ++a) {
-                const uint64_t arena_tot = rt_arenas_[a].alloc.TotalSize();
-                if (arena_tot == 0ull || small_ceil_for(a) < arena_tot) continue;
-                if (try_arena_top(a)) return true;
-            }
-            for (uint32_t a = 0u; a <= 1u && a < rt_arena_count_; ++a) {
+            for (uint32_t a = 0; a < 2u && a < rt_arena_count_; ++a) {
                 if (try_arena_below(a, small_ceil_for(a))) return true;
             }
-            for (uint32_t a = 2u; a < rt_arena_count_; ++a) {
-                if (try_arena_top(a)) return true;
-            }
-            for (uint32_t a = 2u; a < rt_arena_count_; ++a) {
-                if (try_arena_below(a, small_ceil_for(a))) return true;
-            }
-            return false;
+            if (eff_size <= (4ull << 20) && lend_reserve(1)) return true;
         }
-        // Keep compact/small (<= 4 MiB) RTs strictly in permanent boot arenas [0..1] first
-        // so un-evictable <= 256x256 LUTs/GI maps never pin overflow arenas [2..N-1].
-        const bool prefer_boot_only = (eff_size <= 4ull * 1024 * 1024);
-        const uint32_t pass1_end = prefer_boot_only ? std::min<uint32_t>(2u, rt_arena_count_) : rt_arena_count_;
-        for (uint32_t a = 0; a < pass1_end; ++a) {
-            if (try_arena_below(a, small_ceil_for(a))) return true;
+        AttachmentPlacement choice;
+        for (uint32_t a = 2; a < rt_arena_count_; ++a) {
+            const auto& ar = rt_arenas_[a];
+            if (ar.mem && ar.mem_type == mem_type)
+                choice.Consider(static_cast<int>(a), ar.alloc, eff_size, eff_align, large_rt);
         }
-        if (prefer_boot_only) {
-            if (lend_reserve(1)) return true;
-            for (uint32_t a = 2u; a < rt_arena_count_; ++a) {
-                if (try_arena_below(a, small_ceil_for(a))) return true;
-            }
-        }
-        return false;
+        if (choice.arena < 0) return false;
+        auto& ar = rt_arenas_[choice.arena];
+        if (!ar.alloc.ReserveAt(choice.offset, eff_size)) return false;
+        ar.empty_since_frame = 0;
+        if (jumbo_rt) ++ar.large_count;
+        *out_mem = ar.mem;
+        *out_arena_id = choice.arena;
+        *out_arena_off = choice.offset;
+        *out_arena_sz = eff_size;
+        SyncRtArenaMemoryAccount();
+        return true;
     };
 
     if (try_existing()) return true;
@@ -906,7 +915,8 @@ bool ParallelRecorder::AllocRtMemory(uint64_t size, uint64_t align, uint32_t mem
         ai.allocationSize = chunk_bytes;
         ai.memoryTypeIndex = mem_type;
         VkDeviceMemory mem = VK_NULL_HANDLE;
-        if (ctx_->AllocateMemory(ctx_->device, &ai, nullptr, &mem) != VK_SUCCESS || mem == VK_NULL_HANDLE) {
+        const bool extra = rt_arena_count_ >= 2u && chunk_bytes > eff_size;
+        if (ctx_->AllocateMemory(ctx_->device, &ai, nullptr, &mem, extra) != VK_SUCCESS || mem == VK_NULL_HANDLE) {
             return false;
         }
         const uint32_t idx = (reuse_idx != UINT32_MAX) ? reuse_idx : rt_arena_count_++;
@@ -931,7 +941,7 @@ bool ParallelRecorder::AllocRtMemory(uint64_t size, uint64_t align, uint32_t mem
 #ifndef MARIACHII_HOST_BUILD
     // Pre-reserve 2x 128 MiB = 256 MiB contiguous Direct Memory at boot while DM is unfragmented
     // (matching FreeRtMemory's 2-arena permanent baseline). Overflow arenas [2..9] allocate on
-    // demand in 64/128 MiB chunks (good 16-24 MiB RT bin-packing) up to kSoftRtArenaBytes (576 MiB)
+    // demand in pressure-sized chunks up to kSoftRtArenaBytes (576 MiB)
     // before forcing stale-slot reuse, and return cleanly to Direct Memory once idle.
     if (rt_arena_count_ == 0) {
         (void)add_chunk(kRtArenaBytes);
@@ -943,12 +953,18 @@ bool ParallelRecorder::AllocRtMemory(uint64_t size, uint64_t align, uint32_t mem
         tex_cache_.ReleaseEmptySlabs(false, 16u);
     }
 #endif
-    const uint64_t overflow_sz = (eff_size <= kRtArenaBytes / 2u) ? (kRtArenaBytes / 2u) : kRtArenaBytes;
-    if (cur_rt_arena_bytes() + overflow_sz <= kSoftRtArenaBytes) {
-        if ((add_chunk(overflow_sz) || (overflow_sz != kRtArenaBytes && add_chunk(kRtArenaBytes)) ||
-             (overflow_sz == kRtArenaBytes && add_chunk(kRtArenaBytes / 2u))) &&
-            try_existing()) return true;
-    }
+    uint64_t available = UINT64_MAX, largest = UINT64_MAX;
+    (void)platform::GetCachedDmStats(&available, &largest);
+    const uint64_t overflow_sz = AttachmentPlacement::Growth(eff_size, kRtArenaBytes, available, largest);
+    auto grow = [&](uint64_t budget) {
+        const uint64_t live = cur_rt_arena_bytes();
+        if (live >= budget || eff_size > budget - live) return false;
+        if (overflow_sz <= budget - live && add_chunk(overflow_sz)) return try_existing();
+        // A smaller request can succeed even if the driver cannot assemble
+        // a whole arena. Never round the image requirements down.
+        return overflow_sz != eff_size && add_chunk(eff_size) && try_existing();
+    };
+    if (grow(kSoftRtArenaBytes)) return true;
 
     if (lend_reserve(0)) return true;
 
@@ -958,11 +974,8 @@ bool ParallelRecorder::AllocRtMemory(uint64_t size, uint64_t align, uint32_t mem
         ReapQuiescentRtArenaImages(cf);
         if (try_existing()) return true;
     }
-    // Hard OOM guard: if the single active frame genuinely exceeds kSoftRtArenaBytes, allow overflow
-    // up to kMaxRtArenas so no heavy title can ever fail allocation.
-    if ((add_chunk(overflow_sz) || (overflow_sz != kRtArenaBytes && add_chunk(kRtArenaBytes)) ||
-         (overflow_sz == kRtArenaBytes && add_chunk(kRtArenaBytes / 2u))) &&
-        try_existing()) return true;
+    // Extra slots allow smaller arenas, never a larger total backing budget.
+    if (grow(16u * kRtArenaBytes)) return true;
     if (jumbo_rt) {
         // Evict any quiescent RTs/depths that previously spilled into Arena[0..1]'s top 84 MiB
         // jumbo reserve (including stale <=256x256 slots >0.4s old) so 4096x4096 shadow atlases never OOM.
@@ -1033,7 +1046,9 @@ bool ParallelRecorder::EnsureRtSlotSize(uint32_t s, uint32_t w, uint32_t h, VkFo
             return true;
         }
     }
-    if (++rt_struct_epoch_ == 0ull) rt_struct_epoch_ = 1ull;
+    if (s >= 1u && s < kMaxRtSlots - 11u) {
+        if (++rt_struct_epoch_ == 0ull) rt_struct_epoch_ = 1ull;
+    }
     if (sl.image != VK_NULL_HANDLE || sl.mem != VK_NULL_HANDLE) {
         // Defer destruction by 4 frames instead of stalling the whole GPU via DeviceWaitIdle!
         RetiredRtImg rr{};
@@ -1304,6 +1319,7 @@ bool ParallelRecorder::EnsureRtSlotSize(uint32_t s, uint32_t w, uint32_t h, VkFo
                 ctx_->DestroyImage(ctx_->device, sl.image, nullptr);
                 sl.image = VK_NULL_HANDLE;
                 sl.rt_va = 0;
+                sl.rt_cpu_va = 0;
                 return false;
             }
         }
@@ -1315,6 +1331,7 @@ bool ParallelRecorder::EnsureRtSlotSize(uint32_t s, uint32_t w, uint32_t h, VkFo
         sl.arena_id = -1; sl.arena_off = 0; sl.arena_sz = 0;
         sl.image = VK_NULL_HANDLE;
         sl.rt_va = 0;
+        sl.rt_cpu_va = 0;
         return false;
     }
     VkImageViewUsageCreateInfo srgb_view_usage{};
@@ -1336,6 +1353,7 @@ bool ParallelRecorder::EnsureRtSlotSize(uint32_t s, uint32_t w, uint32_t h, VkFo
         sl.arena_id = -1; sl.arena_off = 0; sl.arena_sz = 0;
         sl.image = VK_NULL_HANDLE;
         sl.rt_va = 0;
+        sl.rt_cpu_va = 0;
         return false;
     }
     if (want_srgb) {
@@ -1579,7 +1597,8 @@ VkFormat ParallelRecorder::ResolvePassDepthFormat(const PassBatch& pass) const {
     return VK_FORMAT_D32_SFLOAT_S8_UINT;
 }
 
-bool ParallelRecorder::EnsureDepthSlot(uint32_t s, uint32_t w, uint32_t h, uint32_t layers, VkFormat vk_fmt) {
+bool ParallelRecorder::EnsureDepthSlot(uint32_t s, uint32_t w, uint32_t h, uint32_t layers,
+                                       VkFormat vk_fmt, DepthReservation* reservation) {
     if (s >= kMaxDepthSlots) return false;
     if (w < 16u) w = kDefaultRtDimW;
     if (h < 16u) h = kDefaultRtDimH;
@@ -1675,23 +1694,20 @@ bool ParallelRecorder::EnsureDepthSlot(uint32_t s, uint32_t w, uint32_t h, uint3
         }
     }
 
-    VkImageCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = eff_fmt;
-    ici.extent = {w, h, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = layers;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (ctx_->CreateImage(ctx_->device, &ici, nullptr, &dl.image) != VK_SUCCESS) return false;
+    const bool prepared = reservation &&
+        reservation->Take(dl.zeta_va, w, h, layers, eff_fmt, dl.image, dl.mem);
+    if (!prepared) {
+        const auto info = DepthReservation::Describe(w, h, layers, eff_fmt);
+        if (ctx_->CreateImage(ctx_->device, &info, nullptr, &dl.image) != VK_SUCCESS) return false;
+    }
     VkMemoryRequirements req{};
     ctx_->GetImageMemoryRequirements(ctx_->device, dl.image, &req);
     const uint32_t mt = ctx_->FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt == UINT32_MAX) {
+        if (prepared) {
+            ctx_->FreeMemory(ctx_->device, dl.mem, nullptr);
+            dl.mem = VK_NULL_HANDLE;
+        }
         ctx_->DestroyImage(ctx_->device, dl.image, nullptr);
         dl.image = VK_NULL_HANDLE;
         return false;
@@ -1711,7 +1727,9 @@ bool ParallelRecorder::EnsureDepthSlot(uint32_t s, uint32_t w, uint32_t h, uint3
         }
         return false;
     };
-    if (!try_alloc_dp_mem()) {
+    if (prepared) {
+        GlobalDedicatedMemAccount().AddDepth(dl.mem, req.size);
+    } else if (!try_alloc_dp_mem()) {
         const uint64_t cf = gpu_submit_seq_ + 1ull;
         auto reap_all_retired_rts = [&]() {
             if (!retired_rts_.empty()) {
@@ -2401,7 +2419,8 @@ ParallelRecorder::VolumeTarget ParallelRecorder::FindVolumeTarget(
 
 int ParallelRecorder::FindOrAllocVolSlot(uint64_t gpu_va, uint32_t w, uint32_t h,
                                          uint32_t depth, uint32_t tex_type, VkFormat fmt,
-                                         uint64_t stride, uint32_t req_mips) {
+                                         uint64_t stride, uint32_t req_mips,
+                                         uint32_t z_block_depth) {
     if (gpu_va < 0x100000ull || w == 0 || h == 0 || depth == 0) return -1;
     if (w > 4096u || h > 4096u || depth > 512u) return -1;
     const uint64_t cur_vf = gpu_submit_seq_ + 1ull;
@@ -2429,6 +2448,13 @@ int ParallelRecorder::FindOrAllocVolSlot(uint64_t gpu_va, uint32_t w, uint32_t h
             if (slot.tex_type != tex_type || slot.width != w || slot.height != h ||
                 (fmt != VK_FORMAT_UNDEFINED && slot.format != fmt) ||
                 (req_mips > 1u && slot.mip_levels < req_mips)) continue;
+        } else {
+            if (slot.tex_type != tex_type || slot.width != w || slot.height != h ||
+                (fmt != VK_FORMAT_UNDEFINED && slot.format != fmt)) continue;
+        }
+        if (tex_type == 2u && z_block_depth >= 1u &&
+            (slot.z_block_depth == 0u || slot.z_slab_stride == 0ull)) {
+            slot.z_block_depth = (z_block_depth > 16u) ? 16u : z_block_depth;
         }
         slot.last_used_frame = cur_vf;
         return static_cast<int>(s);
@@ -2450,11 +2476,12 @@ int ParallelRecorder::FindOrAllocVolSlot(uint64_t gpu_va, uint32_t w, uint32_t h
         RetireVolSlot(oldest_slot, cur_vf);
         s = oldest_slot;
     }
-    return CreateVolSlot(s, gpu_va, w, h, depth, tex_type, fmt, req_mips);
+    return CreateVolSlot(s, gpu_va, w, h, depth, tex_type, fmt, req_mips, z_block_depth);
 }
 
 int ParallelRecorder::CreateVolSlot(uint32_t s, uint64_t gpu_va, uint32_t w, uint32_t h,
-                                   uint32_t depth, uint32_t tex_type, VkFormat fmt, uint32_t req_mips) {
+                                   uint32_t depth, uint32_t tex_type, VkFormat fmt, uint32_t req_mips,
+                                   uint32_t z_block_depth) {
     auto& vs = vol_pool_[s];
     const bool is_3d = (tex_type == 2u);
     const bool is_cube = (tex_type == 3u) && (w == h);
@@ -2491,8 +2518,10 @@ int ParallelRecorder::CreateVolSlot(uint32_t s, uint64_t gpu_va, uint32_t w, uin
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.format = (fmt != VK_FORMAT_UNDEFINED) ? fmt : VK_FORMAT_R16G16B16A16_SFLOAT;
     const bool is_3d_rt_compat = is_3d && (depth <= 64u);
+    bool is_4bpp_mutable = !is_3d && Is32BitMutableColorFormat(ici.format);
     ici.flags = (is_cube_compat ? static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) : 0u) |
-                (is_3d_rt_compat ? static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) : 0u);
+                (is_3d_rt_compat ? static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) : 0u) |
+                (is_4bpp_mutable ? static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) : 0u);
     ici.imageType = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     ici.extent = {w, h, is_3d ? depth : 1u};
     ici.mipLevels = mip_levels;
@@ -2506,6 +2535,11 @@ int ParallelRecorder::CreateVolSlot(uint32_t s, uint64_t gpu_va, uint32_t w, uin
                 (allow_color_att ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) : 0u);
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkResult cir = ctx_->CreateImage(ctx_->device, &ici, nullptr, &vs.image);
+    if (cir != VK_SUCCESS && is_4bpp_mutable) {
+        ici.flags &= ~static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+        is_4bpp_mutable = false;
+        cir = ctx_->CreateImage(ctx_->device, &ici, nullptr, &vs.image);
+    }
     if (cir != VK_SUCCESS && is_3d_rt_compat) {
         ici.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
         cir = ctx_->CreateImage(ctx_->device, &ici, nullptr, &vs.image);
@@ -2556,7 +2590,11 @@ int ParallelRecorder::CreateVolSlot(uint32_t s, uint64_t gpu_va, uint32_t w, uin
         return -1;
     }
     vs.gpu_va = gpu_va;
+    vs.cpu_va = 0;
     vs.layer_stride = 0;
+    vs.z_block_depth = (is_3d && z_block_depth >= 1u)
+                           ? (z_block_depth > 16u ? 16u : z_block_depth)
+                           : 0u;
     vs.width = w;
     vs.height = h;
     vs.depth = depth;
@@ -2564,6 +2602,7 @@ int ParallelRecorder::CreateVolSlot(uint32_t s, uint64_t gpu_va, uint32_t w, uin
     vs.mip_levels = mip_levels;
     vs.tex_type = tex_type;
     vs.format = ici.format;
+    vs.is_4bpp_mutable = is_4bpp_mutable;
     vs.face_bytes = 0;
     if (is_cube || is_cube_arr || (is_2d_arr && mip_levels > 1u) || is_2d_mip) {
         TegraMipLevelInfo mi[16];
@@ -2574,6 +2613,8 @@ int ParallelRecorder::CreateVolSlot(uint32_t s, uint64_t gpu_va, uint32_t w, uin
     vs.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     vs.last_used_frame = gpu_submit_seq_ + 1ull;
     vs.layer_used_mask = 0;
+    vs.mip_written_mask = 0;
+    vs.ClearEverMipWritten();
     vs.tex = {};
     vs.tex.gpu_va = gpu_va; vs.tex.width = w; vs.tex.height = h;
     vs.tex.image = vs.image; vs.tex.memory = vs.mem; vs.tex.view = vs.view;
@@ -2669,9 +2710,9 @@ int ParallelRecorder::CreateVolSlot(uint32_t s, uint64_t gpu_va, uint32_t w, uin
         }
     }
     if (s >= vol_pool_active_) vol_pool_active_ = s + 1u;
-    platform::Log("gpu_rec: alloc compute volume slot=%u gpu=0x%llx %ux%ux%u(L=%u) mips=%u cube=%d type=%u vkfmt=%d",
+    platform::Log("gpu_rec: alloc compute volume slot=%u gpu=0x%llx %ux%ux%u(L=%u) mips=%u cube=%d mut4=%d type=%u vkfmt=%d",
                   s, static_cast<unsigned long long>(gpu_va), w, h, depth, arr_layers, mip_levels,
-                  is_cube_compat ? 1 : 0, tex_type, static_cast<int>(ici.format));
+                  is_cube_compat ? 1 : 0, is_4bpp_mutable ? 1 : 0, tex_type, static_cast<int>(ici.format));
     return static_cast<int>(s);
 }
 
@@ -2807,10 +2848,53 @@ const CachedTexture* ParallelRecorder::GetDepthSwizzledView(DepthSlot& d, bool w
     return &e.tex;
 }
 
+static uint32_t VolAliasFormatTag(VkFormat fmt) {
+    switch (fmt) {
+    case VK_FORMAT_R32_UINT: return 1u;
+    case VK_FORMAT_R32_SINT: return 2u;
+    case VK_FORMAT_R32_SFLOAT: return 3u;
+    case VK_FORMAT_R8G8B8A8_UNORM: return 4u;
+    case VK_FORMAT_R8G8B8A8_SNORM: return 5u;
+    case VK_FORMAT_R8G8B8A8_USCALED: return 6u;
+    case VK_FORMAT_R8G8B8A8_SSCALED: return 7u;
+    case VK_FORMAT_R8G8B8A8_UINT: return 8u;
+    case VK_FORMAT_R8G8B8A8_SINT: return 9u;
+    case VK_FORMAT_R8G8B8A8_SRGB: return 10u;
+    case VK_FORMAT_B8G8R8A8_UNORM: return 11u;
+    case VK_FORMAT_B8G8R8A8_SNORM: return 12u;
+    case VK_FORMAT_B8G8R8A8_USCALED: return 13u;
+    case VK_FORMAT_B8G8R8A8_SSCALED: return 14u;
+    case VK_FORMAT_B8G8R8A8_UINT: return 15u;
+    case VK_FORMAT_B8G8R8A8_SINT: return 16u;
+    case VK_FORMAT_B8G8R8A8_SRGB: return 17u;
+    case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return 18u;
+    case VK_FORMAT_A8B8G8R8_SNORM_PACK32: return 19u;
+    case VK_FORMAT_A8B8G8R8_USCALED_PACK32: return 20u;
+    case VK_FORMAT_A8B8G8R8_SSCALED_PACK32: return 21u;
+    case VK_FORMAT_A8B8G8R8_UINT_PACK32: return 22u;
+    case VK_FORMAT_A8B8G8R8_SINT_PACK32: return 23u;
+    case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return 24u;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return 25u;
+    case VK_FORMAT_A2R10G10B10_UINT_PACK32: return 26u;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return 27u;
+    case VK_FORMAT_A2B10G10R10_SNORM_PACK32: return 28u;
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32: return 29u;
+    case VK_FORMAT_A2B10G10R10_SINT_PACK32: return 30u;
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return 31u;
+    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: return 32u;
+    case VK_FORMAT_R16G16_UNORM: return 33u;
+    case VK_FORMAT_R16G16_SNORM: return 34u;
+    case VK_FORMAT_R16G16_UINT: return 35u;
+    case VK_FORMAT_R16G16_SINT: return 36u;
+    case VK_FORMAT_R16G16_SFLOAT: return 37u;
+    default: return 0u;
+    }
+}
+
 const CachedTexture* ParallelRecorder::GetVolSwizzledView(VolSlot& v, SurfaceViewVariant variant,
                                                           uint32_t sub_mip, bool mip_hi,
                                                           uint32_t swizzle_bits, uint32_t tic_fmt,
-                                                          bool allow_create) {
+                                                          bool allow_create, VkFormat alias_fmt) {
     if (v.image == VK_NULL_HANDLE) return nullptr;
     const bool is_3d = (v.tex_type == 2u);
     const bool is_cube = (v.tex_type == 3u);
@@ -2847,10 +2931,19 @@ const CachedTexture* ParallelRecorder::GetVolSwizzledView(VolSlot& v, SurfaceVie
         eff_var = SurfaceViewVariant::VolMip;
         eff_mip = sub_mip;
     }
-    const uint32_t norm = tegra::NormalizeTicSwizzleForFormat(swizzle_bits, v.format, false, tic_fmt);
-    if (tegra::IsDefaultTicSwizzle(norm, v.format, false)) return base_tex;
+    const bool use_alias = v.is_4bpp_mutable &&
+                           alias_fmt != VK_FORMAT_UNDEFINED &&
+                           alias_fmt != v.format &&
+                           Is32BitMutableColorFormat(v.format) &&
+                           Is32BitMutableColorFormat(alias_fmt);
+    const VkFormat view_fmt = use_alias ? alias_fmt : v.format;
+    const uint32_t norm = tegra::NormalizeTicSwizzleForFormat(swizzle_bits, view_fmt, false, tic_fmt);
+    if (!use_alias && tegra::IsDefaultTicSwizzle(norm, view_fmt, false)) return base_tex;
+    const uint32_t fmt_tag = use_alias ? VolAliasFormatTag(view_fmt) : 0u;
+    if (use_alias && fmt_tag == 0u) return base_tex;
     const uint32_t key = norm | (static_cast<uint32_t>(eff_var) << 12) |
-                         ((eff_mip & 0xFu) << 16) | (eff_hi ? (1u << 20) : 0u);
+                         ((eff_mip & 0xFu) << 15) | (eff_hi ? (1u << 19) : 0u) |
+                         ((fmt_tag & 0x3Fu) << 20);
     SwizzledViewTable* tbl = __atomic_load_n(&v.swiz_table, __ATOMIC_ACQUIRE);
     if (tbl != nullptr) {
         const uint32_t cnt = __atomic_load_n(&tbl->count, __ATOMIC_ACQUIRE);
@@ -2877,7 +2970,7 @@ const CachedTexture* ParallelRecorder::GetVolSwizzledView(VolSlot& v, SurfaceVie
     ivci.pNext = &usage_ci;
     ivci.image = v.image;
     ivci.viewType = view_type;
-    ivci.format = v.format;
+    ivci.format = view_fmt;
     ivci.components = tegra::MapTicSwizzle(norm);
     ivci.subresourceRange = sub_range;
     VkImageView view = VK_NULL_HANDLE;
@@ -2896,7 +2989,8 @@ const CachedTexture* ParallelRecorder::GetVolSwizzledView(VolSlot& v, SurfaceVie
 const CachedTexture* ParallelRecorder::ResolveRegistryMatchSwizzled(const SurfaceMatch& m, uint32_t swizzle_bits,
                                                                     uint32_t tic_fmt, uint32_t comp_type,
                                                                     uint64_t cur_frame, bool allow_create,
-                                                                    bool want_2d_array, uint32_t draw_pass) {
+                                                                    bool want_2d_array, uint32_t draw_pass,
+                                                                    VkFormat want_vk_fmt) {
     if (!m.matched) return nullptr;
     if (m.kind == SurfaceKind::Vol && m.slot < vol_pool_active_) {
         auto& v = vol_pool_[m.slot];
@@ -2904,13 +2998,16 @@ const CachedTexture* ParallelRecorder::ResolveRegistryMatchSwizzled(const Surfac
         if (__atomic_load_n(&v.last_used_frame, __ATOMIC_RELAXED) != cur_frame) {
             __atomic_store_n(&v.last_used_frame, cur_frame, __ATOMIC_RELAXED);
         }
-        return GetVolSwizzledView(v, m.view, m.sub_mip, false, swizzle_bits, tic_fmt, allow_create);
+        return GetVolSwizzledView(v, m.view, m.sub_mip, false, swizzle_bits, tic_fmt, allow_create, want_vk_fmt);
     }
     if (m.kind == SurfaceKind::Rt && m.slot < kMaxRtSlots) {
         auto& r = rt_pool_[m.slot];
         if (r.image == VK_NULL_HANDLE) return nullptr;
         if (__atomic_load_n(&r.last_used_frame, __ATOMIC_RELAXED) != cur_frame) {
             __atomic_store_n(&r.last_used_frame, cur_frame, __ATOMIC_RELAXED);
+        }
+        if (__atomic_load_n(&r.last_sampled_frame, __ATOMIC_RELAXED) != cur_frame) {
+            __atomic_store_n(&r.last_sampled_frame, cur_frame, __ATOMIC_RELAXED);
         }
         const auto* view = GetRtSwizzledView(r, m.view, swizzle_bits, tic_fmt, allow_create, 0ull, want_2d_array);
         if (view) r.first_use.Sample(draw_pass, r.layout);
@@ -2931,7 +3028,8 @@ const CachedTexture* ParallelRecorder::ResolveRegistryMatchSwizzled(const Surfac
 // A single-mip cube TIC still names the original image. Graphics may have
 // rendered the whole parent or just six faces beginning at the mip offset.
 const CachedTexture* ParallelRecorder::ResolveSingleCubeMip(const uint32_t* tic, uint64_t frame, int16_t* out_slot,
-                                                            bool allow_create, bool* out_need_serial) {
+                                                            bool allow_create, bool* out_need_serial,
+                                                            uint64_t cpu_va_hint) {
     const uint32_t mip = tic[7] & 15u;
     const uint32_t levels = (tic[3] >> 28) + 1u;
     if (mip >= levels || mip != ((tic[7] >> 4) & 15u)) return nullptr;
@@ -2947,8 +3045,11 @@ const CachedTexture* ParallelRecorder::ResolveSingleCubeMip(const uint32_t* tic,
     q.want_vk_fmt = TicFormatToRtVk(q.tic_fmt, (tic[0] >> 7) & 7u, q.srgb);
     if (q.width != q.height || q.want_vk_fmt == VK_FORMAT_UNDEFINED) return nullptr;
 
-    auto find = [&](uint32_t level, size_t stride) -> const CachedTexture* {
-        const SurfaceMatch sm = image_registry_.Find(q);
+    auto find = [&](uint32_t level, size_t stride, uint64_t cva_off) -> const CachedTexture* {
+        SurfaceMatch sm = image_registry_.Find(q);
+        if (!sm.matched && cpu_va_hint >= 0x100000ull && image_registry_.HasAnyCpuVa()) {
+            sm = image_registry_.FindByCpuVa(cpu_va_hint + cva_off, q);
+        }
         if (!sm.matched || sm.kind != SurfaceKind::Vol || sm.slot >= vol_pool_active_) return nullptr;
         auto& v = vol_pool_[sm.slot];
         if (v.tex_type != 3u || v.format != q.want_vk_fmt || v.width != q.width || v.height != q.height ||
@@ -2960,7 +3061,7 @@ const CachedTexture* ParallelRecorder::ResolveSingleCubeMip(const uint32_t* tic,
         if (res == nullptr && out_need_serial != nullptr) *out_need_serial = true;
         return res;
     };
-    if (const auto* view = find(mip, 0)) return view;
+    if (const auto* view = find(mip, 0, 0ull)) return view;
     if (out_need_serial != nullptr && *out_need_serial) return nullptr;
     if (!mip) return nullptr;
     TegraMipLevelInfo layout[16]{};
@@ -2971,7 +3072,7 @@ const CachedTexture* ParallelRecorder::ResolveSingleCubeMip(const uint32_t* tic,
     q.gpu_va += layout[mip].src_offset;
     q.width = layout[mip].width;
     q.height = layout[mip].height;
-    return find(0, stride);
+    return find(0, stride, layout[mip].src_offset);
 }
 
 bool ParallelRecorder::CreateDepthTarget() {
@@ -3166,12 +3267,16 @@ void ParallelRecorder::PurgeForSceneTransition(const uint8_t* fastmem_base,
     (void)desc_buf_.TrimIdleChunks(UINT64_MAX, 0ull, 0u);
     (void)mesh_arena_.TrimIdleChunks(UINT64_MAX, 0ull, 0u);
     {
-        const size_t ubo_half = ubo_ring_.Capacity() / 2u;
+        const size_t ubo_slice = UboSliceSize();
         auto can_reclaim_ubo = [](size_t off, size_t sz, void* u) -> bool {
-            const size_t half = *static_cast<const size_t*>(u);
-            return !(half >= off && half < off + sz);
+            const size_t sl = *static_cast<const size_t*>(u);
+            for (uint32_t k = 1u; k < kUboSlots; ++k) {
+                const size_t base = static_cast<size_t>(k) * sl;
+                if (base >= off && base < off + sz) return false;
+            }
+            return true;
         };
-        (void)ubo_ring_.TrimIdleChunks(UINT64_MAX, 0ull, 1u, can_reclaim_ubo, const_cast<size_t*>(&ubo_half));
+        (void)ubo_ring_.TrimIdleChunks(UINT64_MAX, 0ull, 1u, can_reclaim_ubo, const_cast<size_t*>(&ubo_slice));
         struct VtxReclaimCtx {
             size_t bank_size;
             size_t used0;

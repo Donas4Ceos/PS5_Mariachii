@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include <cstddef>
@@ -25,6 +28,26 @@ public:
     }
 
     void Reset() { Init(total_size_); }
+
+    // Compare compatible holes across arenas without splitting a block until
+    // a winner is known. Waste includes any leading alignment padding.
+    bool BestHole(uint64_t size, uint64_t align, bool high, uint64_t& offset, uint64_t& waste) const {
+        if (!size || !align || (align & (align - 1)) || size > FreeBytes()) return false;
+        uint64_t best = UINT64_MAX;
+        const uint64_t mask = align - 1;
+        for (const auto& block : free_blocks_) {
+            if (block.size < size || block.size - size >= best) continue;
+            const uint64_t last = block.offset + (block.size - size);
+            const uint64_t pos = high ? last & ~mask : (block.offset + mask) & ~mask;
+            if (pos < block.offset || pos > last) continue;
+            best = block.size - size;
+            offset = pos;
+            if (!best) break;
+        }
+        if (best == UINT64_MAX) return false;
+        waste = best;
+        return true;
+    }
 
     // Snapshot replay restores device offsets, including holes between live slices.
     bool ReserveAt(uint64_t offset, uint64_t size) {

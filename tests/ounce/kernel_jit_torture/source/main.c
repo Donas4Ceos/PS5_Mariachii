@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: MIT
 //
 // Switch 2 Multi-Core Kernel & A64 JIT Conformance / Torture Test:

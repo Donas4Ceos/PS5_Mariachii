@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Linux host stand-in for PS5 Payload SDK <ps5platform/kernel.h>
 #pragma once
 
@@ -56,6 +59,7 @@ static inline uint64_t sceKernelGetTscFrequency(void) {
 
 // Host test control for simulated PS5 Direct Memory pool capacity.
 void mariachii_host_set_dm_pool_bytes(uint64_t bytes);
+void mariachii_host_set_flex_available(size_t bytes);
 void mariachii_host_fail_next_map_at(void* address);
 
 #ifdef __cplusplus

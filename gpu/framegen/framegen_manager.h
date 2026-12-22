@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "gpu/framegen/adaptive_scheduler.h"
@@ -156,6 +159,19 @@ public:
                                    VkImageView prev_srv, VkImageView curr_srv,
                                    float t, VkImageView out_uav, bool analyze_lsfg4 = true);
 
+#ifndef MARIACHII_PUBLIC_BUILD
+    // Dev-build Layer 1C swapchain acquire/release balance telemetry (0 symbols in public builds).
+    int32_t DevOutstandingSwapAcquires() const {
+        return dev_outstanding_swap_acquires_.load(std::memory_order_acquire);
+    }
+    uint32_t DevAcquiredSwapMask() const {
+        return dev_acquired_mask_.load(std::memory_order_acquire);
+    }
+    uint32_t DevSwapInvariantViolations() const {
+        return dev_swap_invariant_violations_.load(std::memory_order_relaxed);
+    }
+#endif
+
 private:
     struct Image {
         VkImage image = VK_NULL_HANDLE;
@@ -171,6 +187,13 @@ private:
     void HarvestFollowupQuery();
     uint32_t ComputeEffectiveMaxGenerated(double source_dt_ms) const;
     void DrainReadySemaphore(VkSemaphore ready_sem);
+    void ReleaseAcquiredSwapchainImage(uint32_t swap_idx, VkSemaphore acq_sem, VkSemaphore pres_sem);
+#ifndef MARIACHII_PUBLIC_BUILD
+    void DevNoteSwapchainAcquire(uint32_t swap_idx, const char* site);
+    void DevNoteSwapchainRelease(uint32_t swap_idx, const char* site, bool explicit_release);
+    void DevCheckSwapchainBalanceOnShutdown();
+#endif
+    uint32_t PickFreeHistorySlot() const;
     void EnsureWorkerStarted();
     void StopWorker();
     static void* WorkerEntry(void* arg);
@@ -235,6 +258,8 @@ private:
     VkSemaphore followup_acq_sem_ = VK_NULL_HANDLE;
     VkSemaphore followup_pres_sems_[kMaxSwapSemaphores]{};
     bool followup_fence_submitted_ = false;
+    std::atomic<uint32_t> followup_prev_idx_{UINT32_MAX};
+    std::atomic<uint32_t> followup_curr_idx_{UINT32_MAX};
 
     // Pending follow-up batch handed from PresentCapturedFrame / PresentFusedSlot0 -> WorkerLoop
     struct FollowupBatch {
@@ -259,6 +284,11 @@ private:
     bool worker_running_ = false;
     bool worker_stop_ = false;
     bool has_work_ = false;
+#ifndef MARIACHII_PUBLIC_BUILD
+    std::atomic<int32_t> dev_outstanding_swap_acquires_{0};
+    std::atomic<uint32_t> dev_acquired_mask_{0u};
+    std::atomic<uint32_t> dev_swap_invariant_violations_{0u};
+#endif
 };
 
 } // namespace mariachii::gpu

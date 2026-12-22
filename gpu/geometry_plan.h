@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: MIT
 #pragma once
 
@@ -38,8 +39,10 @@ struct GeometryPlan {
         uint16_t ib_dedup_slot;
         uint16_t vb_mask;
         uint16_t vb_split_mask;
+        uint16_t vb_presnap_mask; // bit s = stream s has pre-snapshotted bytes (never dedup by cpu_va)
         uint8_t ib_in_span;
         uint8_t ib_u8_widen;
+        uint8_t ib_presnap;       // 1 = IB has pre-snapshotted bytes (never dedup by ib_cpu_off)
         uint8_t needs_serial;
         uint8_t ib_has_minmax;
     };
@@ -111,8 +114,14 @@ struct GeometryPlan {
             }
             if (draws[di].pipeline_id == 0) continue;
             auto& cdv = records[di];
-            bool needs_ser = (cdv.vb_split_mask != 0u);
-            uint32_t vm = cdv.vb_mask & static_cast<uint16_t>(~cdv.vb_split_mask);
+            bool needs_ser = (cdv.vb_split_mask != 0u || cdv.vb_presnap_mask != 0u || cdv.ib_presnap != 0u);
+            uint32_t vm = cdv.vb_mask & static_cast<uint16_t>(~(cdv.vb_split_mask | cdv.vb_presnap_mask));
+            uint32_t psm = cdv.vb_presnap_mask;
+            while (psm != 0u) {
+                const uint32_t s = static_cast<uint32_t>(__builtin_ctz(psm));
+                psm &= psm - 1u;
+                cdv.vb_dedup_slot[s] = UINT16_MAX;
+            }
             while (vm != 0) {
                 const uint32_t s = static_cast<uint32_t>(__builtin_ctz(vm));
                 vm &= vm - 1u;
@@ -137,7 +146,7 @@ struct GeometryPlan {
                     needs_ser = true;
                 }
             }
-            if (cdv.ib_bytes > 0) {
+            if (cdv.ib_bytes > 0 && cdv.ib_presnap == 0u) {
                 uint16_t isl;
                 if (cdv.ib_cpu_off == last_ib_va) {
                     isl = last_ib_sl;
@@ -153,7 +162,7 @@ struct GeometryPlan {
                 if (isl == UINT16_MAX) needs_ser = true;
             } else {
                 cdv.ib_dedup_slot = UINT16_MAX;
-                if (cdv.ib_u8_widen != 0u) needs_ser = true;
+                if (cdv.ib_u8_widen != 0u || cdv.ib_presnap != 0u) needs_ser = true;
             }
             cdv.needs_serial = needs_ser ? 1u : 0u;
             if (needs_ser) serial.push_back(static_cast<uint32_t>(di));

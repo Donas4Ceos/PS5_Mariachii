@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "gpu/texture_cache.h"
 #include "memory/guest_memory.h"
 #include "memory/scene_residency.h"
@@ -242,36 +245,68 @@ struct ResidencyUnitTest {
         constexpr uint64_t mib = 1ull << 20;
         mariachii_host_set_dm_pool_bytes(256ull * mib);
 
-        // 1. GuestMemory 512 MiB hysteresis around kGameplayColdWater (5120 MiB: enter < 4864, exit > 5376).
+        // 1. GuestMemory 512 MiB hysteresis around kGameplayColdWater (3328 MiB: enter < 3072, exit > 3584)
+        //    so PS5 Pro stays idle above 3.5 GiB while both Pro & Fat/Slim keep >= 3 GiB shock absorber
+        //    for heavy map loads well before TextureCache reaches its 2304/2560 MiB pressure band.
         GuestMemory mem;
         CHECK(mem.Init());
         mem.SetPackerMode(2u);
         CHECK(mem.UpdateGameplayColdBand(5800ull * mib, /*gameplay=*/false));
-        CHECK(!mem.UpdateGameplayColdBand(5500ull * mib, /*gameplay=*/true));
-        CHECK(!mem.UpdateGameplayColdBand(5120ull * mib, /*gameplay=*/true));
-        CHECK(!mem.UpdateGameplayColdBand(4864ull * mib, /*gameplay=*/true));
-        CHECK(mem.UpdateGameplayColdBand(4863ull * mib, /*gameplay=*/true));  // enters cold band
-        CHECK(mem.UpdateGameplayColdBand(5120ull * mib, /*gameplay=*/true));  // stays active inside band
-        CHECK(mem.UpdateGameplayColdBand(5376ull * mib, /*gameplay=*/true));  // stays active at upper edge
-        CHECK(!mem.UpdateGameplayColdBand(5377ull * mib, /*gameplay=*/true)); // exits above 5376 MiB
-        CHECK(GuestMemory::KeepActiveMappings(true, false, 5120*mib, 64*mib, 5120));
-        CHECK(!GuestMemory::KeepActiveMappings(true, false, 5119*mib, 64*mib, 5120));
-        CHECK(!GuestMemory::KeepActiveMappings(true, false, 5500*mib, 63*mib, 5120));
-        CHECK(!GuestMemory::KeepActiveMappings(true, true, 5500*mib, 64*mib, 5120));
-        CHECK(!GuestMemory::KeepActiveMappings(false, false, 5500*mib, 64*mib, 5120));
+        CHECK(!mem.UpdateGameplayColdBand(4500ull * mib, /*gameplay=*/true)); // PS5 Pro steady gameplay
+        CHECK(!mem.UpdateGameplayColdBand(3072ull * mib, /*gameplay=*/true)); // at lower enter threshold
+        CHECK(mem.UpdateGameplayColdBand(3071ull * mib, /*gameplay=*/true));  // enters cold band
+        CHECK(mem.UpdateGameplayColdBand(3328ull * mib, /*gameplay=*/true));  // stays active inside band
+        CHECK(mem.UpdateGameplayColdBand(3584ull * mib, /*gameplay=*/true));  // stays active at upper edge
+        CHECK(!mem.UpdateGameplayColdBand(3585ull * mib, /*gameplay=*/true)); // exits above 3584 MiB
+        CHECK(GuestMemory::KeepActiveMappings(true, false, 3328*mib, 64*mib, 3328));
+        CHECK(!GuestMemory::KeepActiveMappings(true, false, 3327*mib, 64*mib, 3328));
+        CHECK(!GuestMemory::KeepActiveMappings(true, false, 4500*mib, 63*mib, 3328));
+        CHECK(!GuestMemory::KeepActiveMappings(true, true, 4500*mib, 64*mib, 3328));
+        CHECK(!GuestMemory::KeepActiveMappings(false, false, 4500*mib, 64*mib, 3328));
 
-        // 2. Gameplay SSD swap spills allowed below kGameplaySwapCapWater (5120 MiB) when swap is preallocated.
+        // 2. Gameplay SSD swap spills stay quiet >= kGameplaySwapCapWater (3072 MiB) on both Pro & Fat/Slim.
         const uint64_t now = platform::NowNs();
         mem.swap_preallocated_.store(true, std::memory_order_release);
-        CHECK(!mem.BackgroundWriteAllowed(now, 5376ull * mib, /*transition=*/false, /*gameplay=*/true));
-        CHECK(!mem.BackgroundWriteAllowed(now, 5120ull * mib, /*transition=*/false, /*gameplay=*/true));
-        CHECK(mem.BackgroundWriteAllowed(now, 5119ull * mib, /*transition=*/false, /*gameplay=*/true));
+        CHECK(!mem.BackgroundWriteAllowed(now, 4500ull * mib, /*transition=*/false, /*gameplay=*/true));
+        CHECK(!mem.BackgroundWriteAllowed(now, 3072ull * mib, /*transition=*/false, /*gameplay=*/true));
+        CHECK(mem.BackgroundWriteAllowed(now, 3071ull * mib, /*transition=*/false, /*gameplay=*/true));
         // Boot/load (!gameplay) retains full 6144 MiB preallocated headroom behavior.
         CHECK(mem.BackgroundWriteAllowed(now, 6143ull * mib, /*transition=*/false, /*gameplay=*/false));
         CHECK(!mem.BackgroundWriteAllowed(now, 6144ull * mib, /*transition=*/false, /*gameplay=*/false));
         mem.Shutdown();
 
-        // 3. TextureCache GameplayWatermarkState hysteresis & SceneResidency ~5.0 GiB reserve guards.
+        // The idle reserve never moves the pressure thresholds for storage or mappings.
+        memory::ColdReserve reserve;
+        constexpr auto quiet = memory::ColdReserve::kQuietNs;
+        CHECK(!reserve.Update(true, 4864*mib, quiet, 0));
+        CHECK(reserve.Update(true, 4863*mib, quiet, 0));
+        CHECK(reserve.Update(true, 5376*mib, quiet, 0));
+        CHECK(!reserve.Update(true, 5377*mib, quiet, 0));
+        CHECK(!reserve.Update(true, 5120*mib, quiet, 0));
+        CHECK(!reserve.Update(true, 1535*mib, quiet, 0));
+        CHECK(!reserve.Update(true, 1536*mib, quiet, 1));
+        CHECK(!reserve.Update(true, 1536*mib, 2*quiet-1, 1));
+        CHECK(reserve.Update(true, 1536*mib, 2*quiet, 1));
+        CHECK(!reserve.Update(false, 3072*mib, 2*quiet, 1));
+        CHECK(!reserve.Update(true, UINT64_MAX, 2*quiet, 1));
+        CHECK(!reserve.Eligible(51, 0, 0));
+        CHECK(!reserve.Eligible(51, UINT32_MAX, 0));
+        CHECK(!reserve.Eligible(51, 2, 0));
+        CHECK(!reserve.Eligible(51, 1, 52));
+        CHECK(reserve.Eligible(51, 1, 51));
+        CHECK(reserve.SlabBudget(1535*mib) == 0);
+        CHECK(reserve.SlabBudget(1536*mib) == 768*mib);
+        CHECK(reserve.SlabBudget(2559*mib) == 1278*mib);
+        CHECK(reserve.SlabBudget(5120*mib) == 1536*mib);
+        CHECK(reserve.SlabBudget(UINT64_MAX) == 0);
+        CHECK(reserve.kMaxPayload == memory::kUnitSize / 2);
+        CHECK(reserve.Update(true, 2048*mib, 10*quiet, 2, 0) == false);
+        CHECK(reserve.Update(true, 2048*mib, 11*quiet, 2, 0));
+        CHECK(!reserve.Update(true, 2048*mib, 12*quiet, 18, 16));
+        CHECK(!reserve.Update(true, 2048*mib, 12*quiet + 29'999'999'999ull, 18, 16));
+        CHECK(reserve.Update(true, 2048*mib, 12*quiet + 30'000'000'000ull, 18, 16));
+
+        // 3. TextureCache GameplayWatermarkState hysteresis & universal SceneResidency streaming guards.
         using Wm = gpu::TextureCache::GameplayWatermarkState;
         Wm wm{};
         const uint64_t soft_vram = 2750ull * mib;
@@ -279,21 +314,27 @@ struct ResidencyUnitTest {
         CHECK(SceneResidency::Steady(20, 0, false));
         CHECK(!SceneResidency::Steady(100, 1, false));
         CHECK(!SceneResidency::Steady(100, 0, true));
-        CHECK(SceneResidency::Early(true, 5376 * mib, 128 * mib, 3));
-        CHECK(!SceneResidency::Early(false, 5376 * mib, 128 * mib, 3));
-        CHECK(!SceneResidency::Early(true, 5375 * mib, 128 * mib, 3));
-        CHECK(!SceneResidency::Early(true, 5500 * mib, 127 * mib, 3));
-        CHECK(!SceneResidency::Early(true, 5500 * mib, 128 * mib, 2));
+        CHECK(SceneResidency::Early(true, 3584 * mib, 192 * mib, 3));
+        CHECK(!SceneResidency::Early(false, 3584 * mib, 192 * mib, 3));
+        CHECK(!SceneResidency::Early(true, 3583 * mib, 192 * mib, 3));
+        CHECK(!SceneResidency::Early(true, 4096 * mib, 191 * mib, 3));
+        CHECK(!SceneResidency::Early(true, 4096 * mib, 192 * mib, 2));
         CHECK(!SceneResidency::Early(true, UINT64_MAX, UINT64_MAX, 3));
-        CHECK(SceneResidency::Early(true, 5120 * mib, 192 * mib, 7));
-        CHECK(!SceneResidency::Early(true, 5119 * mib, 192 * mib, 7));
-        CHECK(!SceneResidency::Early(true, 5120 * mib, 191 * mib, 7));
-        CHECK(!SceneResidency::Early(true, 5120 * mib, UINT64_MAX, 7));
-        CHECK(SceneResidency::ParkReserve(true, 192 * mib, 7, 5120) == 4992);
-        CHECK(SceneResidency::ParkReserve(true, 191 * mib, 7, 5120) == 5120);
-        CHECK(SceneResidency::ParkReserve(false, 192 * mib, 7, 5120) == 5120);
-        CHECK(SceneResidency::ParkReserve(true, 192 * mib, 3, 5120) == 5120);
-        CHECK(SceneResidency::ParkReserve(true, 192 * mib, 7, 5500) == 5500);
+        CHECK(SceneResidency::Early(true, 3328 * mib, 192 * mib, 7));   // policy&4 exits early at 3.25 GiB + 192 MiB contig
+        CHECK(!SceneResidency::Early(true, 3327 * mib, 192 * mib, 7));  // heavy map load stays protected by boot reclaim
+        CHECK(!SceneResidency::Early(true, 3328 * mib, 191 * mib, 7));
+        CHECK(!SceneResidency::Early(true, 3328 * mib, UINT64_MAX, 7));
+        CHECK(SceneResidency::ParkReserve(true, 192 * mib, 7, 3328) == 3200);
+        CHECK(SceneResidency::ParkReserve(true, 191 * mib, 7, 3328) == 3328);
+        CHECK(SceneResidency::ParkReserve(false, 192 * mib, 7, 3328) == 3328);
+        CHECK(SceneResidency::ParkReserve(true, 192 * mib, 3, 3328) == 3328);
+        CHECK(SceneResidency::ParkReserve(true, 192 * mib, 7, 2048) == 1920);
+        CHECK(SceneResidency::ParkReserve(true, 192 * mib, 7, 2560) == 2560);
+        const auto default_stable = SceneResidency::TextureLimits(true, true, 128 * mib, 1600 * mib,
+                                                                  soft_vram, 2560, 2816, 3);
+        CHECK(default_stable.low == 2304 * mib && default_stable.high == 2560 * mib);
+        CHECK(!wm.Update(2560 * mib, true, default_stable.low, default_stable.high));
+        CHECK(!wm.Update(4500 * mib, true, default_stable.low, default_stable.high));
         const auto stable = SceneResidency::TextureLimits(true, true, 128 * mib, 1600 * mib,
                                                           soft_vram, 1024, 1280, 3);
         CHECK(stable.low == 800 * mib && stable.high == 928 * mib);
@@ -306,17 +347,17 @@ struct ResidencyUnitTest {
                                             1024, 1280, 3).low == 1024 * mib);
         CHECK(SceneResidency::TextureLimits(true, true, 128 * mib, 0, soft_vram,
                                             1152, 896, 3).high == 1152 * mib);
-        // Steady 2.5 GiB-free gameplay with 1.5 GiB VRAM: zero soft pressure, >= 1800f stale age, no cold slab drain.
-        CHECK(!wm.Update(2560ull * mib, /*gameplay_active=*/true));
-        CHECK(wm.EffectiveStaleAge(2560ull * mib, 1500ull * mib, soft_vram, 300u, true) >= 1800u);
-        CHECK(!wm.AllowColdSlabDrain(2560ull * mib, 1500ull * mib, soft_vram, 160ull * mib, true));
-        CHECK(wm.AllowColdSlabDrain(2560ull * mib, 1500ull * mib, soft_vram, 200ull * mib, true));
-        // Hysteresis transitions: enter < 1536 MiB, stay active through 1792 MiB, exit > 1792 MiB.
-        CHECK(!wm.Update(1536ull * mib, true));
-        CHECK(wm.Update(1535ull * mib, true));
-        CHECK(wm.Update(1700ull * mib, true));
-        CHECK(wm.Update(1792ull * mib, true));
-        CHECK(!wm.Update(1793ull * mib, true));
+        // Steady 3.0 GiB-free gameplay with 1.5 GiB VRAM: zero soft pressure, >= 1800f stale age, no cold slab drain.
+        CHECK(!wm.Update(3072ull * mib, /*gameplay_active=*/true));
+        CHECK(wm.EffectiveStaleAge(3072ull * mib, 1500ull * mib, soft_vram, 300u, true) >= 1800u);
+        CHECK(!wm.AllowColdSlabDrain(3072ull * mib, 1500ull * mib, soft_vram, 160ull * mib, true));
+        CHECK(wm.AllowColdSlabDrain(3072ull * mib, 1500ull * mib, soft_vram, 200ull * mib, true));
+        // Hysteresis transitions: enter < 2560 MiB, stay active through 2816 MiB, exit > 2816 MiB.
+        CHECK(!wm.Update(2560ull * mib, true));
+        CHECK(wm.Update(2559ull * mib, true));
+        CHECK(wm.Update(2700ull * mib, true));
+        CHECK(wm.Update(2816ull * mib, true));
+        CHECK(!wm.Update(2817ull * mib, true));
         // Boot (!gameplay_active) still tracks 6144 MiB target.
         CHECK(wm.Update(4096ull * mib, false));
         CHECK(!wm.Update(6144ull * mib, false));

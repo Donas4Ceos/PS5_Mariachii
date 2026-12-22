@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "loader/virtual_romfs.h"
 
 #include "loader/nup_archive.h"
@@ -207,6 +210,7 @@ void VirtualRomFs::Unmount() {
     metadata_.clear();
     spans_.clear();
     host_paths_.clear();
+    mem_files_.clear();
     nup_ = nullptr;
     total_size_ = 0;
     metadata_ofs_ = 0;
@@ -723,6 +727,208 @@ bool VirtualRomFs::MountNupLayers(const NupArchive* nup, const std::vector<uint3
     return true;
 }
 
+bool VirtualRomFs::MountMemoryFiles(const std::vector<std::pair<std::string, std::vector<uint8_t>>>& files) {
+    Unmount();
+
+    struct MemDir {
+        std::string name;
+        uint32_t parent_idx = 0;
+        uint32_t first_child = kRomFsEmpty;
+        uint32_t next_sibling = kRomFsEmpty;
+        uint32_t first_file = kRomFsEmpty;
+        uint32_t entry_ofs = 0;
+        std::map<std::string, uint32_t> child_map;
+        std::map<std::string, uint32_t> file_map;
+    };
+    struct MemFile {
+        std::string name;
+        uint32_t parent_idx = 0;
+        uint32_t next_sibling = kRomFsEmpty;
+        uint32_t entry_ofs = 0;
+        uint64_t data_ofs = 0;
+        uint64_t size = 0;
+        uint32_t mem_file_idx = UINT32_MAX;
+    };
+
+    std::vector<MemDir> dirs;
+    std::vector<MemFile> mfiles;
+    dirs.emplace_back();
+    dirs[0].parent_idx = 0;
+    mem_files_.reserve(files.size());
+    mfiles.reserve(files.size());
+
+    for (const auto& [raw_path, bytes] : files) {
+        size_t pos = 0;
+        while (pos < raw_path.size() && raw_path[pos] == '/') ++pos;
+        if (pos >= raw_path.size()) continue;
+
+        uint32_t cur_dir = 0;
+        std::string leaf;
+        while (pos < raw_path.size()) {
+            const size_t slash = raw_path.find('/', pos);
+            const std::string part = (slash == std::string::npos)
+                                         ? raw_path.substr(pos)
+                                         : raw_path.substr(pos, slash - pos);
+            if (slash == std::string::npos) {
+                leaf = part;
+                break;
+            }
+            if (!part.empty() && part != ".") {
+                auto it = dirs[cur_dir].child_map.find(part);
+                if (it == dirs[cur_dir].child_map.end()) {
+                    const uint32_t new_idx = static_cast<uint32_t>(dirs.size());
+                    MemDir dn{};
+                    dn.name = part;
+                    dn.parent_idx = cur_dir;
+                    dirs[cur_dir].child_map.emplace(part, new_idx);
+                    dirs.push_back(std::move(dn));
+                    cur_dir = new_idx;
+                } else {
+                    cur_dir = it->second;
+                }
+            }
+            pos = slash + 1u;
+            while (pos < raw_path.size() && raw_path[pos] == '/') ++pos;
+        }
+        if (leaf.empty()) continue;
+
+        const uint32_t mf_idx = static_cast<uint32_t>(mem_files_.size());
+        mem_files_.push_back(bytes);
+        auto existing = dirs[cur_dir].file_map.find(leaf);
+        if (existing != dirs[cur_dir].file_map.end()) {
+            auto& ef = mfiles[existing->second];
+            ef.mem_file_idx = mf_idx;
+            ef.size = bytes.size();
+        } else {
+            const uint32_t fidx = static_cast<uint32_t>(mfiles.size());
+            MemFile fn{};
+            fn.name = std::move(leaf);
+            fn.parent_idx = cur_dir;
+            fn.size = bytes.size();
+            fn.mem_file_idx = mf_idx;
+            dirs[cur_dir].file_map.emplace(fn.name, fidx);
+            mfiles.push_back(std::move(fn));
+        }
+    }
+
+    // Wire sorted sibling/child/file linked lists matching Horizon RomFS conventions.
+    for (auto& dn : dirs) {
+        uint32_t prev_child = kRomFsEmpty;
+        for (const auto& entry : dn.child_map) {
+            const uint32_t cidx = entry.second;
+            if (prev_child == kRomFsEmpty) dn.first_child = cidx;
+            else dirs[prev_child].next_sibling = cidx;
+            prev_child = cidx;
+        }
+        uint32_t prev_file = kRomFsEmpty;
+        for (const auto& entry : dn.file_map) {
+            const uint32_t fidx = entry.second;
+            if (prev_file == kRomFsEmpty) dn.first_file = fidx;
+            else mfiles[prev_file].next_sibling = fidx;
+            prev_file = fidx;
+        }
+    }
+
+    dir_count_ = dirs.size();
+
+    uint32_t dir_table_size = 0;
+    for (auto& dn : dirs) {
+        dn.entry_ofs = dir_table_size;
+        dir_table_size += static_cast<uint32_t>(sizeof(RomFsDirEntry) + AlignUp(dn.name.size(), 4));
+    }
+
+    uint32_t file_table_size = 0;
+    uint64_t cur_data_ofs = 0;
+    spans_.reserve(mfiles.size());
+    for (auto& fn : mfiles) {
+        fn.entry_ofs = file_table_size;
+        file_table_size += static_cast<uint32_t>(sizeof(RomFsFileEntry) + AlignUp(fn.name.size(), 4));
+        cur_data_ofs = AlignUp(cur_data_ofs, 16);
+        fn.data_ofs = cur_data_ofs;
+        spans_.push_back({fn.data_ofs, fn.size, UINT32_MAX, UINT32_MAX, fn.mem_file_idx});
+        cur_data_ofs += fn.size;
+    }
+
+    const uint32_t dir_hash_count = HashTableCount(dirs.size());
+    const uint32_t file_hash_count = HashTableCount(mfiles.size());
+    const uint32_t dir_hash_bytes = dir_hash_count * sizeof(uint32_t);
+    const uint32_t file_hash_bytes = file_hash_count * sizeof(uint32_t);
+
+    std::vector<uint32_t> dir_hash_tbl(dir_hash_count, kRomFsEmpty);
+    std::vector<uint32_t> file_hash_tbl(file_hash_count, kRomFsEmpty);
+    std::vector<uint8_t> dir_tbl(dir_table_size, 0);
+    std::vector<uint8_t> file_tbl(file_table_size, 0);
+
+    for (const auto& dn : dirs) {
+        const uint32_t parent_ofs = dirs[dn.parent_idx].entry_ofs;
+        const uint32_t bucket = CalcPathHash(parent_ofs, dn.name) % dir_hash_count;
+
+        RomFsDirEntry ent{};
+        ent.parent = parent_ofs;
+        ent.sibling = (dn.next_sibling == kRomFsEmpty) ? kRomFsEmpty : dirs[dn.next_sibling].entry_ofs;
+        ent.child = (dn.first_child == kRomFsEmpty) ? kRomFsEmpty : dirs[dn.first_child].entry_ofs;
+        ent.file = (dn.first_file == kRomFsEmpty) ? kRomFsEmpty : mfiles[dn.first_file].entry_ofs;
+        ent.hash = dir_hash_tbl[bucket];
+        ent.name_size = static_cast<uint32_t>(dn.name.size());
+        dir_hash_tbl[bucket] = dn.entry_ofs;
+
+        std::memcpy(dir_tbl.data() + dn.entry_ofs, &ent, sizeof(ent));
+        if (!dn.name.empty()) {
+            std::memcpy(dir_tbl.data() + dn.entry_ofs + sizeof(ent), dn.name.data(), dn.name.size());
+        }
+    }
+
+    for (const auto& fn : mfiles) {
+        const uint32_t parent_ofs = dirs[fn.parent_idx].entry_ofs;
+        const uint32_t bucket = CalcPathHash(parent_ofs, fn.name) % file_hash_count;
+
+        RomFsFileEntry ent{};
+        ent.parent = parent_ofs;
+        ent.sibling = (fn.next_sibling == kRomFsEmpty) ? kRomFsEmpty : mfiles[fn.next_sibling].entry_ofs;
+        ent.offset = fn.data_ofs;
+        ent.size = fn.size;
+        ent.hash = file_hash_tbl[bucket];
+        ent.name_size = static_cast<uint32_t>(fn.name.size());
+        file_hash_tbl[bucket] = fn.entry_ofs;
+
+        std::memcpy(file_tbl.data() + fn.entry_ofs, &ent, sizeof(ent));
+        if (!fn.name.empty()) {
+            std::memcpy(file_tbl.data() + fn.entry_ofs + sizeof(ent), fn.name.data(), fn.name.size());
+        }
+    }
+
+    metadata_ofs_ = AlignUp(kFilePartitionOfs + cur_data_ofs, 16);
+    const uint64_t dh_ofs = metadata_ofs_;
+    const uint64_t dt_ofs = dh_ofs + dir_hash_bytes;
+    const uint64_t fh_ofs = dt_ofs + dir_table_size;
+    const uint64_t ft_ofs = fh_ofs + file_hash_bytes;
+    const size_t meta_total = static_cast<size_t>((ft_ofs + file_table_size) - metadata_ofs_);
+
+    metadata_.resize(meta_total);
+    std::memcpy(metadata_.data() + (dh_ofs - metadata_ofs_), dir_hash_tbl.data(), dir_hash_bytes);
+    std::memcpy(metadata_.data() + (dt_ofs - metadata_ofs_), dir_tbl.data(), dir_table_size);
+    std::memcpy(metadata_.data() + (fh_ofs - metadata_ofs_), file_hash_tbl.data(), file_hash_bytes);
+    if (file_table_size > 0u) {
+        std::memcpy(metadata_.data() + (ft_ofs - metadata_ofs_), file_tbl.data(), file_table_size);
+    }
+
+    RomFsHeader hdr{};
+    hdr.header_size = sizeof(RomFsHeader);
+    hdr.dir_hash_table_ofs = dh_ofs;
+    hdr.dir_hash_table_size = dir_hash_bytes;
+    hdr.dir_table_ofs = dt_ofs;
+    hdr.dir_table_size = dir_table_size;
+    hdr.file_hash_table_ofs = fh_ofs;
+    hdr.file_hash_table_size = file_hash_bytes;
+    hdr.file_table_ofs = ft_ofs;
+    hdr.file_table_size = file_table_size;
+    hdr.file_partition_ofs = kFilePartitionOfs;
+    std::memcpy(header_, &hdr, sizeof(hdr));
+
+    total_size_ = metadata_ofs_ + meta_total;
+    return true;
+}
+
 int VirtualRomFs::AcquireFd(size_t span_idx, size_t* lease) const {
     pthread_mutex_lock(&fd_mtx_);
     ++fd_use_clock_;
@@ -856,7 +1062,13 @@ size_t VirtualRomFs::Read(uint64_t offset, uint8_t* dst, size_t size) const {
                 ra_buf_.resize(fetch);
             }
             size_t got_ra = 0;
-            if (nup_ != nullptr && it->nup_file_idx != UINT32_MAX) {
+            if (it->mem_file_idx != UINT32_MAX && it->mem_file_idx < mem_files_.size()) {
+                const auto& mf = mem_files_[it->mem_file_idx];
+                if (file_off < mf.size()) {
+                    got_ra = std::min<size_t>(fetch, mf.size() - static_cast<size_t>(file_off));
+                    std::memcpy(ra_buf_.data(), mf.data() + static_cast<size_t>(file_off), got_ra);
+                }
+            } else if (nup_ != nullptr && it->nup_file_idx != UINT32_MAX) {
                 got_ra = nup_->ReadFileRange(it->nup_file_idx, file_off, ra_buf_.data(), fetch);
             } else {
                 size_t lease;
@@ -889,7 +1101,13 @@ size_t VirtualRomFs::Read(uint64_t offset, uint8_t* dst, size_t size) const {
             done += take;
             continue;
         }
-        if (nup_ != nullptr && it->nup_file_idx != UINT32_MAX) {
+        if (it->mem_file_idx != UINT32_MAX && it->mem_file_idx < mem_files_.size()) {
+            const auto& mf = mem_files_[it->mem_file_idx];
+            if (file_off >= mf.size()) return done;
+            const size_t got = std::min<size_t>(take, mf.size() - static_cast<size_t>(file_off));
+            std::memcpy(dst + done, mf.data() + static_cast<size_t>(file_off), got);
+            if (got != take) return done + got;
+        } else if (nup_ != nullptr && it->nup_file_idx != UINT32_MAX) {
             const size_t got = nup_->ReadFileRange(it->nup_file_idx, file_off, dst + done, take);
             if (got != take) return done + got;
         } else {
@@ -919,7 +1137,8 @@ size_t VirtualRomFs::Read(uint64_t offset, uint8_t* dst, size_t size) const {
     return avail;
 }
 
-bool VirtualRomFs::LookupRawFileBacking(uint64_t offset, size_t len, int* out_fd, uint64_t* out_file_off) const {
+bool VirtualRomFs::LookupRawFileBacking(uint64_t offset, size_t len, int* out_fd, uint64_t* out_file_off,
+                                        uint64_t* out_generation, const char** out_path) const {
     if (!nup_ || !out_fd || !out_file_off || len == 0u ||
         offset < kFilePartitionOfs || offset >= metadata_ofs_ || len > metadata_ofs_ - offset) {
         return false;
@@ -933,7 +1152,10 @@ bool VirtualRomFs::LookupRawFileBacking(uint64_t offset, size_t len, int* out_fd
     if (rel < it->romfs_offset || it->nup_file_idx == UINT32_MAX) return false;
     const uint64_t foff = rel - it->romfs_offset;
     if (foff > it->size || len > it->size - foff) return false;
-    return nup_->LookupRawFileBacking(it->nup_file_idx, foff, len, out_fd, out_file_off);
+    if (it->mem_file_idx != UINT32_MAX ||
+        !nup_->LookupRawFileBacking(it->nup_file_idx, foff, len, out_fd, out_file_off, out_path)) return false;
+    if (out_generation) *out_generation = nup_->BackingGeneration();
+    return true;
 }
 
 void VirtualRomFs::DescribeOffset(uint64_t offset, char* out, size_t out_cap) const {
@@ -956,7 +1178,11 @@ void VirtualRomFs::DescribeOffset(uint64_t offset, char* out, size_t out_cap) co
     }
     --it;
     const uint64_t foff = rel - it->romfs_offset;
-    if (nup_ != nullptr && it->nup_file_idx != UINT32_MAX) {
+    if (it->mem_file_idx != UINT32_MAX) {
+        std::snprintf(out, out_cap, "<mem:%u>(fsz=0x%llx foff=0x%llx)",
+                      it->mem_file_idx, static_cast<unsigned long long>(it->size),
+                      static_cast<unsigned long long>(foff));
+    } else if (nup_ != nullptr && it->nup_file_idx != UINT32_MAX) {
         const auto& nf = nup_->Files()[it->nup_file_idx];
         const auto fn_sv = nup_->FileName(nf);
         std::snprintf(out, out_cap, "%.*s(idx=%u codec=%u fsz=0x%llx foff=0x%llx)",

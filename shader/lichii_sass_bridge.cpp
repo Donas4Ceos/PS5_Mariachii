@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "shader/lichii_sass_bridge.h"
 #include "shader/geometry_link.h"
 #include "shader/pending_records.h"
@@ -26,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <map>
 #include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -67,7 +71,7 @@ struct CachedEnvProbe {
 static_assert(sizeof(CachedEnvProbe) == 16);
 
 u32 EvalReadCbufValue(const ShaderEnvContext* env_ctx, u32 st_idx, u32 cbuf_index, u32 cbuf_offset) {
-    if (env_ctx && st_idx < 3u && cbuf_index < 18u) {
+    if (env_ctx && st_idx < 5u && cbuf_index < 18u) {
         const uint8_t* p = env_ctx->cbuf_ptrs[st_idx][cbuf_index];
         const uint32_t sz = env_ctx->cbuf_sizes[st_idx][cbuf_index];
         if (p != nullptr && cbuf_offset + 4u <= sz) {
@@ -99,7 +103,7 @@ bool EvalIsCbufSsbo(const ShaderEnvContext* env_ctx, u32 st_idx, bool is_compute
     if (is_compute && HasKeepSsboKey(env_ctx, MakeSsboProbeKey(cbuf_index, cbuf_offset, 0xFFFFFFFFu))) {
         return true;
     }
-    if (!env_ctx || !env_ctx->translate_va || st_idx >= 3u || cbuf_index >= 18u) return true;
+    if (!env_ctx || !env_ctx->translate_va || st_idx >= 5u || cbuf_index >= 18u) return true;
     if (env_ctx->cbuf_ptrs[st_idx][cbuf_index] == nullptr ||
         cbuf_offset + 8u > env_ctx->cbuf_sizes[st_idx][cbuf_index]) {
         return !is_compute;
@@ -117,7 +121,7 @@ bool EvalIsCbufIndirectSsbo(const ShaderEnvContext* env_ctx, u32 st_idx, bool is
     if (is_compute && HasKeepSsboKey(env_ctx, MakeSsboProbeKey(cbuf_index, cbuf_offset, indirect))) {
         return true;
     }
-    if (!env_ctx || !env_ctx->translate_va || !env_ctx->fastmem_base || st_idx >= 3u || cbuf_index >= 18u) return true;
+    if (!env_ctx || !env_ctx->translate_va || !env_ctx->fastmem_base || st_idx >= 5u || cbuf_index >= 18u) return true;
     if (env_ctx->cbuf_ptrs[st_idx][cbuf_index] == nullptr ||
         cbuf_offset + 8u > env_ctx->cbuf_sizes[st_idx][cbuf_index]) {
         return !is_compute;
@@ -350,7 +354,7 @@ public:
                        size_t raw_code_limit = 0, uint64_t maxwell_prog_base = 0,
                        u32 maxwell_prog_off = 0, bool has_maxwell_gpu_va = false)
         : code_(std::move(code)), tex_bound_buf_(tex_buf), env_ctx_(env_ctx),
-          st_idx_(cbuf_stage_idx < 3u ? cbuf_stage_idx : 0u), probe_log_(probe_log),
+          st_idx_(cbuf_stage_idx < 5u ? cbuf_stage_idx : 0u), probe_log_(probe_log),
           is_maxwell_sass_(is_maxwell_sass), raw_code_base_(raw_code_base),
           raw_code_limit_(raw_code_limit), maxwell_prog_base_(maxwell_prog_base),
           maxwell_prog_off_(maxwell_prog_off), has_maxwell_gpu_va_(has_maxwell_gpu_va) {
@@ -459,7 +463,9 @@ public:
         }
         return r;
     }
-    u32 ReadViewportTransformState() override { return 1; }
+    u32 ReadViewportTransformState() override {
+        return env_ctx_ ? (env_ctx_->viewport_scale_offset_enabled ? 1u : 0u) : 1u;
+    }
     u32 TextureBoundBuffer() const override { return tex_bound_buf_; }
     u32 LocalMemorySize() const override { return local_mem_size_; }
     u32 SharedMemorySize() const override {
@@ -565,6 +571,8 @@ HostFloatControls g_host_fc{};
 Shader::Profile MakePs5RadvProfile(uint32_t stage = 6u) {
     uint32_t stage_bit = 0u;
     if (stage == 1u) stage_bit = 0x01u;      // VK_SHADER_STAGE_VERTEX_BIT
+    else if (stage == 2u) stage_bit = 0x02u; // VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT
+    else if (stage == 3u) stage_bit = 0x04u; // VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT
     else if (stage == 4u) stage_bit = 0x08u; // VK_SHADER_STAGE_GEOMETRY_BIT
     else if (stage == 5u) stage_bit = 0x10u; // VK_SHADER_STAGE_FRAGMENT_BIT
     else if (stage == 6u) stage_bit = 0x20u; // VK_SHADER_STAGE_COMPUTE_BIT
@@ -703,7 +711,9 @@ static void ResolveVectorTexSources(const std::vector<Shader::Ampere::Instructio
                                                  : program.instructions.size();
         // LowerToMaxwell::general_tex uses R250+ for coordinates and R246+
         // for metadata, with a leading handle for a secondary descriptor bank.
-        const u32 handle = opcode == 0xf60 || program.required_texture_buffer != op.Bits(54, 5);
+        const u32 raw_b = op.Bits(54, 5);
+        const u32 tex_b = raw_b >= 24u ? 17u : raw_b;
+        const u32 handle = opcode == 0xf60 || program.required_texture_buffer != tex_b;
         if (end <= begin + coords + handle + meta) continue;
         auto* moves = program.instructions.data() + begin;
         auto is_group = [](const u64* p, u32 count, u32 dst) {
@@ -976,7 +986,7 @@ static bool TranslateStage(std::optional<TranslatedStage>& ir, Switch2SpirvOutpu
             const u32 prog_off = has_gpu_va ? static_cast<u32>(shader_gpu_va - prog_base) : 0u;
             const u32 start_addr = prog_off + (is_compute ? 0U : 0x50U);
             const u32 tex_buf = (env_ctx->has_tex_cb_slot) ? env_ctx->tex_cb_slot : 2U;
-            const u32 cbuf_st = (stage == 5) ? 1u : ((stage == 4) ? 2u : 0u);
+            const u32 cbuf_st = (stage == 5) ? 1u : ((stage == 4) ? 2u : ((stage == 2) ? 3u : ((stage == 3) ? 4u : 0u)));
             const size_t max_lim = std::min<size_t>(0x100000u, static_cast<size_t>(0x4000000000ULL - shader_cpu_va));
             MariachiiShaderEnv env({}, sph, ToLichiiStage(stage), start_addr, tex_buf,
                                    env_ctx, cbuf_st, probe_log, true,
@@ -1023,6 +1033,14 @@ static bool TranslateStage(std::optional<TranslatedStage>& ir, Switch2SpirvOutpu
         Shader::Ampere::LoweringOptions opts{};
         opts.geometry = (stage == 4);
         opts.tensor = is_compute || g_host_coop_hmma_16x8x16 || g_host_coop_hmma_16x16x16;
+        opts.compute = is_compute;
+        if (is_compute && env_ctx != nullptr && env_ctx->workgroup_size[0] > 0 &&
+            env_ctx->workgroup_size[1] > 0 && env_ctx->workgroup_size[2] > 0) {
+            const uint64_t wg_threads = uint64_t{env_ctx->workgroup_size[0]} *
+                                        uint64_t{env_ctx->workgroup_size[1]} *
+                                        uint64_t{env_ctx->workgroup_size[2]};
+            opts.single_warp = (wg_threads <= 32ull);
+        }
         for (const auto& ni : native_code) {
             if (ni.Bits(0, 12) == 0x23cu) {
                 out.uses_hmma = true;
@@ -1064,7 +1082,7 @@ static bool TranslateStage(std::optional<TranslatedStage>& ir, Switch2SpirvOutpu
         Shader::Ampere::AppendNativeAddressMap(lowered_code, lowered.source_instruction_offsets);
 
         const u32 tex_buf = (lowered.required_texture_buffer != ~0U) ? lowered.required_texture_buffer : ((env_ctx && env_ctx->has_tex_cb_slot) ? env_ctx->tex_cb_slot : 2U);
-        const u32 cbuf_st = (stage == 5) ? 1u : ((stage == 4) ? 2u : 0u);
+        const u32 cbuf_st = (stage == 5) ? 1u : ((stage == 4) ? 2u : ((stage == 2) ? 3u : ((stage == 3) ? 4u : 0u)));
         MariachiiShaderEnv env(std::move(lowered_code), sph, ToLichiiStage(stage), 0x50U, tex_buf,
                                env_ctx, cbuf_st, probe_log);
 
@@ -1097,6 +1115,36 @@ static bool TranslateStage(std::optional<TranslatedStage>& ir, Switch2SpirvOutpu
     return false;
 }
 
+static void InjectTessPointMode(std::vector<uint32_t>& spv) {
+    if (spv.size() < 8u || spv[0] != 0x07230203u) return;
+    uint32_t entry_id = 0u;
+    size_t insert_pos = 0u;
+    size_t i = 5u;
+    while (i < spv.size()) {
+        const uint32_t wc = spv[i] >> 16;
+        const uint32_t op = spv[i] & 0xFFFFu;
+        if (wc == 0u || i + wc > spv.size()) return;
+        if (op == 15u /*OpEntryPoint*/ && wc >= 3u) {
+            entry_id = spv[i + 2u];
+            insert_pos = i + wc;
+        } else if (op == 16u /*OpExecutionMode*/ && wc >= 3u && spv[i + 1u] == entry_id) {
+            if (spv[i + 2u] == static_cast<uint32_t>(spv::ExecutionMode::PointMode)) return;
+            insert_pos = i + wc;
+        } else if (op == 54u /*OpFunction*/ || op == 71u /*OpDecorate*/ || op == 59u /*OpVariable*/) {
+            break;
+        }
+        i += wc;
+    }
+    if (entry_id != 0u && insert_pos != 0u) {
+        const uint32_t insn[3] = {
+            (3u << 16) | static_cast<uint32_t>(spv::Op::OpExecutionMode),
+            entry_id,
+            static_cast<uint32_t>(spv::ExecutionMode::PointMode),
+        };
+        spv.insert(spv.begin() + static_cast<ptrdiff_t>(insert_pos), insn, insn + 3);
+    }
+}
+
 static Switch2SpirvOutput CompileSwitch2StageInternal(const uint8_t* fastmem_base, uint64_t shader_cpu_va,
                                                       uint64_t shader_gpu_va, uint32_t stage,
                                                       Shader::Backend::Bindings& bindings,
@@ -1109,7 +1157,11 @@ static Switch2SpirvOutput CompileSwitch2StageInternal(const uint8_t* fastmem_bas
                                                       const CapturedAmpereStage* pre_cap = nullptr,
                                                       TranslatedStage* ready = nullptr,
                                                       const Shader::Info* consumer = nullptr,
-                                                      bool pack_gs_varyings = false) {
+                                                      bool pack_inputs = false,
+                                                      bool pack_outputs = false,
+                                                      const Shader::InputTopology* override_input_topo = nullptr,
+                                                      const std::map<Shader::IR::Attribute, Shader::IR::Attribute>* prev_legacy_map = nullptr,
+                                                      std::map<Shader::IR::Attribute, Shader::IR::Attribute>* out_legacy_map = nullptr) {
     Switch2SpirvOutput out{};
     std::optional<TranslatedStage> local;
     if (!ready) {
@@ -1247,6 +1299,1158 @@ static Switch2SpirvOutput CompileSwitch2StageInternal(const uint8_t* fastmem_bas
             }
         }
 
+        // General IR detection of compute descriptor-table batch copy/fill kernels:
+        // Each workgroup reads a fixed-stride descriptor from c[base_cb][wg_id * stride]
+        // (optionally overflowing sequentially to c[overflow_cb][(wg_id - overflow_wg) * stride])
+        // with {u64 dst_va, u64 src_va_or_fill_u32, u32 count, u32 op}, and performs only
+        // unmodified copy (load -> store) and/or constant fill (fill_u32 -> store) operations.
+        if (stage == 6u &&
+            program.info.texture_descriptors.empty() &&
+            program.info.image_descriptors.empty() &&
+            program.info.texture_buffer_descriptors.empty() &&
+            program.info.image_buffer_descriptors.empty() &&
+            (!program.info.storage_buffers_descriptors.empty() || program.info.stores_global_memory)) {
+            struct ValId {
+                uint64_t hi = 0; // 0 = inst ptr, 1 = u32 imm, 2 = u64 imm, 3 = u1 imm, 4 = other
+                uint64_t lo = 0;
+                bool operator==(const ValId& o) const noexcept { return hi == o.hi && lo == o.lo; }
+                bool operator<(const ValId& o) const noexcept { return (hi != o.hi) ? (hi < o.hi) : (lo < o.lo); }
+            };
+            auto make_val_id = [](const Shader::IR::Value& v) -> ValId {
+                if (v.IsImmediate()) {
+                    switch (v.Type()) {
+                    case Shader::IR::Type::U32: return {1u, static_cast<uint64_t>(v.U32())};
+                    case Shader::IR::Type::U64: return {2u, v.U64()};
+                    case Shader::IR::Type::U1:  return {3u, v.U1() ? 1u : 0u};
+                    default:                    return {4u, 0u};
+                    }
+                }
+                return {0u, reinterpret_cast<uintptr_t>(v.InstRecursive())};
+            };
+            struct PredKey {
+                Shader::IR::Opcode op = Shader::IR::Opcode::Void;
+                ValId a0{};
+                ValId a1{};
+                bool valid() const noexcept { return op != Shader::IR::Opcode::Void; }
+                bool operator==(const PredKey& o) const noexcept {
+                    return op == o.op && a0 == o.a0 && a1 == o.a1;
+                }
+            };
+            struct PredFact {
+                PredKey key{};
+                bool val = false;
+            };
+            constexpr size_t kMaxPredFacts = 16;
+            struct PredFactSet {
+                PredFact items[kMaxPredFacts]{};
+                size_t count = 0;
+
+                int find(const PredKey& k) const noexcept {
+                    for (size_t i = 0; i < count; ++i) {
+                        if (items[i].key == k) return static_cast<int>(i);
+                    }
+                    return -1;
+                }
+                bool contradicts(const PredFact& f) const noexcept {
+                    if (!f.key.valid()) return false;
+                    const int idx = find(f.key);
+                    return idx >= 0 && items[idx].val != f.val;
+                }
+                void add(const PredFact& f) noexcept {
+                    if (!f.key.valid()) return;
+                    const int idx = find(f.key);
+                    if (idx >= 0) return;
+                    if (count < kMaxPredFacts) {
+                        items[count++] = f;
+                    }
+                }
+                void merge_from(const PredFactSet& o) noexcept {
+                    for (size_t i = 0; i < o.count; ++i) {
+                        add(o.items[i]);
+                    }
+                }
+            };
+            auto canon_pred = [&](const Shader::IR::Value& cond, PredKey* out_key, bool* out_val) -> bool {
+                bool neg = false;
+                Shader::IR::Value cur = cond;
+                for (int d = 0; d < 12; ++d) {
+                    if (cur.IsImmediate()) return false;
+                    const Shader::IR::Inst* in = cur.InstRecursive();
+                    const auto op = in->GetOpcode();
+                    if (op == Shader::IR::Opcode::ConditionRef) {
+                        cur = in->Arg(0);
+                        continue;
+                    }
+                    if (op == Shader::IR::Opcode::LogicalNot) {
+                        neg = !neg;
+                        cur = in->Arg(0);
+                        continue;
+                    }
+                    switch (op) {
+                    case Shader::IR::Opcode::IEqual:
+                        neg = !neg;
+                        [[fallthrough]];
+                    case Shader::IR::Opcode::INotEqual: {
+                        ValId a0 = make_val_id(in->Arg(0));
+                        ValId a1 = make_val_id(in->Arg(1));
+                        if ((a0.hi != 0u && a1.hi == 0u) || (a0.hi == a1.hi && a1 < a0)) {
+                            std::swap(a0, a1);
+                        }
+                        *out_key = {Shader::IR::Opcode::INotEqual, a0, a1};
+                        *out_val = !neg;
+                        return true;
+                    }
+                    case Shader::IR::Opcode::ULessThan:
+                        neg = !neg;
+                        [[fallthrough]];
+                    case Shader::IR::Opcode::UGreaterThanEqual:
+                        *out_key = {Shader::IR::Opcode::UGreaterThanEqual,
+                                    make_val_id(in->Arg(0)), make_val_id(in->Arg(1))};
+                        *out_val = !neg;
+                        return true;
+                    case Shader::IR::Opcode::UGreaterThan:
+                        neg = !neg;
+                        [[fallthrough]];
+                    case Shader::IR::Opcode::ULessThanEqual:
+                        *out_key = {Shader::IR::Opcode::UGreaterThanEqual,
+                                    make_val_id(in->Arg(1)), make_val_id(in->Arg(0))};
+                        *out_val = !neg;
+                        return true;
+                    case Shader::IR::Opcode::SLessThan:
+                        neg = !neg;
+                        [[fallthrough]];
+                    case Shader::IR::Opcode::SGreaterThanEqual:
+                        *out_key = {Shader::IR::Opcode::SGreaterThanEqual,
+                                    make_val_id(in->Arg(0)), make_val_id(in->Arg(1))};
+                        *out_val = !neg;
+                        return true;
+                    case Shader::IR::Opcode::SGreaterThan:
+                        neg = !neg;
+                        [[fallthrough]];
+                    case Shader::IR::Opcode::SLessThanEqual:
+                        *out_key = {Shader::IR::Opcode::SGreaterThanEqual,
+                                    make_val_id(in->Arg(1)), make_val_id(in->Arg(0))};
+                        *out_val = !neg;
+                        return true;
+                    default:
+                        *out_key = {Shader::IR::Opcode::Identity,
+                                    {0u, reinterpret_cast<uintptr_t>(in)}, {}};
+                        *out_val = !neg;
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            struct IfMergeEdge {
+                const Shader::IR::Block* header = nullptr;
+                const Shader::IR::Block* body_exit = nullptr;
+                PredFact then_fact{};
+                uint32_t loop_id = 0u;
+            };
+            std::unordered_map<const Shader::IR::Inst*, const Shader::IR::Block*> inst_block;
+            std::unordered_map<const Shader::IR::Block*, PredFactSet> block_facts;
+            std::unordered_map<const Shader::IR::Block*, uint32_t> block_loop_id;
+            std::unordered_map<const Shader::IR::Block*, IfMergeEdge> if_merge_map;
+            bool cfg_facts_built = false;
+            auto ensure_cfg_facts = [&]() {
+                if (cfg_facts_built) return;
+                cfg_facts_built = true;
+                for (const Shader::IR::Block* blk : program.blocks) {
+                    for (const Shader::IR::Inst& inst : blk->Instructions()) {
+                        const auto op = inst.GetOpcode();
+                        if (op == Shader::IR::Opcode::Phi ||
+                            op == Shader::IR::Opcode::GetCbufU32 ||
+                            op == Shader::IR::Opcode::GetCbufU32x2 ||
+                            op == Shader::IR::Opcode::WriteGlobal32 ||
+                            op == Shader::IR::Opcode::WriteGlobal64 ||
+                            op == Shader::IR::Opcode::WriteGlobal128 ||
+                            op == Shader::IR::Opcode::WriteStorage32 ||
+                            op == Shader::IR::Opcode::WriteStorage64 ||
+                            op == Shader::IR::Opcode::WriteStorage128) {
+                            inst_block.emplace(&inst, blk);
+                        }
+                    }
+                }
+                struct SyntaxIfFrame {
+                    const Shader::IR::Block* header = nullptr;
+                    const Shader::IR::Block* merge = nullptr;
+                    PredFact then_fact{};
+                    size_t saved_facts = 0;
+                    bool saved_live = true;
+                    uint32_t loop_id = 0u;
+                };
+                struct SyntaxLoopFrame {
+                    const Shader::IR::Block* merge = nullptr;
+                    size_t saved_facts = 0;
+                    bool saved_live = true;
+                    uint32_t saved_loop_id = 0u;
+                };
+                PredFactSet cur_facts{};
+                bool cur_live = true;
+                uint32_t cur_loop_id = 0u;
+                uint32_t next_loop_id = 1u;
+                const Shader::IR::Block* prev_block = nullptr;
+                std::vector<SyntaxIfFrame> if_stack;
+                std::vector<SyntaxLoopFrame> loop_stack;
+                for (const auto& node : program.syntax_list) {
+                    if (node.type == Shader::IR::AbstractSyntaxNode::Type::Block && node.data.block) {
+                        const Shader::IR::Block* b = node.data.block;
+                        block_facts[b] = cur_facts;
+                        block_loop_id[b] = cur_loop_id;
+                        prev_block = b;
+                    } else if (node.type == Shader::IR::AbstractSyntaxNode::Type::If) {
+                        const Shader::IR::Block* body = node.data.if_node.body;
+                        const Shader::IR::Block* header =
+                            (body && body->ImmPredecessors().size() == 1u)
+                                ? body->ImmPredecessors()[0]
+                                : prev_block;
+                        PredKey pk{};
+                        bool pv = false;
+                        PredFact tf{};
+                        if (canon_pred(node.data.if_node.cond, &pk, &pv)) {
+                            tf = {pk, pv};
+                        }
+                        if_stack.push_back({header, node.data.if_node.merge, tf,
+                                            cur_facts.count, cur_live, cur_loop_id});
+                        cur_facts.add(tf);
+                        cur_live = true;
+                        prev_block = nullptr;
+                    } else if (node.type == Shader::IR::AbstractSyntaxNode::Type::EndIf) {
+                        if (!if_stack.empty() && if_stack.back().merge == node.data.end_if.merge) {
+                            const SyntaxIfFrame f = if_stack.back();
+                            if_stack.pop_back();
+                            const bool body_exited = !cur_live;
+                            cur_facts.count = f.saved_facts;
+                            cur_live = f.saved_live;
+                            if (f.then_fact.key.valid() && f.header != nullptr && f.merge != nullptr) {
+                                const auto preds = f.merge->ImmPredecessors();
+                                if (body_exited || (preds.size() == 1u && preds[0] == f.header)) {
+                                    // Every path in the If body returned/exited: negated predicate dominates merge.
+                                    cur_facts.add({f.then_fact.key, !f.then_fact.val});
+                                } else if (preds.size() == 2u) {
+                                    if (preds[0] == f.header) {
+                                        if_merge_map[f.merge] = {f.header, preds[1], f.then_fact, f.loop_id};
+                                    } else if (preds[1] == f.header) {
+                                        if_merge_map[f.merge] = {f.header, preds[0], f.then_fact, f.loop_id};
+                                    }
+                                }
+                            }
+                        }
+                        prev_block = nullptr;
+                    } else if (node.type == Shader::IR::AbstractSyntaxNode::Type::Loop) {
+                        loop_stack.push_back({node.data.loop.merge, cur_facts.count, cur_live, cur_loop_id});
+                        cur_loop_id = next_loop_id++;
+                        prev_block = nullptr;
+                    } else if (node.type == Shader::IR::AbstractSyntaxNode::Type::Repeat) {
+                        if (!loop_stack.empty() && loop_stack.back().merge == node.data.repeat.merge) {
+                            cur_facts.count = loop_stack.back().saved_facts;
+                            cur_live = loop_stack.back().saved_live;
+                            cur_loop_id = loop_stack.back().saved_loop_id;
+                            loop_stack.pop_back();
+                        }
+                        prev_block = nullptr;
+                    } else if (node.type == Shader::IR::AbstractSyntaxNode::Type::Return ||
+                               node.type == Shader::IR::AbstractSyntaxNode::Type::Unreachable) {
+                        cur_live = false;
+                        prev_block = nullptr;
+                    } else {
+                        prev_block = nullptr;
+                    }
+                }
+            };
+            auto get_phi_edge_fact = [&](const Shader::IR::Inst* phi, size_t arm_idx,
+                                         uint32_t use_loop_id, PredFact* out_fact) -> bool {
+                const auto bi = inst_block.find(phi);
+                if (bi == inst_block.end()) return false;
+                const auto mi = if_merge_map.find(bi->second);
+                if (mi == if_merge_map.end()) return false;
+                if (mi->second.loop_id != 0u && mi->second.loop_id != use_loop_id) return false;
+                const Shader::IR::Block* pred_blk = phi->PhiBlock(arm_idx);
+                if (pred_blk == mi->second.header) {
+                    *out_fact = {mi->second.then_fact.key, !mi->second.then_fact.val};
+                    return true;
+                }
+                if (pred_blk == mi->second.body_exit) {
+                    *out_fact = mi->second.then_fact;
+                    return true;
+                }
+                return false;
+            };
+            auto get_inst_facts = [&](const Shader::IR::Inst* inst, PredFactSet* out_facts,
+                                      uint32_t* out_loop_id) {
+                const auto bi = inst_block.find(inst);
+                if (bi == inst_block.end()) {
+                    *out_facts = {};
+                    *out_loop_id = 0u;
+                    return;
+                }
+                const auto fi = block_facts.find(bi->second);
+                *out_facts = (fi != block_facts.end()) ? fi->second : PredFactSet{};
+                const auto li = block_loop_id.find(bi->second);
+                *out_loop_id = (li != block_loop_id.end()) ? li->second : 0u;
+            };
+
+            auto is_zero_or_undef = [](const Shader::IR::Value& v) -> bool {
+                if (v.IsImmediate()) return v.Type() == Shader::IR::Type::U32 && v.U32() == 0u;
+                return v.InstRecursive()->GetOpcode() == Shader::IR::Opcode::UndefU32;
+            };
+            auto is_wg_x = [](const Shader::IR::Value& v) -> bool {
+                if (v.IsImmediate()) return false;
+                const Shader::IR::Inst* in = v.InstRecursive();
+                if (in->GetOpcode() == Shader::IR::Opcode::CompositeExtractU32x3 &&
+                    in->Arg(1).IsImmediate() && in->Arg(1).U32() == 0u &&
+                    !in->Arg(0).IsImmediate()) {
+                    return in->Arg(0).InstRecursive()->GetOpcode() == Shader::IR::Opcode::WorkgroupId;
+                }
+                return false;
+            };
+            auto is_tid_x = [](const Shader::IR::Value& v, int depth, auto& self) -> bool {
+                if (v.IsImmediate() || depth > 6) return false;
+                const Shader::IR::Inst* in = v.InstRecursive();
+                switch (in->GetOpcode()) {
+                case Shader::IR::Opcode::CompositeExtractU32x3:
+                    return in->Arg(1).IsImmediate() && in->Arg(1).U32() == 0u &&
+                           !in->Arg(0).IsImmediate() &&
+                           in->Arg(0).InstRecursive()->GetOpcode() == Shader::IR::Opcode::LocalInvocationId;
+                case Shader::IR::Opcode::IAdd32:
+                case Shader::IR::Opcode::ISub32:
+                    return self(in->Arg(0), depth + 1, self) || self(in->Arg(1), depth + 1, self);
+                case Shader::IR::Opcode::Phi:
+                    for (size_t a = 0; a < in->NumArgs(); ++a) {
+                        if (self(in->Arg(a), depth + 1, self)) return true;
+                    }
+                    return false;
+                default:
+                    return false;
+                }
+            };
+            auto match_wg_base = [&](const Shader::IR::Value& v, const PredFactSet& facts,
+                                     uint32_t loop_id, uint32_t* out_bias,
+                                     int depth, auto& self) -> bool {
+                if (depth > 8) return false;
+                if (is_wg_x(v)) {
+                    *out_bias = 0u;
+                    return true;
+                }
+                if (v.IsImmediate()) return false;
+                const Shader::IR::Inst* in = v.InstRecursive();
+                if (in->GetOpcode() == Shader::IR::Opcode::IAdd32) {
+                    for (int k = 0; k < 2; ++k) {
+                        if (in->Arg(k ^ 1).IsImmediate() && is_wg_x(in->Arg(k))) {
+                            const int32_t imm = static_cast<int32_t>(in->Arg(k ^ 1).U32());
+                            if (imm < 0) {
+                                *out_bias = static_cast<uint32_t>(-imm);
+                                return true;
+                            }
+                        }
+                    }
+                } else if (in->GetOpcode() == Shader::IR::Opcode::ISub32) {
+                    if (in->Arg(1).IsImmediate() && is_wg_x(in->Arg(0))) {
+                        const uint32_t imm = in->Arg(1).U32();
+                        if (imm > 0u) {
+                            *out_bias = imm;
+                            return true;
+                        }
+                    }
+                } else if (in->GetOpcode() == Shader::IR::Opcode::Phi) {
+                    bool found = false;
+                    uint32_t bi = 0u;
+                    for (size_t a = 0; a < in->NumArgs(); ++a) {
+                        PredFact ef{};
+                        const bool has_ef = get_phi_edge_fact(in, a, loop_id, &ef);
+                        if (has_ef && facts.contradicts(ef)) continue;
+                        PredFactSet arm_facts = facts;
+                        if (has_ef) arm_facts.add(ef);
+                        uint32_t abi = 0u;
+                        if (!self(in->Arg(a), arm_facts, loop_id, &abi, depth + 1, self)) return false;
+                        if (!found) { bi = abi; found = true; }
+                        else if (bi != abi) return false;
+                    }
+                    if (found) {
+                        *out_bias = bi;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto match_wg_scaled = [&](const Shader::IR::Value& v, const PredFactSet& facts,
+                                       uint32_t loop_id, uint32_t* out_stride,
+                                       uint32_t* out_field, uint32_t* out_bias,
+                                       int depth, auto& self) -> bool {
+                if (v.IsImmediate() || depth > 10) return false;
+                const Shader::IR::Inst* in = v.InstRecursive();
+                const auto op = in->GetOpcode();
+                if (op == Shader::IR::Opcode::ShiftLeftLogical32 && in->Arg(1).IsImmediate()) {
+                    const uint32_t sh = in->Arg(1).U32();
+                    if (sh >= 4u && sh <= 6u &&
+                        match_wg_base(in->Arg(0), facts, loop_id, out_bias, 0, match_wg_base)) {
+                        *out_stride = 1u << sh;
+                        *out_field = 0u;
+                        return true;
+                    }
+                } else if (op == Shader::IR::Opcode::IMul32) {
+                    for (int k = 0; k < 2; ++k) {
+                        if (in->Arg(k ^ 1).IsImmediate()) {
+                            const uint32_t mul = in->Arg(k ^ 1).U32();
+                            if ((mul == 16u || mul == 24u || mul == 32u || mul == 48u || mul == 64u) &&
+                                match_wg_base(in->Arg(k), facts, loop_id, out_bias, 0, match_wg_base)) {
+                                *out_stride = mul;
+                                *out_field = 0u;
+                                return true;
+                            }
+                        }
+                    }
+                } else if (op == Shader::IR::Opcode::IAdd32) {
+                    for (int k = 0; k < 2; ++k) {
+                        if (in->Arg(k ^ 1).IsImmediate()) {
+                            uint32_t st = 0u, fo = 0u, bi = 0u;
+                            if (self(in->Arg(k), facts, loop_id, &st, &fo, &bi, depth + 1, self)) {
+                                const uint32_t nfo = fo + in->Arg(k ^ 1).U32();
+                                if (nfo < st && (nfo & 3u) == 0u) {
+                                    *out_stride = st;
+                                    *out_field = nfo;
+                                    *out_bias = bi;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                } else if (op == Shader::IR::Opcode::Phi) {
+                    bool found = false;
+                    uint32_t st = 0u, fo = 0u, bi = 0u;
+                    for (size_t a = 0; a < in->NumArgs(); ++a) {
+                        PredFact ef{};
+                        const bool has_ef = get_phi_edge_fact(in, a, loop_id, &ef);
+                        if (has_ef && facts.contradicts(ef)) continue;
+                        const auto av = in->Arg(a);
+                        if (is_zero_or_undef(av)) continue;
+                        PredFactSet arm_facts = facts;
+                        if (has_ef) arm_facts.add(ef);
+                        uint32_t ast = 0u, afo = 0u, abi = 0u;
+                        if (!self(av, arm_facts, loop_id, &ast, &afo, &abi, depth + 1, self)) return false;
+                        if (!found) {
+                            st = ast; fo = afo; bi = abi; found = true;
+                        } else if (st != ast || fo != afo || bi != abi) {
+                            return false;
+                        }
+                    }
+                    if (found) {
+                        *out_stride = st;
+                        *out_field = fo;
+                        *out_bias = bi;
+                        return true;
+                    }
+                } else if (op == Shader::IR::Opcode::SelectU32) {
+                    const auto tv = in->Arg(1);
+                    const auto fv = in->Arg(2);
+                    if (is_zero_or_undef(tv)) {
+                        return self(fv, facts, loop_id, out_stride, out_field, out_bias, depth + 1, self);
+                    }
+                    if (is_zero_or_undef(fv)) {
+                        return self(tv, facts, loop_id, out_stride, out_field, out_bias, depth + 1, self);
+                    }
+                }
+                return false;
+            };
+
+            struct DescCbufRead {
+                const Shader::IR::Inst* inst;
+                uint32_t cb;
+                uint32_t stride;
+                uint32_t field;
+                uint32_t bias;
+                bool is_vec2;
+            };
+            bool bt_ok = true;
+            [[maybe_unused]] const char* bt_reject_reason = nullptr; // Development diagnostics only.
+            uint32_t write_128_cnt = 0u, write_64_cnt = 0u, write_32_cnt = 0u;
+            uint32_t load_cnt = 0u;
+            std::vector<const Shader::IR::Inst*> cand_cbuf_reads;
+            std::vector<DescCbufRead> desc_reads;
+            std::vector<const Shader::IR::Inst*> all_writes;
+            std::vector<const Shader::IR::Inst*> all_cmp_insts;
+            std::vector<const Shader::IR::Inst*> all_mask_insts;
+
+            for (const Shader::IR::Block* blk : program.blocks) {
+                for (const Shader::IR::Inst& inst : blk->Instructions()) {
+                    const auto op = inst.GetOpcode();
+                    if ((op >= Shader::IR::Opcode::SharedAtomicIAdd32 &&
+                         op <= Shader::IR::Opcode::StorageAtomicMaxF32x2) ||
+                        op == Shader::IR::Opcode::WriteGlobalU8 || op == Shader::IR::Opcode::WriteGlobalS8 ||
+                        op == Shader::IR::Opcode::WriteGlobalU16 || op == Shader::IR::Opcode::WriteGlobalS16 ||
+                        op == Shader::IR::Opcode::WriteStorageU8 || op == Shader::IR::Opcode::WriteStorageS8 ||
+                        op == Shader::IR::Opcode::WriteStorageU16 || op == Shader::IR::Opcode::WriteStorageS16 ||
+                        op == Shader::IR::Opcode::LoadGlobalU8 || op == Shader::IR::Opcode::LoadGlobalS8 ||
+                        op == Shader::IR::Opcode::LoadGlobalU16 || op == Shader::IR::Opcode::LoadGlobalS16 ||
+                        op == Shader::IR::Opcode::LoadStorageU8 || op == Shader::IR::Opcode::LoadStorageS8 ||
+                        op == Shader::IR::Opcode::LoadStorageU16 || op == Shader::IR::Opcode::LoadStorageS16 ||
+                        op == Shader::IR::Opcode::WriteSharedU8 || op == Shader::IR::Opcode::WriteSharedU16 ||
+                        op == Shader::IR::Opcode::WriteSharedU32 || op == Shader::IR::Opcode::WriteSharedU64 ||
+                        op == Shader::IR::Opcode::WriteSharedU128 || op == Shader::IR::Opcode::WriteLocal ||
+                        op == Shader::IR::Opcode::Barrier || op == Shader::IR::Opcode::BarrierVoteInit ||
+                        op == Shader::IR::Opcode::BarrierVote) {
+                        bt_ok = false;
+                        break;
+                    }
+                    if (op == Shader::IR::Opcode::WriteGlobal128 || op == Shader::IR::Opcode::WriteStorage128) {
+                        ++write_128_cnt;
+                        all_writes.push_back(&inst);
+                    } else if (op == Shader::IR::Opcode::WriteGlobal64 || op == Shader::IR::Opcode::WriteStorage64) {
+                        ++write_64_cnt;
+                        all_writes.push_back(&inst);
+                    } else if (op == Shader::IR::Opcode::WriteGlobal32 || op == Shader::IR::Opcode::WriteStorage32) {
+                        ++write_32_cnt;
+                        all_writes.push_back(&inst);
+                    } else if (op == Shader::IR::Opcode::LoadGlobal32 || op == Shader::IR::Opcode::LoadGlobal64 ||
+                               op == Shader::IR::Opcode::LoadGlobal128 || op == Shader::IR::Opcode::LoadStorage32 ||
+                               op == Shader::IR::Opcode::LoadStorage64 || op == Shader::IR::Opcode::LoadStorage128) {
+                        ++load_cnt;
+                    } else if ((op == Shader::IR::Opcode::GetCbufU32 || op == Shader::IR::Opcode::GetCbufU32x2) &&
+                               inst.Arg(0).IsImmediate() && inst.Arg(0).U32() < 18u && !inst.Arg(1).IsImmediate()) {
+                        cand_cbuf_reads.push_back(&inst);
+                    } else if (op == Shader::IR::Opcode::ULessThan || op == Shader::IR::Opcode::SLessThan ||
+                               op == Shader::IR::Opcode::UGreaterThan || op == Shader::IR::Opcode::SGreaterThan ||
+                               op == Shader::IR::Opcode::ULessThanEqual || op == Shader::IR::Opcode::SLessThanEqual ||
+                               op == Shader::IR::Opcode::UGreaterThanEqual || op == Shader::IR::Opcode::SGreaterThanEqual) {
+                        all_cmp_insts.push_back(&inst);
+                    } else if (op == Shader::IR::Opcode::BitwiseAnd32 || op == Shader::IR::Opcode::BitFieldUExtract) {
+                        all_mask_insts.push_back(&inst);
+                    }
+                }
+                if (!bt_ok) break;
+            }
+
+            if (bt_ok && !all_writes.empty() && !cand_cbuf_reads.empty() && !all_mask_insts.empty()) {
+                ensure_cfg_facts();
+                for (const Shader::IR::Inst* ci : cand_cbuf_reads) {
+                    PredFactSet cf{};
+                    uint32_t cloop = 0u;
+                    get_inst_facts(ci, &cf, &cloop);
+                    uint32_t st = 0u, fo = 0u, bi = 0u;
+                    if (match_wg_scaled(ci->Arg(1), cf, cloop, &st, &fo, &bi, 0, match_wg_scaled)) {
+                        desc_reads.push_back({ci, ci->Arg(0).U32(), st, fo, bi,
+                                              ci->GetOpcode() == Shader::IR::Opcode::GetCbufU32x2});
+                    }
+                }
+                if (desc_reads.empty()) {
+#ifndef MARIACHII_PUBLIC_BUILD
+                    auto refs_wg_x = [](const Shader::IR::Value& v, int depth, auto& self) -> bool {
+                        if (v.IsImmediate() || depth > 8) return false;
+                        const Shader::IR::Inst* in = v.InstRecursive();
+                        if (in->GetOpcode() == Shader::IR::Opcode::WorkgroupId) return true;
+                        for (size_t a = 0; a < in->NumArgs() && a < 4u; ++a) {
+                            if (self(in->Arg(a), depth + 1, self)) return true;
+                        }
+                        return false;
+                    };
+                    bool any_wg_cb = false;
+                    for (const Shader::IR::Inst* ci : cand_cbuf_reads) {
+                        if (refs_wg_x(ci->Arg(1), 0, refs_wg_x)) { any_wg_cb = true; break; }
+                    }
+                    if (any_wg_cb) {
+                        static std::atomic<uint32_t> s_bt_nodesc_logs{0};
+                        if (s_bt_nodesc_logs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+                            platform::Log(
+                                "batch_transfer: rejected cs=0x%llx reason=no_desc_reads cand_cb=%zu "
+                                "if_merges=%zu writes=%zu masks=%zu cmps=%zu",
+                                static_cast<unsigned long long>(shader_gpu_va),
+                                cand_cbuf_reads.size(), if_merge_map.size(),
+                                all_writes.size(), all_mask_insts.size(), all_cmp_insts.size());
+                        }
+                    }
+#endif
+                }
+            }
+
+            if (bt_ok && !all_writes.empty() && !desc_reads.empty() && !all_mask_insts.empty()) {
+                // Pick the unique primary table bank (bias == 0) with a valid stride in {16,24,32,48,64}.
+                uint32_t base_cb = 0xFFu;
+                uint32_t bt_stride = 0u;
+                uint32_t ovf_cb = 0xFFu;
+                uint32_t ovf_wg = 0u;
+                uint32_t dst_off = 0xFFu;
+                uint32_t src_off = 0xFFu;
+                uint32_t count_off = 0xFFu;
+                uint32_t op_off = 0xFFu;
+                uint32_t op_mask_union = 0u;
+                uint32_t tail_mask = 0u;
+                uint32_t tail_shift = 0u;
+                uint8_t ev_w128[2]{}, ev_w32[2]{}, ev_fill[2]{}, ev_copy[2]{};
+
+                for (const auto& dr : desc_reads) {
+                    if (dr.bias == 0u) {
+                        if (base_cb == 0xFFu) {
+                            base_cb = dr.cb;
+                            bt_stride = dr.stride;
+                        } else if (dr.cb != base_cb || dr.stride != bt_stride) {
+                            bt_ok = false;
+                            bt_reject_reason = "cb_or_stride_mismatch";
+                            break;
+                        }
+                    }
+                }
+                if (bt_ok && base_cb < 18u && bt_stride >= 24u) {
+                    for (const auto& dr : desc_reads) {
+                        if (dr.bias == 0u) continue;
+                        if (dr.stride != bt_stride || dr.cb == base_cb || dr.cb >= 18u ||
+                            static_cast<uint64_t>(dr.bias) * bt_stride != 65536ull) {
+                            bt_ok = false;
+                            bt_reject_reason = "bad_overflow_cb_or_bias";
+                            break;
+                        }
+                        if (ovf_cb == 0xFFu) {
+                            ovf_cb = dr.cb;
+                            ovf_wg = dr.bias;
+                        } else if (dr.cb != ovf_cb || dr.bias != ovf_wg) {
+                            bt_ok = false;
+                            bt_reject_reason = "bad_overflow_cb_or_bias";
+                            break;
+                        }
+                    }
+                } else if (bt_ok) {
+                    bt_ok = false;
+                    bt_reject_reason = "bad_base_cb_or_stride";
+                }
+
+                // Determine dst_off from consecutive written SSBO slots on base_cb (or WriteGlobal traces).
+                uint32_t src_ssbo_off = 0xFFu;
+                if (bt_ok) {
+                    for (const auto& sd : program.info.storage_buffers_descriptors) {
+                        if (sd.indirect_offset != ~0u) continue;
+                        if (sd.cbuf_index != base_cb && sd.cbuf_index != ovf_cb) {
+                            bt_ok = false;
+                            bt_reject_reason = "bad_ssbo_layout";
+                            break;
+                        }
+                        const uint32_t fo = sd.cbuf_offset % bt_stride;
+                        if (sd.is_written) {
+                            if (dst_off == 0xFFu) dst_off = fo;
+                            else if (dst_off != fo) {
+                                bt_ok = false;
+                                bt_reject_reason = "bad_ssbo_layout";
+                                break;
+                            }
+                        } else {
+                            if (src_ssbo_off == 0xFFu) src_ssbo_off = fo;
+                            else if (src_ssbo_off != fo) {
+                                bt_ok = false;
+                                bt_reject_reason = "bad_ssbo_layout";
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Identify which field offset feeds count (compared against TID.x) and which feeds op (masked).
+                auto trace_desc_field = [&](const Shader::IR::Value& v, const PredFactSet& facts,
+                                            uint32_t loop_id, uint32_t* out_fo,
+                                            int depth, auto& self) -> bool {
+                    if (v.IsImmediate() || depth > 12) return false;
+                    const Shader::IR::Inst* in = v.InstRecursive();
+                    const auto op = in->GetOpcode();
+                    if (op == Shader::IR::Opcode::GetCbufU32 || op == Shader::IR::Opcode::GetCbufU32x2) {
+                        if (!in->Arg(0).IsImmediate()) return false;
+                        const uint32_t cb = in->Arg(0).U32();
+                        if (cb != base_cb && cb != ovf_cb) return false;
+                        if (op == Shader::IR::Opcode::GetCbufU32x2) return false;
+                        PredFactSet cf = facts;
+                        PredFactSet inst_f{};
+                        uint32_t iloop = loop_id;
+                        get_inst_facts(in, &inst_f, &iloop);
+                        cf.merge_from(inst_f);
+                        uint32_t st = 0u, fo = 0u, bi = 0u;
+                        if (!match_wg_scaled(in->Arg(1), cf, iloop, &st, &fo, &bi, 0, match_wg_scaled)) return false;
+                        if (st != bt_stride) return false;
+                        *out_fo = fo;
+                        return true;
+                    }
+                    if (op == Shader::IR::Opcode::CompositeExtractU32x2 && in->Arg(1).IsImmediate() &&
+                        !in->Arg(0).IsImmediate()) {
+                        const Shader::IR::Inst* src = in->Arg(0).InstRecursive();
+                        if (src->GetOpcode() == Shader::IR::Opcode::GetCbufU32x2 &&
+                            src->Arg(0).IsImmediate()) {
+                            const uint32_t cb = src->Arg(0).U32();
+                            if (cb != base_cb && cb != ovf_cb) return false;
+                            PredFactSet cf = facts;
+                            PredFactSet inst_f{};
+                            uint32_t iloop = loop_id;
+                            get_inst_facts(src, &inst_f, &iloop);
+                            cf.merge_from(inst_f);
+                            uint32_t st = 0u, fo = 0u, bi = 0u;
+                            if (!match_wg_scaled(src->Arg(1), cf, iloop, &st, &fo, &bi, 0, match_wg_scaled)) return false;
+                            if (st != bt_stride) return false;
+                            *out_fo = fo + in->Arg(1).U32() * 4u;
+                            return true;
+                        }
+                        return false;
+                    }
+                    if (op == Shader::IR::Opcode::Phi) {
+                        bool any = false;
+                        uint32_t fo = 0u;
+                        for (size_t a = 0; a < in->NumArgs(); ++a) {
+                            PredFact ef{};
+                            const bool has_ef = get_phi_edge_fact(in, a, loop_id, &ef);
+                            if (has_ef && facts.contradicts(ef)) continue;
+                            const auto av = in->Arg(a);
+                            if (is_zero_or_undef(av)) continue;
+                            PredFactSet arm_facts = facts;
+                            if (has_ef) arm_facts.add(ef);
+                            uint32_t afo = 0u;
+                            if (!self(av, arm_facts, loop_id, &afo, depth + 1, self)) return false;
+                            if (!any) { fo = afo; any = true; }
+                            else if (fo != afo) return false;
+                        }
+                        if (any) { *out_fo = fo; return true; }
+                    } else if (op == Shader::IR::Opcode::SelectU32) {
+                        uint32_t f1 = 0u, f2 = 0u;
+                        const bool ok1 = self(in->Arg(1), facts, loop_id, &f1, depth + 1, self);
+                        const bool ok2 = self(in->Arg(2), facts, loop_id, &f2, depth + 1, self);
+                        if (ok1 && ok2 && f1 == f2) { *out_fo = f1; return true; }
+                        if (ok1 && is_zero_or_undef(in->Arg(2))) { *out_fo = f1; return true; }
+                        if (ok2 && is_zero_or_undef(in->Arg(1))) { *out_fo = f2; return true; }
+                    }
+                    return false;
+                };
+
+                std::vector<std::pair<const Shader::IR::Inst*, uint32_t>> op_bit_tests;
+                if (bt_ok) {
+                    const PredFactSet empty_facts{};
+                    for (const auto* ci : all_cmp_insts) {
+                        for (int k = 0; k < 2; ++k) {
+                            uint32_t fo = 0u;
+                            if (is_tid_x(ci->Arg(k), 0, is_tid_x) &&
+                                trace_desc_field(ci->Arg(k ^ 1), empty_facts, 0u, &fo, 0, trace_desc_field)) {
+                                if (count_off == 0xFFu) count_off = fo;
+                                else if (count_off != fo) { bt_ok = false; bt_reject_reason = "count_off_mismatch"; }
+                            }
+                        }
+                    }
+                    for (const auto* mi : all_mask_insts) {
+                        uint32_t fo = 0u;
+                        uint32_t mask = 0u;
+                        bool matched = false;
+                        if (mi->GetOpcode() == Shader::IR::Opcode::BitwiseAnd32) {
+                            for (int k = 0; k < 2; ++k) {
+                                if (mi->Arg(k ^ 1).IsImmediate() &&
+                                    trace_desc_field(mi->Arg(k), empty_facts, 0u, &fo, 0, trace_desc_field)) {
+                                    mask = mi->Arg(k ^ 1).U32();
+                                    matched = (mask != 0u);
+                                    break;
+                                }
+                            }
+                        } else if (mi->GetOpcode() == Shader::IR::Opcode::BitFieldUExtract &&
+                                   mi->Arg(1).IsImmediate() && mi->Arg(2).IsImmediate()) {
+                            const uint32_t off = mi->Arg(1).U32();
+                            const uint32_t cnt = mi->Arg(2).U32();
+                            if (cnt > 0u && off + cnt <= 32u &&
+                                trace_desc_field(mi->Arg(0), empty_facts, 0u, &fo, 0, trace_desc_field)) {
+                                // Ignore 16-bit hi/lo splits of non-op descriptor fields (emulated 64-bit addr math).
+                                if (cnt == 16u && (off == 0u || off == 16u) &&
+                                    (fo == count_off || fo == dst_off || fo == src_ssbo_off)) {
+                                    continue;
+                                }
+                                mask = (cnt == 32u) ? 0xFFFFFFFFu : (((1u << cnt) - 1u) << off);
+                                matched = true;
+                            }
+                        }
+                        if (!matched) continue;
+                        if (op_off == 0xFFu) op_off = fo;
+                        else if (op_off != fo) { bt_ok = false; bt_reject_reason = "op_off_mismatch"; break; }
+                        op_mask_union |= mask;
+                        if (__builtin_popcount(mask) == 1) {
+                            op_bit_tests.push_back({mi, mask});
+                        } else {
+                            if (tail_mask == 0u) {
+                                tail_mask = mask;
+                                tail_shift = static_cast<uint32_t>(__builtin_ctz(mask));
+                                // Tail count must be a contiguous low-bit range (e.g. 2 bits = 0..3 dwords).
+                                const uint32_t norm = tail_mask >> tail_shift;
+                                if (norm != 3u) { bt_ok = false; bt_reject_reason = "bad_tail_mask"; break; }
+                            } else if (tail_mask != mask) {
+                                bt_ok = false;
+                                bt_reject_reason = "bad_tail_mask";
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Determine src_off from dataflow purity of every write value (and fallback src_ssbo_off).
+                src_off = src_ssbo_off;
+                bool saw_copy = false, saw_fill = false;
+                auto check_write_val = [&](const Shader::IR::Value& v, const PredFactSet& facts,
+                                           uint32_t loop_id, int depth, auto& self) -> bool {
+                    if (depth > 14) return false;
+                    if (v.IsImmediate()) return (v.U32() == 0u); // OOB SSBO lookup sentinel
+                    const Shader::IR::Inst* in = v.InstRecursive();
+                    switch (in->GetOpcode()) {
+                    case Shader::IR::Opcode::LoadGlobal32:
+                    case Shader::IR::Opcode::LoadGlobal64:
+                    case Shader::IR::Opcode::LoadGlobal128:
+                    case Shader::IR::Opcode::LoadStorage32:
+                    case Shader::IR::Opcode::LoadStorage64:
+                    case Shader::IR::Opcode::LoadStorage128:
+                        saw_copy = true;
+                        return true;
+                    case Shader::IR::Opcode::CompositeConstructU32x2:
+                    case Shader::IR::Opcode::CompositeConstructU32x3:
+                    case Shader::IR::Opcode::CompositeConstructU32x4:
+                        for (size_t a = 0; a < in->NumArgs(); ++a) {
+                            if (!self(in->Arg(a), facts, loop_id, depth + 1, self)) return false;
+                        }
+                        return true;
+                    case Shader::IR::Opcode::CompositeExtractU32x2:
+                    case Shader::IR::Opcode::CompositeExtractU32x3:
+                    case Shader::IR::Opcode::CompositeExtractU32x4: {
+                        uint32_t fo = 0u;
+                        if (in->GetOpcode() == Shader::IR::Opcode::CompositeExtractU32x2 &&
+                            in->Arg(1).IsImmediate() && in->Arg(1).U32() == 0u &&
+                            trace_desc_field(v, facts, loop_id, &fo, 0, trace_desc_field)) {
+                            if (fo == count_off || fo == op_off || fo == dst_off || fo + 8u > bt_stride) return false;
+                            if (src_off == 0xFFu) src_off = fo;
+                            else if (src_off != fo) return false;
+                            saw_fill = true;
+                            return true;
+                        }
+                        return self(in->Arg(0), facts, loop_id, depth + 1, self);
+                    }
+                    case Shader::IR::Opcode::GetCbufU32: {
+                        uint32_t fo = 0u;
+                        if (!trace_desc_field(v, facts, loop_id, &fo, 0, trace_desc_field)) return false;
+                        if (fo == count_off || fo == op_off || fo == dst_off || fo + 8u > bt_stride) return false;
+                        if (src_off == 0xFFu) src_off = fo;
+                        else if (src_off != fo) return false;
+                        saw_fill = true;
+                        return true;
+                    }
+                    case Shader::IR::Opcode::Phi: {
+                        bool ok_p = false;
+                        for (size_t a = 0; a < in->NumArgs(); ++a) {
+                            PredFact ef{};
+                            const bool has_ef = get_phi_edge_fact(in, a, loop_id, &ef);
+                            if (has_ef && facts.contradicts(ef)) continue;
+                            const auto av = in->Arg(a);
+                            if (is_zero_or_undef(av)) continue;
+                            PredFactSet arm_facts = facts;
+                            if (has_ef) arm_facts.add(ef);
+                            if (!self(av, arm_facts, loop_id, depth + 1, self)) return false;
+                            ok_p = true;
+                        }
+                        return ok_p;
+                    }
+                    case Shader::IR::Opcode::SelectU32: {
+                        PredKey sk{};
+                        bool sv = false;
+                        if (canon_pred(in->Arg(0), &sk, &sv)) {
+                            const PredFact sf{sk, sv};
+                            const PredFact nsf{sk, !sv};
+                            bool ok_s = false;
+                            if (!facts.contradicts(sf)) {
+                                PredFactSet tf = facts;
+                                tf.add(sf);
+                                if (!self(in->Arg(1), tf, loop_id, depth + 1, self)) return false;
+                                ok_s = true;
+                            }
+                            if (!facts.contradicts(nsf)) {
+                                PredFactSet ff = facts;
+                                ff.add(nsf);
+                                if (!self(in->Arg(2), ff, loop_id, depth + 1, self)) return false;
+                                ok_s = true;
+                            }
+                            return ok_s;
+                        }
+                        const bool ok1 = self(in->Arg(1), facts, loop_id, depth + 1, self);
+                        const bool ok2 = self(in->Arg(2), facts, loop_id, depth + 1, self);
+                        return ok1 && ok2;
+                    }
+                    default:
+                        return false;
+                    }
+                };
+                if (bt_ok && dst_off != 0xFFu && count_off != 0xFFu && op_off != 0xFFu) {
+                    for (const auto* wi : all_writes) {
+                        const Shader::IR::Value wval =
+                            (wi->GetOpcode() == Shader::IR::Opcode::WriteGlobal32 ||
+                             wi->GetOpcode() == Shader::IR::Opcode::WriteGlobal64 ||
+                             wi->GetOpcode() == Shader::IR::Opcode::WriteGlobal128)
+                                ? wi->Arg(1)
+                                : wi->Arg(2);
+                        PredFactSet wf{};
+                        uint32_t wloop = 0u;
+                        get_inst_facts(wi, &wf, &wloop);
+                        if (!check_write_val(wval, wf, wloop, 0, check_write_val)) {
+                            bt_ok = false;
+                            bt_reject_reason = "bad_write_val";
+                            break;
+                        }
+                    }
+                } else if (bt_ok) {
+                    bt_ok = false;
+                    bt_reject_reason = "missing_dst_count_op";
+                }
+
+                // Resolve vec_bit (guards 128-bit vs 32-bit writes) and fill_bit (guards fill vs copy)
+                // directly from program.syntax_list facts, Phi merge predicates, and SelectU32 predicates.
+                uint32_t single_bits_mask = op_mask_union & ~tail_mask;
+                if (bt_ok && src_off != 0xFFu && (saw_copy || saw_fill) &&
+                    __builtin_popcount(single_bits_mask) == 2 &&
+                    dst_off + 8u <= bt_stride && src_off + 8u <= bt_stride &&
+                    count_off + 4u <= bt_stride && op_off + 4u <= bt_stride &&
+                    dst_off != src_off && dst_off != count_off && dst_off != op_off &&
+                    src_off != count_off && src_off != op_off && count_off != op_off &&
+                    write_128_cnt > 0u && write_32_cnt > 0u) {
+                    const uint32_t b0_mask = single_bits_mask & (~single_bits_mask + 1u);
+                    const uint32_t b1_mask = single_bits_mask ^ b0_mask;
+                    auto bit_idx = [](uint32_t m) -> uint8_t { return static_cast<uint8_t>(__builtin_ctz(m)); };
+                    auto pred_key_to_op_bit = [&](const PredKey& pk, uint8_t* out_idx) -> bool {
+                        if (pk.op != Shader::IR::Opcode::INotEqual || pk.a0.hi != 0u ||
+                            pk.a1.hi != 1u || pk.a1.lo != 0u) {
+                            return false;
+                        }
+                        const auto* mi = reinterpret_cast<const Shader::IR::Inst*>(pk.a0.lo);
+                        for (const auto& bt_item : op_bit_tests) {
+                            if (bt_item.first == mi) {
+                                if (bt_item.second == b0_mask) { *out_idx = 0u; return true; }
+                                if (bt_item.second == b1_mask) { *out_idx = 1u; return true; }
+                            }
+                        }
+                        return false;
+                    };
+                    auto match_op_bit_cond = [&](const Shader::IR::Value& cond, uint8_t* out_idx,
+                                                 bool* out_active) -> bool {
+                        PredKey pk{};
+                        bool pv = false;
+                        if (!canon_pred(cond, &pk, &pv)) return false;
+                        if (!pred_key_to_op_bit(pk, out_idx)) return false;
+                        *out_active = pv;
+                        return true;
+                    };
+                    // Returns bitmask: bit 0 = fill (desc[src_off]), bit 1 = copy (LoadGlobal/LoadStorage).
+                    auto classify_val = [&](const Shader::IR::Value& v, const PredFactSet& facts,
+                                            uint32_t loop_id, int depth, auto& self) -> uint8_t {
+                        if (v.IsImmediate() || depth > 12) return 0u;
+                        const Shader::IR::Inst* in = v.InstRecursive();
+                        const auto op = in->GetOpcode();
+                        if (op == Shader::IR::Opcode::LoadGlobal32 || op == Shader::IR::Opcode::LoadGlobal64 ||
+                            op == Shader::IR::Opcode::LoadGlobal128 || op == Shader::IR::Opcode::LoadStorage32 ||
+                            op == Shader::IR::Opcode::LoadStorage64 || op == Shader::IR::Opcode::LoadStorage128) {
+                            return 2u;
+                        }
+                        if (op == Shader::IR::Opcode::GetCbufU32 || op == Shader::IR::Opcode::CompositeExtractU32x2) {
+                            uint32_t fo = 0u;
+                            if (trace_desc_field(v, facts, loop_id, &fo, 0, trace_desc_field) && fo == src_off) {
+                                return 1u;
+                            }
+                            return (op == Shader::IR::Opcode::CompositeExtractU32x2)
+                                       ? self(in->Arg(0), facts, loop_id, depth + 1, self)
+                                       : 0u;
+                        }
+                        if (op == Shader::IR::Opcode::Phi) {
+                            uint8_t cls = 0u;
+                            for (size_t a = 0; a < in->NumArgs(); ++a) {
+                                PredFact ef{};
+                                const bool has_ef = get_phi_edge_fact(in, a, loop_id, &ef);
+                                if (has_ef && facts.contradicts(ef)) continue;
+                                const auto av = in->Arg(a);
+                                if (is_zero_or_undef(av)) continue;
+                                PredFactSet arm_facts = facts;
+                                if (has_ef) arm_facts.add(ef);
+                                cls |= self(av, arm_facts, loop_id, depth + 1, self);
+                            }
+                            return cls;
+                        }
+                        if (op == Shader::IR::Opcode::SelectU32) {
+                            PredKey sk{};
+                            bool sv = false;
+                            if (canon_pred(in->Arg(0), &sk, &sv)) {
+                                const PredFact sf{sk, sv};
+                                const PredFact nsf{sk, !sv};
+                                uint8_t cls = 0u;
+                                if (!facts.contradicts(sf)) {
+                                    PredFactSet tf = facts;
+                                    tf.add(sf);
+                                    cls |= self(in->Arg(1), tf, loop_id, depth + 1, self);
+                                }
+                                if (!facts.contradicts(nsf)) {
+                                    PredFactSet ff = facts;
+                                    ff.add(nsf);
+                                    cls |= self(in->Arg(2), ff, loop_id, depth + 1, self);
+                                }
+                                return cls;
+                            }
+                            return static_cast<uint8_t>(
+                                self(in->Arg(1), facts, loop_id, depth + 1, self) |
+                                self(in->Arg(2), facts, loop_id, depth + 1, self));
+                        }
+                        uint8_t cls = 0u;
+                        for (size_t a = 0; a < in->NumArgs() && a < 4u; ++a) {
+                            cls |= self(in->Arg(a), facts, loop_id, depth + 1, self);
+                        }
+                        return cls;
+                    };
+                    // Evidence masks: [0]=b0, [1]=b1; bits: 1=seen_true, 2=seen_false
+                    std::vector<const Shader::IR::Inst*> visited_phis;
+                    auto walk_write_phi_evidence = [&](const Shader::IR::Value& v, const PredFactSet& facts,
+                                                       uint32_t loop_id, int depth, auto& self) -> void {
+                        if (v.IsImmediate() || depth > 8) return;
+                        const Shader::IR::Inst* in = v.InstRecursive();
+                        const auto op = in->GetOpcode();
+                        if (op == Shader::IR::Opcode::CompositeConstructU32x2 ||
+                            op == Shader::IR::Opcode::CompositeConstructU32x3 ||
+                            op == Shader::IR::Opcode::CompositeConstructU32x4) {
+                            for (size_t a = 0; a < in->NumArgs(); ++a) {
+                                self(in->Arg(a), facts, loop_id, depth + 1, self);
+                            }
+                            return;
+                        }
+                        if (op == Shader::IR::Opcode::CompositeExtractU32x2 ||
+                            op == Shader::IR::Opcode::CompositeExtractU32x3 ||
+                            op == Shader::IR::Opcode::CompositeExtractU32x4) {
+                            self(in->Arg(0), facts, loop_id, depth + 1, self);
+                            return;
+                        }
+                        if (op == Shader::IR::Opcode::Phi) {
+                            if (visited_phis.size() >= 64u ||
+                                std::find(visited_phis.begin(), visited_phis.end(), in) != visited_phis.end()) {
+                                return;
+                            }
+                            visited_phis.push_back(in);
+                            const auto bi = inst_block.find(in);
+                            if (bi != inst_block.end()) {
+                                const auto mi = if_merge_map.find(bi->second);
+                                uint8_t bidx = 0xFFu;
+                                const bool is_op_bit_merge =
+                                    mi != if_merge_map.end() &&
+                                    (mi->second.loop_id == 0u || mi->second.loop_id == loop_id) &&
+                                    pred_key_to_op_bit(mi->second.then_fact.key, &bidx);
+                                for (size_t a = 0; a < in->NumArgs(); ++a) {
+                                    PredFact ef{};
+                                    const bool has_ef = get_phi_edge_fact(in, a, loop_id, &ef);
+                                    if (has_ef && facts.contradicts(ef)) continue;
+                                    const auto av = in->Arg(a);
+                                    if (is_zero_or_undef(av)) continue;
+                                    PredFactSet arm_facts = facts;
+                                    if (has_ef) arm_facts.add(ef);
+                                    if (is_op_bit_merge && has_ef) {
+                                        const uint8_t cls = classify_val(av, arm_facts, loop_id, 0, classify_val);
+                                        if (cls == 1u) ev_fill[bidx] |= (ef.val ? 1u : 2u);
+                                        else if (cls == 2u) ev_copy[bidx] |= (ef.val ? 1u : 2u);
+                                    }
+                                    self(av, arm_facts, loop_id, depth + 1, self);
+                                }
+                            }
+                        }
+                    };
+
+                    for (const Shader::IR::Block* blk : program.blocks) {
+                        const auto fi = block_facts.find(blk);
+                        const PredFactSet bf = (fi != block_facts.end()) ? fi->second : PredFactSet{};
+                        const auto li = block_loop_id.find(blk);
+                        const uint32_t bloop = (li != block_loop_id.end()) ? li->second : 0u;
+                        for (const Shader::IR::Inst& inst : blk->Instructions()) {
+                            const auto op = inst.GetOpcode();
+                            const bool is_w128 = (op == Shader::IR::Opcode::WriteGlobal128 || op == Shader::IR::Opcode::WriteStorage128);
+                            const bool is_w32  = (op == Shader::IR::Opcode::WriteGlobal32  || op == Shader::IR::Opcode::WriteStorage32);
+                            const bool is_w64  = (op == Shader::IR::Opcode::WriteGlobal64  || op == Shader::IR::Opcode::WriteStorage64);
+                            if (is_w128 || is_w32 || is_w64) {
+                                const bool is_glob = (op == Shader::IR::Opcode::WriteGlobal32 ||
+                                                      op == Shader::IR::Opcode::WriteGlobal64 ||
+                                                      op == Shader::IR::Opcode::WriteGlobal128);
+                                const Shader::IR::Value wval = is_glob ? inst.Arg(1) : inst.Arg(2);
+                                const uint8_t cls = classify_val(wval, bf, bloop, 0, classify_val);
+                                for (size_t i = 0; i < bf.count; ++i) {
+                                    uint8_t idx = 0xFFu;
+                                    if (!pred_key_to_op_bit(bf.items[i].key, &idx)) continue;
+                                    const uint8_t pol = bf.items[i].val ? 1u : 2u;
+                                    if (is_w128) ev_w128[idx] |= pol;
+                                    if (is_w32)  ev_w32[idx]  |= pol;
+                                    if (cls == 1u) ev_fill[idx] |= pol;
+                                    if (cls == 2u) ev_copy[idx] |= pol;
+                                }
+                                walk_write_phi_evidence(wval, bf, bloop, 0, walk_write_phi_evidence);
+                            }
+                            if (op == Shader::IR::Opcode::SelectU32) {
+                                uint8_t idx = 0xFFu;
+                                bool act = false;
+                                if (match_op_bit_cond(inst.Arg(0), &idx, &act)) {
+                                    const uint8_t c1 = classify_val(inst.Arg(1), bf, bloop, 0, classify_val);
+                                    const uint8_t c2 = classify_val(inst.Arg(2), bf, bloop, 0, classify_val);
+                                    if (c1 == 1u && c2 == 2u) {
+                                        ev_fill[idx] |= (act ? 1u : 2u);
+                                        ev_copy[idx] |= (act ? 2u : 1u);
+                                    } else if (c2 == 1u && c1 == 2u) {
+                                        ev_fill[idx] |= (act ? 2u : 1u);
+                                        ev_copy[idx] |= (act ? 1u : 2u);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    uint8_t vec_idx = 0xFFu;
+                    uint8_t fill_idx = 0xFFu;
+                    for (uint8_t k = 0u; k < 2u; ++k) {
+                        // Tail writes in 16-byte mode may emit 32-bit stores under vec_bit==1, so
+                        // require all 128-bit writes strictly under vec_bit==1 and at least one
+                        // 32-bit write under vec_bit==0.
+                        if (ev_w128[k] == 1u && (ev_w32[k] & 2u) != 0u) vec_idx = k;
+                        if (ev_fill[k] == 1u && ev_copy[k] == 2u) fill_idx = k;
+                    }
+                    // Fallback if only one polarity was seen under a structured If (e.g. early return on !vec_bit):
+                    if (vec_idx == 0xFFu && fill_idx != 0xFFu) {
+                        const uint8_t cand = fill_idx ^ 1u;
+                        if (ev_w128[cand] != 2u && ev_w32[cand] != 1u && (ev_w128[cand] | ev_w32[cand]) != 0u) {
+                            vec_idx = cand;
+                        }
+                    } else if (fill_idx == 0xFFu && vec_idx != 0xFFu) {
+                        const uint8_t cand = vec_idx ^ 1u;
+                        if (ev_fill[cand] != 2u && ev_copy[cand] != 1u && (ev_fill[cand] | ev_copy[cand]) != 0u) {
+                            fill_idx = cand;
+                        }
+                    }
+                    if (vec_idx != 0xFFu && fill_idx != 0xFFu && vec_idx != fill_idx &&
+                        (write_64_cnt == 0u || write_128_cnt > 0u) && load_cnt > 0u) {
+                        out.batch_transfer.valid = true;
+                        out.batch_transfer.base_cbuf = static_cast<uint8_t>(base_cb);
+                        out.batch_transfer.overflow_cbuf = static_cast<uint8_t>(ovf_cb);
+                        out.batch_transfer.stride_bytes = static_cast<uint8_t>(bt_stride);
+                        out.batch_transfer.overflow_wg = static_cast<uint16_t>(ovf_wg);
+                        out.batch_transfer.dst_offset = static_cast<uint8_t>(dst_off);
+                        out.batch_transfer.src_offset = static_cast<uint8_t>(src_off);
+                        out.batch_transfer.count_offset = static_cast<uint8_t>(count_off);
+                        out.batch_transfer.op_offset = static_cast<uint8_t>(op_off);
+                        out.batch_transfer.vec_bit = bit_idx(vec_idx == 0u ? b0_mask : b1_mask);
+                        out.batch_transfer.fill_bit = bit_idx(fill_idx == 0u ? b0_mask : b1_mask);
+                        out.batch_transfer.tail_mask = tail_mask;
+                        out.batch_transfer.tail_shift = static_cast<uint8_t>(tail_shift);
+                    } else {
+                        bt_reject_reason = (vec_idx == 0xFFu || fill_idx == 0xFFu || vec_idx == fill_idx)
+                                               ? "bad_evidence"
+                                               : "bad_load_or_write_cnt";
+                    }
+                } else if (bt_ok) {
+                    bt_reject_reason = "bad_src_or_bits";
+                }
+#ifndef MARIACHII_PUBLIC_BUILD
+                if (!out.batch_transfer.valid) {
+                    static std::atomic<uint32_t> s_bt_reject_logs{0};
+                    if (s_bt_reject_logs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+                        platform::Log(
+                            "batch_transfer: rejected cs=0x%llx reason=%s base_cb=%u ovf_cb=%u ovf_wg=%u "
+                            "stride=%u dst=0x%x src=0x%x cnt=0x%x op=0x%x bits=0x%x tail=0x%x "
+                            "w128=%u w64=%u w32=%u ld=%u ev_w128=%u/%u ev_w32=%u/%u ev_fill=%u/%u ev_copy=%u/%u",
+                            static_cast<unsigned long long>(shader_gpu_va),
+                            bt_reject_reason ? bt_reject_reason : "unknown",
+                            base_cb, ovf_cb, ovf_wg, bt_stride, dst_off, src_off, count_off, op_off,
+                            single_bits_mask, tail_mask, write_128_cnt, write_64_cnt, write_32_cnt, load_cnt,
+                            ev_w128[0], ev_w128[1], ev_w32[0], ev_w32[1],
+                            ev_fill[0], ev_fill[1], ev_copy[0], ev_copy[1]);
+                    }
+                }
+#endif
+            }
+        }
+
         if (out_frag_color_mask != nullptr && stage == 5u) {
             uint32_t fmask = 0u;
             for (uint32_t rt = 0; rt < 8u; ++rt) {
@@ -1257,16 +2461,33 @@ static Switch2SpirvOutput CompileSwitch2StageInternal(const uint8_t* fastmem_bas
 
         const Shader::Profile profile = MakePs5RadvProfile(stage);
         Shader::RuntimeInfo runtime_info{};
-        runtime_info.convert_depth_mode = is_last_pre_raster && (stage == 1u || stage == 4u) &&
+        runtime_info.convert_depth_mode = is_last_pre_raster && (stage == 1u || stage == 3u || stage == 4u) &&
                                           !(env_ctx && env_ctx->depth_zero_to_one);
         runtime_info.y_negate = (env_ctx != nullptr && env_ctx->y_negate);
-        if (env_ctx != nullptr) {
+        if (stage == 3u) {
+            const uint32_t tp = env_ctx ? env_ctx->tess_params : 0u;
+            const uint32_t dom = tp & 3u;
+            const uint32_t spc = (tp >> 4) & 3u;
+            const uint32_t oprim = (tp >> 8) & 3u;
+            runtime_info.tess_primitive = (dom == 0u) ? Shader::TessPrimitive::Isolines
+                                        : ((dom == 2u) ? Shader::TessPrimitive::Quads
+                                                       : Shader::TessPrimitive::Triangles);
+            runtime_info.tess_spacing = (spc == 1u) ? Shader::TessSpacing::FractionalOdd
+                                      : ((spc == 2u) ? Shader::TessSpacing::FractionalEven
+                                                     : Shader::TessSpacing::Equal);
+            runtime_info.tess_clockwise = (oprim == 2u);
+        }
+        if (override_input_topo != nullptr) {
+            runtime_info.input_topology = *override_input_topo;
+        } else if (env_ctx != nullptr) {
             runtime_info.input_topology = DecodeInputTopology(env_ctx->topology);
+        }
+        if (env_ctx != nullptr) {
             // Lichii vk_pipeline_cache.cpp: VertexB without geometry on a point list gets the fixed point size.
             if (stage == 1u && is_last_pre_raster && env_ctx->topology == 0u) {
                 runtime_info.fixed_state_point_size = env_ctx->point_size;
             }
-            if (is_last_pre_raster && (stage == 1u || stage == 4u) && env_ctx->has_xfb) {
+            if (is_last_pre_raster && (stage == 1u || stage == 3u || stage == 4u) && env_ctx->has_xfb) {
                 static constexpr uint32_t kXfbVectors[] = {
                     28u, 32u, 36u, 40u, 44u, 48u, 52u, 56u, 60u, 64u, 68u, 72u, 76u, 80u, 84u, 88u,
                     92u, 96u, 100u, 104u, 108u, 112u, 116u, 120u, 124u, 128u, 132u, 136u, 140u,
@@ -1335,8 +2556,15 @@ static Switch2SpirvOutput CompileSwitch2StageInternal(const uint8_t* fastmem_bas
             // Vertex fetch provides all generic attributes to VertexA/VertexB!
             runtime_info.previous_stage_stores.mask.set();
         }
+        if (prev_legacy_map != nullptr) {
+            runtime_info.previous_stage_legacy_stores_mapping = *prev_legacy_map;
+        }
+        Shader::Maxwell::ConvertLegacyToGeneric(program, runtime_info);
         if (out_stores != nullptr) {
             *out_stores = program.info.stores;
+        }
+        if (out_legacy_map != nullptr) {
+            *out_legacy_map = program.info.legacy_stores_mapping;
         }
         // NVIDIA Maxwell/Ampere threads address local memory inside a 16 MiB (0x01000000) window:
         // positive allocations live at [0 .. local_memory_size), while stack/ABI allocations
@@ -1413,8 +2641,14 @@ static Switch2SpirvOutput CompileSwitch2StageInternal(const uint8_t* fastmem_bas
         }
         const auto footprint = stage == 6 ? ConstantFootprint{} : AnalyzeConstantRanges(program);
         const uint32_t base_binding = bindings.unified;
+        out.invocations = program.invocations;
         out.spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, bindings);
-        if (pack_gs_varyings) geometry::Pack(out.spirv, prev_stores, out_stores);
+        if (stage == 3u && env_ctx != nullptr && (((env_ctx->tess_params >> 8) & 3u) == 0u)) {
+            InjectTessPointMode(out.spirv);
+        }
+        if (pack_inputs || pack_outputs) {
+            geometry::Pack(out.spirv, pack_inputs ? prev_stores : nullptr, pack_outputs ? out_stores : nullptr);
+        }
 #ifdef MARIACHII_HOST_BUILD
         if (const char* dump_dir = std::getenv("MARIACHII_DUMP_SPIRV")) {
             if (dump_dir[0] != '\0' && !out.spirv.empty()) {
@@ -1430,7 +2664,11 @@ static Switch2SpirvOutput CompileSwitch2StageInternal(const uint8_t* fastmem_bas
 #endif
 
         out.handle_programs = program.info.handle_programs;
-        const uint32_t stage_bit = (stage == 5) ? 2u : (stage == 6 ? 4u : (stage == 4 ? 8u : 1u));
+        const uint32_t stage_bit = (stage == 5u) ? 2u
+                                 : ((stage == 6u) ? 4u
+                                 : ((stage == 4u) ? 8u
+                                 : ((stage == 2u) ? 16u
+                                 : ((stage == 3u) ? 32u : 1u))));
         uint32_t cur_b = base_binding;
         for (uint32_t cb = 0; cb < 18; ++cb) {
             if ((program.info.constant_buffer_mask & (1u << cb)) != 0) {
@@ -1450,6 +2688,7 @@ static Switch2SpirvOutput CompileSwitch2StageInternal(const uint8_t* fastmem_bas
             DescriptorBindingSpec sp{};
             sp.binding = cur_b++; sp.type = 4u; sp.stage_mask = stage_bit; sp.count = 1u;
             sp.cbuf_index = tbd.cbuf_index; sp.cbuf_offset = tbd.cbuf_offset;
+            sp.tex_type = tbd.is_integer ? 1u : 0u;
             sp.handle_program = tbd.handle_program; sp.shift_left = tbd.shift_left;
             sp.has_secondary = tbd.has_secondary; sp.sec_cbuf_index = tbd.secondary_cbuf_index;
             sp.sec_cbuf_offset = tbd.secondary_cbuf_offset; sp.sec_shift_left = tbd.secondary_shift_left;
@@ -1603,10 +2842,12 @@ public:
         std::vector<CachedEnvProbe> probes;
         Switch2SpirvOutput out;
         Shader::VaryingState stores{};
+        std::map<Shader::IR::Attribute, Shader::IR::Attribute> legacy_stores_mapping{};
     };
 
     struct FsVariant {
         Shader::VaryingState eff_mask{};
+        std::map<Shader::IR::Attribute, Shader::IR::Attribute> legacy_map{};
         std::vector<CachedEnvProbe> probes;
         Switch2SpirvOutput out;
         uint32_t frag_color_mask = 0xFFFFFFFFu;
@@ -1615,12 +2856,14 @@ public:
     struct FsBucket {
         Shader::VaryingState loads{};
         bool loads_indexed = false;
+        bool loads_legacy = false;
         std::vector<FsVariant> variants;
     };
 
     bool LookupVs(const SpirvKey128& key, const ShaderEnvContext* env_ctx,
                   Switch2SpirvOutput* out, Shader::VaryingState* out_stores,
-                  std::vector<CachedEnvProbe>* out_probes) {
+                  std::vector<CachedEnvProbe>* out_probes,
+                  std::map<Shader::IR::Attribute, Shader::IR::Attribute>* out_legacy_map = nullptr) {
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = vs_map_.find(key);
         if (it == vs_map_.end()) return false;
@@ -1629,6 +2872,7 @@ public:
                 *out = e.out;
                 if (out_stores) *out_stores = e.stores;
                 if (out_probes) *out_probes = e.probes;
+                if (out_legacy_map) *out_legacy_map = e.legacy_stores_mapping;
                 g_spirv_telemetry.vs_stage_hits.fetch_add(1u, std::memory_order_relaxed);
                 return true;
             }
@@ -1637,7 +2881,8 @@ public:
     }
 
     void StoreVs(const SpirvKey128& key, const std::vector<CachedEnvProbe>& probes,
-                 const Switch2SpirvOutput& out, const Shader::VaryingState& stores) {
+                 const Switch2SpirvOutput& out, const Shader::VaryingState& stores,
+                 const std::map<Shader::IR::Attribute, Shader::IR::Attribute>& legacy_map) {
         const size_t bytes = out.spirv.size() * sizeof(uint32_t);
         if (bytes > (1024u * 1024u)) return;
         std::lock_guard<std::mutex> lk(mtx_);
@@ -1648,13 +2893,14 @@ public:
         }
         auto& vec = vs_map_[key];
         if (vec.size() < 4u) {
-            vec.push_back({probes, out, stores});
+            vec.push_back({probes, out, stores, legacy_map});
             ++vs_count_;
             vs_bytes_ += bytes;
         }
     }
 
     bool LookupFs(const SpirvKey128& key, const Shader::VaryingState& vs_stores,
+                  const std::map<Shader::IR::Attribute, Shader::IR::Attribute>& prev_legacy_map,
                   const ShaderEnvContext* env_ctx, Switch2SpirvOutput* out,
                   uint32_t* out_fmask, std::vector<CachedEnvProbe>* out_probes) {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -1664,7 +2910,9 @@ public:
         Shader::VaryingState want{};
         want.mask = b.loads_indexed ? vs_stores.mask : (vs_stores.mask & b.loads.mask);
         for (const auto& v : b.variants) {
-            if (v.eff_mask.mask == want.mask && VerifyCachedProbes(v.probes, env_ctx, false)) {
+            if (v.eff_mask.mask == want.mask &&
+                (!b.loads_legacy || v.legacy_map == prev_legacy_map) &&
+                VerifyCachedProbes(v.probes, env_ctx, false)) {
                 *out = v.out;
                 if (out_fmask) *out_fmask = v.frag_color_mask;
                 if (out_probes) *out_probes = v.probes;
@@ -1676,7 +2924,9 @@ public:
     }
 
     void StoreFs(const SpirvKey128& key, const Shader::VaryingState& fs_loads, bool loads_indexed,
-                 const Shader::VaryingState& vs_stores, const std::vector<CachedEnvProbe>& probes,
+                 bool loads_legacy, const Shader::VaryingState& vs_stores,
+                 const std::map<Shader::IR::Attribute, Shader::IR::Attribute>& prev_legacy_map,
+                 const std::vector<CachedEnvProbe>& probes,
                  const Switch2SpirvOutput& out, uint32_t fmask) {
         const size_t bytes = out.spirv.size() * sizeof(uint32_t);
         if (bytes > (1024u * 1024u)) return;
@@ -1690,11 +2940,12 @@ public:
         if (b.variants.empty()) {
             b.loads = fs_loads;
             b.loads_indexed = loads_indexed;
+            b.loads_legacy = loads_legacy;
         }
         Shader::VaryingState eff{};
         eff.mask = b.loads_indexed ? vs_stores.mask : (vs_stores.mask & b.loads.mask);
         if (b.variants.size() < 8u) {
-            b.variants.push_back({eff, probes, out, fmask});
+            b.variants.push_back({eff, loads_legacy ? prev_legacy_map : std::map<Shader::IR::Attribute, Shader::IR::Attribute>{}, probes, out, fmask});
             ++fs_count_;
             fs_bytes_ += bytes;
         }
@@ -1730,6 +2981,7 @@ constexpr uint8_t kBoundedGraphicsFootprint = 8u;
 constexpr uint8_t kHasDescriptorArrayStride = 16u;
 constexpr uint8_t kHasTextureTypes = 32u;
 constexpr uint8_t kHasImageReadWrite = 64u;
+constexpr uint8_t kHasTessStages = 128u;
 
 inline bool SpirvUses2dArrayImage(const std::vector<uint32_t>& words) {
     size_t i = 5u; // skip SPIR-V header
@@ -1895,6 +3147,12 @@ public:
                         } else if (pr.st_idx == 2u) {
                             pair.gs_cbuf_mask |= bit;
                             if (need > pair.gs_cbuf_sizes[pr.cbuf_idx]) pair.gs_cbuf_sizes[pr.cbuf_idx] = need;
+                        } else if (pr.st_idx == 3u) {
+                            pair.tcs_cbuf_mask |= bit;
+                            if (need > pair.tcs_cbuf_sizes[pr.cbuf_idx]) pair.tcs_cbuf_sizes[pr.cbuf_idx] = need;
+                        } else if (pr.st_idx == 4u) {
+                            pair.tes_cbuf_mask |= bit;
+                            if (need > pair.tes_cbuf_sizes[pr.cbuf_idx]) pair.tes_cbuf_sizes[pr.cbuf_idx] = need;
                         }
                     }
                 }
@@ -2072,6 +3330,15 @@ private:
              rd.ReadRaw(pair.fs_cbuf_sizes, sizeof(pair.fs_cbuf_sizes)) &&
              rd.ReadPod(pair.frag_color_mask) && rd.ReadPod(flags) &&
              rd.ReadPod(pair.ptr_list_fill);
+        if (ok && (flags & kHasTessStages) != 0u) {
+            ok = rd.ReadVec(pair.tcs_spirv) &&
+                 rd.ReadVec(pair.tes_spirv) &&
+                 rd.ReadPod(pair.tcs_invocations) &&
+                 rd.ReadPod(pair.tcs_cbuf_mask) &&
+                 rd.ReadPod(pair.tes_cbuf_mask) &&
+                 rd.ReadRaw(pair.tcs_cbuf_sizes, sizeof(pair.tcs_cbuf_sizes)) &&
+                 rd.ReadRaw(pair.tes_cbuf_sizes, sizeof(pair.tes_cbuf_sizes));
+        }
         if (!ok) return false;
         if (!(flags & kBoundedGraphicsFootprint)) {
             if (hp_cnt) return false;
@@ -2119,6 +3386,9 @@ private:
              rd.ReadPod(out.image_count) && rd.ReadPod(out.native_insns) &&
              rd.ReadPod(out.lowered_insns) && rd.ReadPod(flags) &&
              rd.ReadPod(out.ptr_list_fill);
+        if (ok && (flags & kHasTessStages) != 0u) {
+            ok = rd.ReadPod(out.batch_transfer);
+        }
         if (!ok) return false;
         if (!(flags & kHasDescriptorArrayStride)) {
             for (const auto& b : out.bindings) {
@@ -2136,6 +3406,9 @@ private:
         out.uses_render_area = (flags & 1u) != 0;
         out.uses_rescaling = (flags & 2u) != 0;
         out.uses_hmma = (flags & 4u) != 0;
+        if (out.uses_hmma && !(flags & kBoundedGraphicsFootprint)) {
+            return false; // Recompile legacy scalar-f32 software HMMA entries into packed f16x2
+        }
         out.ok = !out.spirv.empty();
         return out.ok;
     }
@@ -2385,12 +3658,22 @@ private:
         WriteRaw(pay, pair.gs_cbuf_sizes, sizeof(pair.gs_cbuf_sizes));
         WriteRaw(pay, pair.fs_cbuf_sizes, sizeof(pair.fs_cbuf_sizes));
         WritePod(pay, pair.frag_color_mask);
+        const bool has_tess = !pair.tcs_spirv.empty() || !pair.tes_spirv.empty();
         const uint8_t flags = (pair.uses_render_area ? 1u : 0u) | (pair.uses_rescaling ? 2u : 0u) |
                               (pair.split_descriptor_sets ? kGfxSplitDescriptorSets : 0u) |
                               kBoundedGraphicsFootprint | kHasDescriptorArrayStride | kHasTextureTypes |
-                              kHasImageReadWrite;
+                              kHasImageReadWrite | (has_tess ? kHasTessStages : 0u);
         WritePod(pay, flags);
         WritePod(pay, pair.ptr_list_fill);
+        if (has_tess) {
+            WriteVec(pay, pair.tcs_spirv);
+            WriteVec(pay, pair.tes_spirv);
+            WritePod(pay, pair.tcs_invocations);
+            WritePod(pay, pair.tcs_cbuf_mask);
+            WritePod(pay, pair.tes_cbuf_mask);
+            WriteRaw(pay, pair.tcs_cbuf_sizes, sizeof(pair.tcs_cbuf_sizes));
+            WriteRaw(pay, pair.tes_cbuf_sizes, sizeof(pair.tes_cbuf_sizes));
+        }
         return pay;
     }
 
@@ -2412,10 +3695,14 @@ private:
         WritePod(pay, out.native_insns);
         WritePod(pay, out.lowered_insns);
         const uint8_t flags = (out.uses_render_area ? 1u : 0u) | (out.uses_rescaling ? 2u : 0u) |
-                              (out.uses_hmma ? 4u : 0u) | kHasDescriptorArrayStride | kHasTextureTypes |
-                              kHasImageReadWrite;
+                              (out.uses_hmma ? (4u | kBoundedGraphicsFootprint) : 0u) |
+                              kHasDescriptorArrayStride | kHasTextureTypes |
+                              kHasImageReadWrite | (out.batch_transfer.valid ? kHasTessStages : 0u);
         WritePod(pay, flags);
         WritePod(pay, out.ptr_list_fill);
+        if (out.batch_transfer.valid) {
+            WritePod(pay, out.batch_transfer);
+        }
         return pay;
     }
 
@@ -2588,17 +3875,24 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
                                                            uint64_t vs_cpu_va, uint64_t vs_gpu_va,
                                                            uint64_t fs_cpu_va, uint64_t fs_gpu_va,
                                                            const ShaderEnvContext* env_ctx,
-                                                           uint64_t gs_cpu_va, uint64_t gs_gpu_va) {
+                                                           uint64_t gs_cpu_va, uint64_t gs_gpu_va,
+                                                           uint64_t tcs_cpu_va, uint64_t tcs_gpu_va,
+                                                           uint64_t tes_cpu_va, uint64_t tes_gpu_va) {
     Switch2GraphicsSpirvPair pair{};
     pair.f2i_nan_indefinite = env_ctx && env_ctx->f2i_nan_indefinite;
     pair.xfb_layout_hash = (env_ctx && env_ctx->has_xfb) ? env_ctx->xfb_layout_hash : 0ull;
     pair.xfb_raster_discard = (env_ctx && env_ctx->has_xfb && env_ctx->xfb_raster_discard);
     const bool is_maxwell = (env_ctx != nullptr && env_ctx->is_maxwell_sass);
+    const bool has_tcs = (tcs_gpu_va != 0ull && tcs_cpu_va >= 0x100000ULL && tcs_cpu_va < 0x4000000000ULL);
+    const bool has_tes = (tes_gpu_va != 0ull && tes_cpu_va >= 0x100000ULL && tes_cpu_va < 0x4000000000ULL);
+    const bool has_tess = has_tcs && has_tes;
     const bool has_gs = (gs_gpu_va != 0ull && gs_cpu_va >= 0x100000ULL && gs_cpu_va < 0x4000000000ULL);
     const bool has_fs = (fs_gpu_va != 0ull);
     const bool split_sets = (env_ctx != nullptr && env_ctx->split_descriptor_sets &&
-                             !has_gs && !env_ctx->has_xfb && !is_maxwell);
+                             !has_gs && !has_tess && !env_ctx->has_xfb && !is_maxwell);
     CapturedAmpereStage vs_cap{};
+    CapturedAmpereStage tcs_cap{};
+    CapturedAmpereStage tes_cap{};
     CapturedAmpereStage gs_cap{};
     CapturedAmpereStage fs_cap{};
     if (!is_maxwell) {
@@ -2606,6 +3900,18 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
         if (!vs_cap.ok) {
             std::snprintf(pair.error, sizeof(pair.error), "VS: %.110s", vs_cap.error);
             return pair;
+        }
+        if (has_tess) {
+            tcs_cap = CaptureAmpereStage(fastmem_base, tcs_cpu_va, false, env_ctx);
+            if (!tcs_cap.ok) {
+                std::snprintf(pair.error, sizeof(pair.error), "TCS: %.110s", tcs_cap.error);
+                return pair;
+            }
+            tes_cap = CaptureAmpereStage(fastmem_base, tes_cpu_va, false, env_ctx);
+            if (!tes_cap.ok) {
+                std::snprintf(pair.error, sizeof(pair.error), "TES: %.110s", tes_cap.error);
+                return pair;
+            }
         }
         if (has_gs) {
             gs_cap = CaptureAmpereStage(fastmem_base, gs_cpu_va, false, env_ctx);
@@ -2632,10 +3938,14 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
         kh.MixPod(kind_tag);
         kh.MixPod(g_host_max_subgroup);
         const uint8_t prof_bits = 8u | (g_host_is_radv ? 1u : 0u) | (has_gs ? 2u : 0u) | (has_fs ? 4u : 0u) |
-                                  (split_sets ? 16u : 0u);
+                                  (split_sets ? 16u : 0u) | (has_tess ? 32u : 0u);
         kh.MixPod(prof_bits);
         if (include_vas) {
             kh.MixPod(vs_gpu_va);
+            if (has_tess) {
+                kh.MixPod(tcs_gpu_va);
+                kh.MixPod(tes_gpu_va);
+            }
             kh.MixPod(gs_gpu_va);
             kh.MixPod(fs_gpu_va);
         } else if (has_gs) {
@@ -2646,7 +3956,8 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
                                  (env_ctx && env_ctx->has_hle_draw_params ? 4u : 0u) |
                                  (env_ctx && env_ctx->has_vtx_attribs ? 8u : 0u) |
                                  ((env_ctx && !env_ctx->is_proprietary_driver) ? 16u : 0u) |
-                                 (env_ctx && env_ctx->f2i_nan_indefinite ? 32u : 0u);
+                                 (env_ctx && env_ctx->f2i_nan_indefinite ? 32u : 0u) |
+                                 (env_ctx && !env_ctx->viewport_scale_offset_enabled ? 64u : 0u);
         kh.MixPod(env_bits);
         if (env_ctx && env_ctx->has_tex_cb_slot && env_ctx->tex_cb_slot != 2u) {
             kh.MixPod(env_ctx->tex_cb_slot);
@@ -2674,6 +3985,14 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
         if (env_ctx != nullptr && env_ctx->has_xfb) {
             kh.MixPod(0x58464231u);
             kh.MixPod(env_ctx->xfb_layout_hash);
+        }
+        if (has_tess) {
+            const uint32_t tp = env_ctx ? env_ctx->tess_params : 0u;
+            kh.MixPod(tp);
+            kh.MixPod(tcs_cap.sph);
+            kh.MixBytes(tcs_cap.native_code.data(), tcs_cap.native_code.size() * sizeof(Shader::Ampere::Instruction));
+            kh.MixPod(tes_cap.sph);
+            kh.MixBytes(tes_cap.native_code.data(), tes_cap.native_code.size() * sizeof(Shader::Ampere::Instruction));
         }
         if (has_gs) {
             const uint32_t gs_sg_tag = (g_host_is_radv && (g_host_sg32_stages & 0x08u) == 0u) ? 64u : g_host_max_subgroup;
@@ -2708,6 +4027,8 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
 
     const uint64_t t_sass_gfx0 = platform::NowNs();
     const CapturedAmpereStage* vs_cap_p = is_maxwell ? nullptr : &vs_cap;
+    const CapturedAmpereStage* tcs_cap_p = is_maxwell ? nullptr : &tcs_cap;
+    const CapturedAmpereStage* tes_cap_p = is_maxwell ? nullptr : &tes_cap;
     const CapturedAmpereStage* gs_cap_p = is_maxwell ? nullptr : &gs_cap;
     const CapturedAmpereStage* fs_cap_p = is_maxwell ? nullptr : &fs_cap;
 
@@ -2722,7 +4043,8 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
                                      (env_ctx->has_hle_draw_params ? 4u : 0u) |
                                      (env_ctx->has_vtx_attribs ? 8u : 0u) |
                                      ((!env_ctx->is_proprietary_driver) ? 16u : 0u) |
-                                     (env_ctx->f2i_nan_indefinite ? 32u : 0u);
+                                     (env_ctx->f2i_nan_indefinite ? 32u : 0u) |
+                                     (!env_ctx->viewport_scale_offset_enabled ? 64u : 0u);
             kh.MixPod(env_bits);
             if (env_ctx->has_tex_cb_slot && env_ctx->tex_cb_slot != 2u) kh.MixPod(env_ctx->tex_cb_slot);
             const uint32_t topo_dec = static_cast<uint32_t>(DecodeInputTopology(env_ctx->topology));
@@ -2766,18 +4088,22 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
         const SpirvKey128 vs_key = build_vs_stage_key();
         Switch2SpirvOutput vs{};
         Shader::VaryingState vs_stores{};
+        std::map<Shader::IR::Attribute, Shader::IR::Attribute> vs_legacy_map{};
         std::vector<CachedEnvProbe> vs_probes;
-        if (!StageRamCache::Instance().LookupVs(vs_key, env_ctx, &vs, &vs_stores, &vs_probes)) {
+        if (!StageRamCache::Instance().LookupVs(vs_key, env_ctx, &vs, &vs_stores, &vs_probes,
+                                                &vs_legacy_map)) {
             did_sass = true;
             vs_probes.reserve(8);
             Shader::Backend::Bindings vs_bindings{};
             vs = CompileSwitch2StageInternal(fastmem_base, vs_cpu_va, vs_gpu_va, 1u, vs_bindings,
-                                             nullptr, &vs_stores, env_ctx, nullptr, true, &vs_probes, vs_cap_p);
+                                             nullptr, &vs_stores, env_ctx, nullptr, true, &vs_probes,
+                                             vs_cap_p, nullptr, nullptr, false, false, nullptr,
+                                             nullptr, &vs_legacy_map);
             if (!vs.ok) {
                 std::snprintf(pair.error, sizeof(pair.error), "VS: %.110s", vs.error);
                 return pair;
             }
-            StageRamCache::Instance().StoreVs(vs_key, vs_probes, vs, vs_stores);
+            StageRamCache::Instance().StoreVs(vs_key, vs_probes, vs, vs_stores, vs_legacy_map);
         }
         probe_log.insert(probe_log.end(), vs_probes.begin(), vs_probes.end());
 
@@ -2808,7 +4134,8 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
         Switch2SpirvOutput fs{};
         uint32_t fmask = 0xFFFFFFFFu;
         std::vector<CachedEnvProbe> fs_probes;
-        if (!StageRamCache::Instance().LookupFs(fs_key, vs_stores, env_ctx, &fs, &fmask, &fs_probes)) {
+        if (!StageRamCache::Instance().LookupFs(fs_key, vs_stores, vs_legacy_map, env_ctx, &fs,
+                                                &fmask, &fs_probes)) {
             did_sass = true;
             fs_probes.reserve(8);
             std::optional<TranslatedStage> fs_ir;
@@ -2820,17 +4147,19 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
             }
             const Shader::VaryingState fs_loads = fs_ir->program.info.loads;
             const bool fs_loads_idx = fs_ir->program.info.loads_indexed_attributes;
+            const bool fs_loads_legacy = fs_ir->program.info.loads.Legacy();
             Shader::Backend::Bindings fs_bindings{};
             fs = CompileSwitch2StageInternal(fastmem_base, fs_cpu_va, fs_gpu_va, 5u, fs_bindings,
                                              &vs_stores, nullptr, env_ctx, &fmask, false, &fs_probes,
-                                             fs_cap_p, &*fs_ir);
+                                             fs_cap_p, &*fs_ir, nullptr, false, false, nullptr,
+                                             &vs_legacy_map, nullptr);
             if (!fs.ok) {
                 std::snprintf(pair.error, sizeof(pair.error), "FS: %.110s", fs.error);
                 return pair;
             }
             RewriteSpirvDescriptorSet(fs.spirv, 1u);
-            StageRamCache::Instance().StoreFs(fs_key, fs_loads, fs_loads_idx, vs_stores,
-                                              fs_probes, fs, fmask);
+            StageRamCache::Instance().StoreFs(fs_key, fs_loads, fs_loads_idx, fs_loads_legacy,
+                                              vs_stores, vs_legacy_map, fs_probes, fs, fmask);
         }
         probe_log.insert(probe_log.end(), fs_probes.begin(), fs_probes.end());
 
@@ -2858,8 +4187,8 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
     }
 
     Shader::Backend::Bindings bindings{};
-    // Translate the next stage before emitting its producer. Descriptor bindings
-    // still advance in VS, GS, FS order, and each stage is translated only once.
+    // Translate the next stage before emitting its producer when linking with GS.
+    // Descriptor bindings advance in VS -> [TCS -> TES] -> [GS] -> [FS] order.
     std::optional<TranslatedStage> gs_ir, fs_ir;
     Switch2SpirvOutput link_error{};
     if (has_gs && !TranslateStage(gs_ir, link_error, fastmem_base, gs_cpu_va, gs_gpu_va, 4u,
@@ -2868,14 +4197,48 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
         return pair;
     }
     Shader::VaryingState vs_stores{};
+    std::map<Shader::IR::Attribute, Shader::IR::Attribute> vs_legacy_map{};
+    const bool vs_feeds_gs = has_gs && !has_tess;
     auto vs = CompileSwitch2StageInternal(fastmem_base, vs_cpu_va, vs_gpu_va, 1u, bindings,
-                                          nullptr, &vs_stores, env_ctx, nullptr, !has_gs, probe_ptr, vs_cap_p,
-                                          nullptr, gs_ir ? &gs_ir->program.info : nullptr, has_gs);
+                                          nullptr, &vs_stores, env_ctx, nullptr, !has_tess && !has_gs,
+                                          probe_ptr, vs_cap_p, nullptr,
+                                          (vs_feeds_gs && gs_ir) ? &gs_ir->program.info : nullptr,
+                                          /*pack_inputs=*/false, /*pack_outputs=*/vs_feeds_gs,
+                                          nullptr, nullptr, &vs_legacy_map);
     if (!vs.ok) {
         std::snprintf(pair.error, sizeof(pair.error), "VS: %.110s", vs.error);
         return pair;
     }
+    Shader::VaryingState tcs_stores{};
+    Shader::VaryingState tes_stores{};
+    std::map<Shader::IR::Attribute, Shader::IR::Attribute> tcs_legacy_map{};
+    std::map<Shader::IR::Attribute, Shader::IR::Attribute> tes_legacy_map{};
+    Switch2SpirvOutput tcs{};
+    Switch2SpirvOutput tes{};
+    if (has_tess) {
+        tcs = CompileSwitch2StageInternal(fastmem_base, tcs_cpu_va, tcs_gpu_va, 2u, bindings,
+                                          &vs_stores, &tcs_stores, env_ctx, nullptr, false,
+                                          probe_ptr, tcs_cap_p, nullptr, nullptr, false, false,
+                                          nullptr, &vs_legacy_map, &tcs_legacy_map);
+        if (!tcs.ok) {
+            std::snprintf(pair.error, sizeof(pair.error), "TCS: %.110s", tcs.error);
+            return pair;
+        }
+        tes = CompileSwitch2StageInternal(fastmem_base, tes_cpu_va, tes_gpu_va, 3u, bindings,
+                                          &tcs_stores, &tes_stores, env_ctx, nullptr, !has_gs,
+                                          probe_ptr, tes_cap_p, nullptr,
+                                          (has_gs && gs_ir) ? &gs_ir->program.info : nullptr,
+                                          /*pack_inputs=*/false, /*pack_outputs=*/has_gs,
+                                          nullptr, &tcs_legacy_map, &tes_legacy_map);
+        if (!tes.ok) {
+            std::snprintf(pair.error, sizeof(pair.error), "TES: %.110s", tes.error);
+            return pair;
+        }
+    }
+    const Shader::VaryingState* gs_prev = has_tess ? &tes_stores : &vs_stores;
+    const auto* gs_prev_legacy = has_tess ? &tes_legacy_map : &vs_legacy_map;
     Shader::VaryingState gs_stores{};
+    std::map<Shader::IR::Attribute, Shader::IR::Attribute> gs_legacy_map{};
     Switch2SpirvOutput gs{};
     if (has_gs) {
         if (has_fs && !TranslateStage(fs_ir, link_error, fastmem_base, fs_cpu_va, fs_gpu_va, 5u,
@@ -2884,9 +4247,9 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
             return pair;
         }
         // Emulated passthrough geometry shaders copy every generic in their mask; drop generics
-        // the vertex stage never writes so RADV stays within AMD's 128 output-component limit,
+        // the preceding stage never writes so RADV stays within AMD's 128 output-component limit,
         // and prune any geometry outputs the fragment shader never reads.
-        Shader::Maxwell::TrimGeometryPassthrough(gs_ir->program, vs_stores);
+        Shader::Maxwell::TrimGeometryPassthrough(gs_ir->program, *gs_prev);
         if (fs_ir && !fs_ir->program.info.loads_indexed_attributes &&
             !fs_ir->program.info.loads.Legacy() && !gs_ir->program.info.stores.Legacy()) {
             auto& gstores = gs_ir->program.info.stores;
@@ -2898,16 +4261,29 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
                 }
             }
         }
+        Shader::InputTopology gs_tess_topo = Shader::InputTopology::Triangles;
+        if (has_tess) {
+            const uint32_t tp = env_ctx ? env_ctx->tess_params : 0u;
+            const uint32_t dom = tp & 3u;
+            const uint32_t oprim = (tp >> 8) & 3u;
+            if (oprim == 0u) gs_tess_topo = Shader::InputTopology::Points;
+            else if (oprim == 1u || dom == 0u) gs_tess_topo = Shader::InputTopology::Lines;
+            else gs_tess_topo = Shader::InputTopology::Triangles;
+        }
         gs = CompileSwitch2StageInternal(fastmem_base, gs_cpu_va, gs_gpu_va, 4u, bindings,
-                                         &vs_stores, &gs_stores, env_ctx, nullptr, true, probe_ptr, gs_cap_p,
-                                         &*gs_ir, fs_ir ? &fs_ir->program.info : nullptr, true);
+                                         gs_prev, &gs_stores, env_ctx, nullptr, true, probe_ptr, gs_cap_p,
+                                         &*gs_ir, fs_ir ? &fs_ir->program.info : nullptr,
+                                         /*pack_inputs=*/true, /*pack_outputs=*/true,
+                                         has_tess ? &gs_tess_topo : nullptr,
+                                         gs_prev_legacy, &gs_legacy_map);
         gs_ir.reset();
         if (!gs.ok) {
             std::snprintf(pair.error, sizeof(pair.error), "GS: %.110s", gs.error);
             return pair;
         }
     }
-    const Shader::VaryingState* fs_prev = has_gs ? &gs_stores : &vs_stores;
+    const Shader::VaryingState* fs_prev = has_gs ? &gs_stores : (has_tess ? &tes_stores : &vs_stores);
+    const auto* fs_prev_legacy = has_gs ? &gs_legacy_map : (has_tess ? &tes_legacy_map : &vs_legacy_map);
     pair.vs_spirv = std::move(vs.spirv);
     pair.handle_programs = std::move(vs.handle_programs);
     pair.bindings = std::move(vs.bindings);
@@ -2916,6 +4292,32 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
     pair.uses_render_area = vs.uses_render_area;
     pair.uses_rescaling = vs.uses_rescaling;
     pair.ptr_list_fill = vs.ptr_list_fill;
+    if (has_tess) {
+        pair.tcs_spirv = std::move(tcs.spirv);
+        pair.tcs_invocations = tcs.invocations;
+        const uint32_t tcs_hp_base = static_cast<uint32_t>(pair.handle_programs.size());
+        for (auto& hp : tcs.handle_programs) pair.handle_programs.push_back(std::move(hp));
+        for (auto& b : tcs.bindings) {
+            if (b.handle_program != 0xFFFFFFFFu) b.handle_program += tcs_hp_base;
+        }
+        pair.bindings.insert(pair.bindings.end(), tcs.bindings.begin(), tcs.bindings.end());
+        pair.tcs_cbuf_mask = tcs.cbuf_mask;
+        std::memcpy(pair.tcs_cbuf_sizes, tcs.cbuf_used_sizes, sizeof(pair.tcs_cbuf_sizes));
+        pair.uses_render_area = pair.uses_render_area || tcs.uses_render_area;
+        pair.uses_rescaling = pair.uses_rescaling || tcs.uses_rescaling;
+
+        pair.tes_spirv = std::move(tes.spirv);
+        const uint32_t tes_hp_base = static_cast<uint32_t>(pair.handle_programs.size());
+        for (auto& hp : tes.handle_programs) pair.handle_programs.push_back(std::move(hp));
+        for (auto& b : tes.bindings) {
+            if (b.handle_program != 0xFFFFFFFFu) b.handle_program += tes_hp_base;
+        }
+        pair.bindings.insert(pair.bindings.end(), tes.bindings.begin(), tes.bindings.end());
+        pair.tes_cbuf_mask = tes.cbuf_mask;
+        std::memcpy(pair.tes_cbuf_sizes, tes.cbuf_used_sizes, sizeof(pair.tes_cbuf_sizes));
+        pair.uses_render_area = pair.uses_render_area || tes.uses_render_area;
+        pair.uses_rescaling = pair.uses_rescaling || tes.uses_rescaling;
+    }
     if (has_gs) {
         pair.gs_spirv = std::move(gs.spirv);
         const uint32_t gs_hp_base = static_cast<uint32_t>(pair.handle_programs.size());
@@ -2942,7 +4344,8 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
     uint32_t fmask = 0xFFFFFFFFu;
     auto fs = CompileSwitch2StageInternal(fastmem_base, fs_cpu_va, fs_gpu_va, 5u, bindings,
                                           fs_prev, nullptr, env_ctx, &fmask, false, probe_ptr, fs_cap_p,
-                                          fs_ir ? &*fs_ir : nullptr, nullptr, has_gs);
+                                          fs_ir ? &*fs_ir : nullptr, nullptr, /*pack_inputs=*/has_gs,
+                                          /*pack_outputs=*/false, nullptr, fs_prev_legacy, nullptr);
     if (!fs.ok) {
         std::snprintf(pair.error, sizeof(pair.error), "FS: %.110s", fs.error);
         return pair;
@@ -3016,12 +4419,13 @@ void ScanSwitch2HandleProgramCbufs(const std::vector<uint32_t>& code,
     }
 }
 
-void Switch2MeshSpirvBundle::ResolveConstantRanges(uint32_t (&masks)[3], uint32_t (&sizes)[3][18]) const {
+void Switch2MeshSpirvBundle::ResolveConstantRanges(uint32_t (&masks)[5], uint32_t (&sizes)[5][18]) const {
     // Replace the all-banks defaults for unreflected pipelines.
-    std::fill_n(masks, 3, 0u);
+    std::fill_n(masks, 5, 0u);
     for (auto& row : sizes) std::fill_n(row, 18, 0u);
     for (const auto& b : bindings) {
-        const uint32_t st = (b.stage_mask & 8u) ? 2u : ((b.stage_mask & 2u) ? 1u : 0u);
+        const uint32_t st = StageMaskToCbufStage(b.stage_mask);
+        if (st >= 3u) continue;
         auto mark = [&](uint32_t bank, uint32_t offset, uint32_t bytes) {
             if (bank >= 18u) return;
             masks[st] |= 1u << bank;
@@ -3285,6 +4689,7 @@ Switch2MeshSpirvBundle CompileSwitch2MeshBundleToSpirv(const uint8_t* fastmem_ba
                 DescriptorBindingSpec sp{};
                 sp.binding = cur_b++; sp.type = 4u; sp.stage_mask = stage_bit; sp.count = 1u;
                 sp.cbuf_index = tbd.cbuf_index; sp.cbuf_offset = tbd.cbuf_offset;
+                sp.tex_type = tbd.is_integer ? 1u : 0u;
                 sp.handle_program = adj_hp(tbd.handle_program); sp.shift_left = tbd.shift_left;
                 sp.has_secondary = tbd.has_secondary; sp.sec_cbuf_index = tbd.secondary_cbuf_index;
                 sp.sec_cbuf_offset = tbd.secondary_cbuf_offset; sp.sec_shift_left = tbd.secondary_shift_left;

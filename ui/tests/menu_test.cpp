@@ -1,9 +1,13 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "ui/ui_renderer.h"
 #include "ui/menu.h"
 #include "ui/creator.h"
 #include "ui/tests/home_preview.h"
 #include "ui/menu_audio.h"
 #include "ui/perf_overlay.h"
+#include "ui/jardin_keyboard.h"
 #include "ui/assets.h"
 #include "ui/artwork.h"
 #include "loader/control_titles.h"
@@ -364,9 +368,10 @@ void TestConfiguration() {
     for (unsigned i = 0; i < kInterfaceCount; ++i) {
         cfg.interface_language = i;
         const auto tag = kInterfaceLanguages[i].tag;
-        Require(cfg.Save(path.c_str()) && restored.Load(path.c_str()) &&
-                    restored.interface_language == i && restored.CatalogLanguage() == loader::LanguageTag(tag),
-                "one saved language drives both menus and title lookup");
+        const auto catalog = loader::LanguageTag(tag);
+        Require(cfg.Save(path.c_str()) && restored.Load(path.c_str()) && restored.interface_language == i &&
+                    restored.CatalogLanguage() == (catalog == loader::kUnknownLanguage ? 0 : catalog),
+                "all locales persist, with an English fallback for unsupported title catalogs");
     }
     cfg.interface_language = InterfaceIndex("fr");
     for (unsigned slot = 0; slot < loader::kControlSlots; ++slot) {
@@ -853,11 +858,13 @@ void TestImageSelection(ui::UiRenderer& renderer) {
     };
     for (unsigned i = 0; i < 100; ++i) decoder.Select(i % 2 ? b : a, cfg, logo, bg);
     finish();
-    Require(renderer.Aspect(logo) < 1.9f && renderer.Aspect(bg) > 1.95f, "stale selection discarded");
+    const auto flags = [&](int image) { return std::abs(renderer.Aspect(image) - 1536.f / 576.f) < .01f; };
+    const auto glyphs = [&](int image) { return std::abs(renderer.Aspect(image) - 1024.f / 512.f) < .01f; };
+    Require(flags(logo) && glyphs(bg), "stale selection discarded");
     const int saved = logo;
     decoder.Select(a, cfg, logo, bg);
     finish();
-    Require(renderer.Aspect(logo) > 1.95f && renderer.Aspect(bg) < 1.9f, "distinct artwork pair");
+    Require(glyphs(logo) && flags(bg), "distinct artwork pair");
     decoder.Select(b, cfg, logo, bg);
     Require(!decoder.Pending() && logo == saved, "immediate GPU cache hit");
     cfg.show_logos = false;
@@ -1041,7 +1048,8 @@ void TestLocalizedTitles(Surface& surface, ui::UiRenderer& renderer) {
     cfg.start_page = 1;
     cfg.interface_language = InterfaceIndex("ja");
     for (auto* name : {"雲の上の旅", "별빛 열차", "繁星之旅", "云端旅行", "Тихое утро",
-                       "Podróż wśród chmur", "ท้องฟ้าสีคราม", "Un été au calme", "Nuvens de verão"}) {
+                       "Podróż wśród chmur", "ท้องฟ้าสีคราม", "Un été au calme", "Nuvens de verão",
+                       "رحلة فوق السحاب 12"}) {
         TitleEntry t;
         t.id_key = std::to_string(library.Entries().size());
         t.names.original = "Sky route " + t.id_key;
@@ -1063,6 +1071,23 @@ void TestLocalizedTitles(Surface& surface, ui::UiRenderer& renderer) {
         menu.Draw(renderer, 1.5f);
     }
     surface.Draw(renderer, "localized_titles");
+    Require(renderer.HasGlyphs("رحلة فوق السحاب 12"), "Arabic titles shape even in a Japanese library");
+    Require(renderer.HasGlyphs("رحل..."), "shortening an Arabic title preserves the new final letter form");
+    cfg.interface_language = InterfaceIndex("ar");
+    menu.Reload();
+    menu.Draw(renderer, 5.f);
+    Require(renderer.RightToLeft() && menu.Selected() == &library.Entries()[0], "Arabic library starts at right");
+    auto move = [&](int physical, float now) {
+        MenuInput input;
+        input.pressed = input.held = input.directions = PadMap::masks[physical];
+        menu.Step(input, now);
+        menu.Draw(renderer, now + .4f);
+    };
+    move(14, 5.2f);
+    Require(menu.Selected() == &library.Entries()[1], "physical left highlights the next tile in Arabic");
+    surface.Draw(renderer, "library_ar");
+    move(15, 5.8f);
+    Require(menu.Selected() == &library.Entries()[0], "physical right returns to the first tile");
     menu.ReleaseImages(renderer);
 }
 
@@ -1098,7 +1123,9 @@ void TestGameLanguagePicker(Surface& surface, ui::UiRenderer& renderer) {
         Require(kGameGrid[GameLanguageCell(i)] == i, "each game language has a unique cell");
         const auto choice = GameChoice(i);
         Require(renderer.HasGlyphs(choice.native) && renderer.HasGlyphs(choice.english) &&
-                    choice.flag < 23 && (i == 0 || choice.flag != 0), "native labels and flag mapping");
+                    choice.flag < kInterfaceCount &&
+                    loader::kTitleLanguages[i].tag == std::string_view(kInterfaceLanguages[choice.flag].tag),
+                "game and interface language flags agree");
     }
     key(1);
     Require(!menu.Changed() && !cfg.game_language && !cfg.interface_language, "cancel restores both languages");
@@ -1137,6 +1164,28 @@ void TestGameLanguagePicker(Surface& surface, ui::UiRenderer& renderer) {
     key(13);
     key(15);
     Require(cfg.start_page == 1 && cfg.game_language == 2, "startup page stays independent");
+    key(12);
+    key(12);
+    key(0);
+    for (unsigned i = InterfaceIndex("fr"); i < InterfaceIndex("ar"); ++i) key(15);
+    key(0);
+    Require(IsRtl(cfg.interface_language) && cfg.game_language == 2, "Arabic leaves the game choice intact");
+    key(13);
+    key(0);
+    shot(Page::GameLanguage, "game-languages-ar");
+    key(15);
+    key(0);
+    Require(cfg.game_language == kGameGrid[1], "right moves to the previous game language in Arabic");
+    key(0);
+    key(14);
+    key(0);
+    Require(cfg.game_language == 2 && IsRtl(cfg.interface_language), "left restores the adjacent game language");
+    key(12);
+    key(0);
+    key(13);
+    key(0);
+    Require(cfg.interface_language == InterfaceIndex("el") && cfg.game_language == 2,
+            "down advances one full four-column row even in a mirrored picker");
     menu.ReleaseImages(renderer);
 
     Require(Players::Switch(cfg, 1, "Second") && cfg.game_language == 2, "new profile inherits language");
@@ -1146,8 +1195,97 @@ void TestGameLanguagePicker(Surface& surface, ui::UiRenderer& renderer) {
     std::filesystem::remove_all(temp);
 }
 
+void TestPerfOverlay(Surface& surface, ui::UiRenderer& renderer) {
+    using namespace ui;
+    renderer.ClearDynamicTextures();
+    Require(std::abs(renderer.Aspect(UiRenderer::kOverlayTexId) - 640.f / 384) < .001f,
+            "overlay artwork survives releasing Home images");
+    MariachiiConfig cfg;
+    Require(cfg.overlay_size_pct == 80 && cfg.overlay_theme == OverlayTheme::Jardin &&
+            cfg.overlay_mode == OverlayMode::Full, "default size is independent of detail");
+    PerfOverlay overlay;
+    overlay.Configure(&renderer, cfg, "");
+    overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
+    const auto empty = renderer.Mark();
+    for (unsigned i = 0; i < PerfOverlay::kHistoryLen + 1; ++i) overlay.PushFrameSample({});
+    overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
+    Require(renderer.Mark() == empty + 120, "history wraps at 120 individual bars");
+    auto prime = [&] {
+        overlay.Configure(&renderer, cfg, "");
+        PerfFrameSample sample{16.67f, 8.4f, 3.5f, .8f, 1.3f, 2.8f, 5.8f, 2841, 132, 1476, 2908, 416, 0, 0, 1284, 0.f, 1920, 1080};
+        for (unsigned i = 0; i < PerfOverlay::kHistoryLen + 12; ++i) {
+            sample.frame_dt_ms = i == 44 ? 29.f : i == 79 ? 21.f : 16.67f;
+            overlay.PushFrameSample(sample);
+        }
+        return sample;
+    };
+    auto draw = [&](const char* name) {
+        overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
+        Require(renderer.Mark() < UiRenderer::kMaxInstances, "overlay fits in one UI batch");
+        return surface.Draw(renderer, name, true);
+    };
+    prime();
+    const auto garden = draw("jardin_ready");
+    cfg.overlay_size_pct = MariachiiConfig::kMaxOverlaySize;
+    prime();
+    Require(draw("jardin_max") != garden, "size affects rendering without changing the mode");
+    cfg.overlay_size_pct = MariachiiConfig::kMinOverlaySize;
+    cfg.interface_language = InterfaceIndex("fr");
+    cfg.game_language = 9;
+    prime();
+    Require(draw("jardin_french_profile") == garden, "HUD stays in English across interface and game languages");
+    cfg.overlay_theme = OverlayTheme::Sol;
+    auto sample = prime();
+    const auto sun = draw("sol_ready");
+    Require(sun != garden, "two distinct palettes for the same history");
+    sample.shaders_compiling = 7;
+    sample.shaders_compiled_frame = 5;
+    sample.shader_compile_ms = 23.4f;
+    overlay.PushFrameSample(sample);
+    Require(draw("sol_working") != sun, "shader activity is visible");
+    sample.shaders_compiling = 0;
+    sample.shaders_compiled_frame = 7;
+    sample.shaders_cached += 12;
+    sample.shader_compile_ms = 39.6f;
+    overlay.PushFrameSample(sample);
+    draw("sol_completed");
+    if (!surface.output.empty()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(760));
+        draw("sol_last_batch");
+    }
+    overlay.CycleMode();
+    Require(!overlay.IsVisible() && overlay.Mode() == OverlayMode::Off, "cycle hides all artwork and counters");
+    overlay.CycleMode();
+    Require(overlay.Mode() == OverlayMode::Minimal, "cycle FPS");
+    draw("sol_fps");
+    overlay.CycleMode();
+    Require(overlay.Mode() == OverlayMode::Compact, "cycle compact");
+    draw("sol_compact");
+    overlay.CycleMode();
+    Require(overlay.Mode() == OverlayMode::Full, "cycle full");
+    cfg.overlay_pos = OverlayPos::BottomRight;
+    cfg.overlay_size_pct = MariachiiConfig::kMaxOverlaySize;
+    cfg.overlay_hotkey = 1;
+    cfg.overlay_theme = OverlayTheme::Jardin;
+    prime();
+    overlay.SetFrameGenStatus(FrameGenMode::MihawkGen, 59.9f, 119.8f, 120);
+    draw("jardin_large");
+    overlay.SetMode(OverlayMode::Compact);
+    draw("jardin_compact");
+    overlay.SetMode(OverlayMode::Minimal);
+    draw("jardin_fps");
+}
+
 void TestInterfaceLanguages(Surface& surface, ui::UiRenderer& renderer) {
     using namespace ui;
+    static_assert(kInterfaceColumns == 4 && kInterfaceRows == 8 && kInterfaceCount == 32);
+    static_assert(IsRtl(InterfaceIndex("ar")) && !IsRtl(0));
+    VisualLine line;
+    Require(std::string_view(line.Layout("لا")) == "\ufefb" && line.rtl, "lam and alef form one visible glyph");
+    const std::string mixed = line.Layout("اللاعب 12 (PS5) في /data/mariachii/roms");
+    Require(line.rtl && mixed.find("12") != std::string::npos && mixed.find("(PS5)") != std::string::npos &&
+                mixed.starts_with("/data/mariachii/roms"), "Arabic keeps numbers, paths and bracket pairs intact");
+    Require(std::string_view(line.Layout("L3 + R3")) == "L3 + R3" && !line.rtl, "Latin runs stay LTR");
     MariachiiConfig cfg;
     cfg.start_page = 2;
     GameLibrary empty;
@@ -1169,9 +1307,33 @@ void TestInterfaceLanguages(Surface& surface, ui::UiRenderer& renderer) {
             "controller shortcuts use the interface language");
     for (unsigned i = 0; i < kInterfaceCount; ++i) {
         const auto& locale = kInterfaceLanguages[i];
+        Require(InterfaceIndex(locale.tag) == i, "interface language tags are unique");
         key(3);
         Require(menu.Current() == Page::Language, "language picker from first launch");
-        if (i) key(15);
+        const bool rtl = IsRtl(cfg.interface_language);
+        if (!i || rtl || i == InterfaceIndex("ar") || i == kInterfaceCount - 1) {
+            const unsigned saved = cfg.interface_language;
+            key(13);
+            key(rtl ? 14 : 15);
+            menu.Draw(renderer, now += .4f);
+            Require(renderer.RightToLeft() == rtl, "picker follows the active interface direction");
+            for (const auto& choice : kInterfaceLanguages)
+                Require(renderer.HasGlyphs(choice.native), "picker shows every native language name");
+            surface.Draw(renderer, std::string("picker_") + kInterfaceLanguages[saved].tag);
+            if (rtl || !i) {
+                cfg.SetTheme(1);
+                cfg.large_text = cfg.clear_hints = true;
+                menu.Draw(renderer, now += .4f);
+                surface.Draw(renderer, std::string("picker_dark_") + kInterfaceLanguages[saved].tag);
+                cfg.SetTheme(0);
+                cfg.large_text = cfg.clear_hints = false;
+            }
+            key(1);
+            Require(cfg.interface_language == saved && menu.Current() == Page::Browse,
+                    "moving and cancelling never switches the active locale");
+            key(3);
+        }
+        if (i) key(rtl ? 14 : 15);
         key(0);
         Require(menu.Current() == Page::Browse && cfg.interface_language == i, "language applies on confirm");
         menu.Draw(renderer, now);
@@ -1189,6 +1351,20 @@ void TestInterfaceLanguages(Surface& surface, ui::UiRenderer& renderer) {
         Require(renderer.MeasureText(kFFmpegCredit, 19) <= 440 &&
                     renderer.MeasureText(kFFmpegCredit, 21) <= 814, "FFmpeg credit fits both panels");
         EachLabel(i, check);
+        for (const auto* instruction : {Words(i).dll_browse, Words(i).dll_transfer,
+                                        Words(i).dll_rescan_hint, Words(i).dll_runtime}) {
+            if (renderer.MeasureText(instruction, 16) > 837) {
+                std::fprintf(stderr, "Long setup text in %s: %s\n", locale.tag, instruction);
+                Require(false, "setup instructions fit without truncation");
+            }
+        }
+        JardinKeyboard typing;
+        typing.allow_return = true;
+        typing.shift = JardinKeyboard::Shift::Once;
+        typing.SetText(u"Jardín", 6);
+        renderer.BeginBuild();
+        DrawJardinKeyboard(renderer, typing, 1'000'000'000, i);
+        surface.Draw(renderer, std::string("keyboard_") + locale.tag);
         if (i) Require(std::strcmp(Words(i).language_hint, Words(0).language_hint) != 0 &&
                        std::strcmp(Words(i).place_games, Words(0).place_games) != 0, "localized first run");
         const auto& words = Words(i);
@@ -1204,13 +1380,14 @@ void TestInterfaceLanguages(Surface& surface, ui::UiRenderer& renderer) {
                     renderer.MeasureText(words.system_detail, 18) <= 780 &&
                     renderer.MeasureText(words.refresh_library, 18, true) <= 316 &&
                     renderer.MeasureText(words.change_language, 18, true) <= 203, locale.tag);
+        menu.Draw(renderer, now += .4f);
         surface.Draw(renderer, std::string("setup_") + locale.tag);
         key(9);
         Require(menu.Current() == Page::Settings, "localized settings");
         menu.Draw(renderer, now);
         if (!surface.output.empty()) {
             auto picture = [&](const char* name) {
-                menu.Draw(renderer, now);
+                menu.Draw(renderer, now += .4f);
                 surface.Draw(renderer, std::string(name) + "_" + locale.tag);
             };
             picture("preferences");
@@ -1221,12 +1398,44 @@ void TestInterfaceLanguages(Surface& surface, ui::UiRenderer& renderer) {
             key(13);
             key(13);
             key(0);
+            picture("display");
+            key(13);
+            key(13);
+            key(13);
+            key(0);
+            Require(menu.Current() == Page::FrameGenSetup, "localized graphics setup");
+            picture("graphics_setup");
+            key(1);
+            key(12);
+            key(12);
+            key(12);
             key(12);
             picture("online");
             key(1);
             key(13);
             key(0);
             picture("buttons");
+            if (IsRtl(i)) {
+                key(0);
+                picture("studio");
+                key(2);
+                Require(menu.Current() == Page::Mapping, "open controller mapping in RTL");
+                picture("mapping");
+                key(14);
+                picture("mapping_next");
+                key(1);
+                key(3);
+                Require(menu.Current() == Page::Test, "physical input test in RTL");
+                MenuInput left;
+                left.triggers[0] = .75f;
+                left.sticks[0] = -1.f;
+                menu.Step(left, now += .1f);
+                picture("triggers");
+                key(9);
+                menu.Step({}, now += .1f);
+                Require(menu.Current() == Page::Studio, "return from physical input test");
+                key(1);
+            }
             key(1);
             key(13);
             key(0);
@@ -1243,6 +1452,7 @@ void TestInterfaceLanguages(Surface& surface, ui::UiRenderer& renderer) {
             overlay.PushFrameSample({16.66f, 11.7f, 6.4f, 1.5f, .9f, 3.1f, 8.8f, 6543, 145, 2780, 481});
             // Build the overlay and let the offscreen surface submit its queued primitives.
             overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
+            Require(!renderer.RightToLeft(), "the English performance overlay resets menu direction");
             const uint64_t h_off = surface.Draw(renderer, std::string("performance_") + locale.tag);
             if (i == 0) {
                 // Verify FrameGen HUD enhancements across Full, Compact, and Minimal for MihawkGen & LSFG 4.
@@ -1620,6 +1830,23 @@ void TestMenu(Surface& surface, ui::UiRenderer& renderer) {
     key(13);
     key(15);
     Require(cfg.overlay_pos == OverlayPos::TopRight, "overlay corner");
+    const auto previous_theme = cfg.Theme();
+    key(13);
+    key(13);
+    key(13);
+    key(15);
+    Require(cfg.overlay_theme == OverlayTheme::Sol && cfg.Theme() == previous_theme, "independent overlay theme");
+    shot(Page::Overlay, "overlay_sol");
+    key(0);
+    Require(cfg.overlay_theme == OverlayTheme::Jardin, "only two overlay themes");
+    key(13);
+    key(14);
+    Require(cfg.overlay_size_pct == 80, "overlay size starts at the lower bound");
+    key(15);
+    Require(cfg.overlay_size_pct == 85, "overlay size can be increased");
+    for (int i = 0; i < 10; ++i) key(15);
+    Require(cfg.overlay_size_pct == 130, "overlay maximum size");
+    shot(Page::Overlay, "overlay_size");
     key(1);
     key(13);
     key(0);
@@ -1781,10 +2008,130 @@ void TestMenu(Surface& surface, ui::UiRenderer& renderer) {
 #include "ui/tests/experience_test.inc"
 #include "ui/tests/events_test.inc"
 
+void TestJardin(Surface& surface, ui::UiRenderer& renderer) {
+    using namespace ui;
+    struct Source final : KeyboardSource {
+        JardinKeyboard keys;
+        bool Snapshot(JardinKeyboard& out) const override { out = keys; return Visible(); }
+        void Show(bool on) { visible_.store(on); }
+    } source;
+    renderer.PrepareTitles(GameLibrary{}, 0);
+    auto& k = source.keys;
+    constexpr uint64_t now = 2'000'000'000;
+    k.maximum = 12;
+    k.SetText(u"Mihawk", 6);
+    k.Open(now - 1'000'000'000);
+    auto draw = [&](const char* name, uint64_t clock = 0) {
+        renderer.BeginBuild();
+        DrawJardinKeyboard(renderer, k, clock ? clock : now, 0);
+        return surface.Draw(renderer, name);
+    };
+    const auto normal = draw("jardin");
+    auto shortcuts = [&] {
+        const auto size = surface.vk.swapchain_extent;
+        const auto* data = surface.readback.MappedBase();
+        uint64_t hash = 0;
+        for (uint32_t y = 1030 * size.height / 1080; y < 1075 * size.height / 1080; ++y)
+            for (uint32_t x = size.width / 12; x < 11 * size.width / 12; ++x)
+                hash = hash * 1099511628211ULL + data[4u * (y * size.width + x) + 1];
+        return hash;
+    };
+    const auto lower = shortcuts();
+    for (unsigned action : {1u, 0u}) {
+        std::array<uint64_t, 16> strips{};
+        for (unsigned i = 0; i < strips.size(); ++i) {
+            PadMap custom;
+            custom.Assign(i, action);
+            k.Bind(custom);
+            const std::string name = std::string("jardin_") + PadMap::actions[action] + "_" + std::to_string(i);
+            draw(name.c_str());
+            strips[i] = shortcuts();
+            Require((strips[i] == lower) == (i == action), "only the stock binding shows the stock shortcuts");
+            Require(std::find(strips.begin(), strips.begin() + i, strips[i]) == strips.begin() + i,
+                    "each physical assignment of A or B has a distinct shortcut strip");
+        }
+    }
+    PadMap custom;
+    custom.Assign(2, 1);
+    custom.Assign(3, 0);
+    k.Bind(custom);
+    draw("jardin_custom");
+    Require(shortcuts() != lower, "independent Select and Cancel bindings");
+    k.Bind(PadMap{});
+    Require(normal == draw("jardin_standard"), "default shortcuts return with the profile");
+    Require(normal != draw("jardin_opening", k.opened_ns + 135'000'000), "keyboard slides into view");
+    k.shift = JardinKeyboard::Shift::Once;
+    draw("jardin_shift");
+    const auto once = shortcuts();
+    k.shift = JardinKeyboard::Shift::Locked;
+    k.bloom = k.pressed = k.focus;
+    k.bloom_ns = k.pressed_ns = now - 95'000'000;
+    Require(normal != draw("jardin_caps"), "caps lock and pressed key");
+    Require(once != lower && shortcuts() != lower && shortcuts() != once, "L2 hint reflects next action");
+    k.pressed = k.bloom = -1;
+    for (int i = 0; i < JardinKeyboard::Pages; ++i) {
+        k.page = i;
+        for (auto shift : {JardinKeyboard::Shift::Once, JardinKeyboard::Shift::Off}) {
+            k.shift = shift;
+            for (int n = 0; n < JardinKeyboard::ShiftKey; ++n) {
+                if (!k.Character(n)) continue;
+                auto glyph = KeyboardUtf8(std::u16string(1, k.Character(n)));
+                Require(renderer.HasGlyphs(glyph.c_str()), glyph.c_str());
+            }
+        }
+        if (i) draw(("jardin_page" + std::to_string(i)).c_str());
+    }
+    k.page = 0;
+    k.maximum = 500;
+    k.SetText(std::u16string(500, u'W'), 235);
+    draw("jardin_long");
+    k.numeric = true;
+    k.focus = 0;
+    k.maximum = 4;
+    k.SetText(u"3210", 4);
+    draw("jardin_numeric");
+    k.ShowPrompt(JardinKeyboard::Prompt::Confirm, u"Use this number?");
+    draw("jardin_confirm");
+    const auto confirm = shortcuts();
+    k.Bind(PadMap::Default(false));
+    draw("jardin_confirm_swapped");
+    Require(confirm != shortcuts(), "confirmation uses the same mapped controls");
+    k.Bind(PadMap{});
+
+    PerfOverlay overlay;
+    MariachiiConfig cfg{};
+    cfg.overlay_mode = OverlayMode::Off;
+    overlay.Configure(&renderer, cfg, "");
+    overlay.SetKeyboard(&source);
+    Require(!overlay.IsVisible(), "inactive keyboard leaves HUD disabled");
+    source.Show(true);
+    Require(overlay.IsVisible(), "keyboard works with performance overlay disabled");
+    overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
+    surface.Draw(renderer, "jardin_overlay");
+    overlay.SetKeyboard(nullptr);
+    Require(!overlay.IsVisible(), "detach keyboard on shutdown");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     TestEventRules();
+    if (argc == 3 && std::string_view(argv[2]) == "--overlay") {
+        Surface surface(argv[1]);
+        ui::UiRenderer renderer;
+        Require(renderer.Init(&surface.vk), "init overlay preview");
+        TestPerfOverlay(surface, renderer);
+        std::puts("Performance overlay OK");
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[2]) == "--keyboard") {
+        Surface surface(argv[1]);
+        ui::UiRenderer renderer;
+        Require(renderer.Init(&surface.vk), "init keyboard preview");
+        TestJardin(surface, renderer);
+        std::puts("Jardin keyboard OK");
+        return 0;
+    }
     if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--events") {
         Surface surface(argc == 4 ? argv[3] : nullptr);
         ui::UiRenderer renderer;
@@ -1797,7 +2144,9 @@ int main(int argc, char** argv) {
         Surface surface(argv[1]);
         ui::UiRenderer renderer;
         Require(renderer.Init(&surface.vk), "init language preview");
+        TestLocalizedTitles(surface, renderer);
         TestGameLanguagePicker(surface, renderer);
+        TestInterfaceLanguages(surface, renderer);
         return 0;
     }
     if (argc == 3 && std::string_view(argv[2]) == "--downloads") {
@@ -1822,6 +2171,8 @@ int main(int argc, char** argv) {
     Surface surface(argc > 1 ? argv[1] : nullptr);
     ui::UiRenderer ren;
     Require(ren.Init(&surface.vk), "init UI");
+    TestPerfOverlay(surface, ren);
+    TestJardin(surface, ren);
     TestDownloads(surface, ren);
     TestStudio(surface, ren);
     Require(ren.MeasureText("™", 80, true) > 0 && ren.MeasureText("é", 24) == ren.MeasureText("e", 24) &&

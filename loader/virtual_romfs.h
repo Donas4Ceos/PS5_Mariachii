@@ -1,9 +1,13 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 #include <pthread.h>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mariachii::loader {
@@ -24,6 +28,8 @@ public:
     // Builds RomFS metadata tables directly from an open NupArchive's in-memory TOC.
     bool MountNup(const NupArchive* nup);
     bool MountNupLayers(const NupArchive* nup, const std::vector<uint32_t>& root_layers);
+    // Builds an in-memory RomFS image from (relative_path, bytes) pairs; 0 files yields a valid empty RomFS.
+    bool MountMemoryFiles(const std::vector<std::pair<std::string, std::vector<uint8_t>>>& files);
     void Unmount();
 
     bool IsMounted() const { return total_size_ > 0; }
@@ -34,7 +40,9 @@ public:
     // Reads `size` bytes at `offset` in the virtual RomFS image into `dst`.
     size_t Read(uint64_t offset, uint8_t* dst, size_t size) const;
     // Resolves [offset, offset + len) to a contiguous read-only backing (fd, file_off) when NUP-backed.
-    bool LookupRawFileBacking(uint64_t offset, size_t len, int* out_fd, uint64_t* out_file_off) const;
+    bool LookupRawFileBacking(uint64_t offset, size_t len, int* out_fd, uint64_t* out_file_off,
+                              uint64_t* out_generation = nullptr,
+                              const char** out_path = nullptr) const;
     // Diagnostic helper: describes which file backs `offset` (name, codec, file_size, file_off).
     void DescribeOffset(uint64_t offset, char* out, size_t out_cap) const;
 
@@ -44,6 +52,7 @@ private:
         uint64_t size = 0;
         uint32_t nup_file_idx = UINT32_MAX;
         uint32_t host_path_idx = UINT32_MAX;
+        uint32_t mem_file_idx = UINT32_MAX;
     };
 
     struct FdCacheSlot {
@@ -66,6 +75,7 @@ private:
     size_t dir_count_ = 0;
     std::vector<FileSpan> spans_; // sorted by romfs_offset
     std::vector<std::string> host_paths_; // empty for NUP-backed RomFS (saves 24 B/file)
+    std::vector<std::vector<uint8_t>> mem_files_;
     const NupArchive* nup_ = nullptr;
 
     mutable pthread_mutex_t fd_mtx_ = PTHREAD_MUTEX_INITIALIZER;

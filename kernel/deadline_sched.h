@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: MIT
 #pragma once
 
@@ -170,16 +171,17 @@ inline uint64_t GuestHostAffinityMaskWithPolicy(uint64_t core_mask, uint32_t fal
     return fb != 0ull ? fb : allowed;
 }
 
-// A guest bound to the physical core shared with presentation has no second
-// local FIFO lane. Allow its waking host threads to run on a spare SMT lane,
-// while the guest scheduler remains the sole arbiter of the virtual core.
+// Any guest core left with only a single host FIFO lane (e.g. Core 2 losing CPU 5
+// to display, or Core 0 losing CPU 1 under aff_guest_mask=0xfdd) cannot run a newly
+// spawned or woken peer host thread while the running FIFO thread holds that CPU.
+// Allow a second spare SMT lane while the guest scheduler remains the sole arbiter
+// of the virtual core.
 inline uint64_t GuestDispatchMask(uint64_t core_mask, uint32_t ideal, uint64_t lanes,
                                   uint32_t assist_cpu) {
-    constexpr uint64_t display_sibling = 1ull << (kDisplayCpu ^ 1u);
     uint64_t mask = GuestHostAffinityMaskWithPolicy(core_mask, ideal, lanes) &
                     ~(kDisplayCpuMask | kSoloCpuMask);
     if (!mask) mask = GuestHostAffinityMask(core_mask, ideal, false);
-    if (mask == display_sibling && assist_cpu < kSoloCpu && (assist_cpu & 1u) &&
+    if ((mask & (mask - 1ull)) == 0ull && assist_cpu < kSoloCpu && (assist_cpu & 1u) &&
         assist_cpu != kDisplayCpu) {
         mask |= 1ull << assist_cpu;
     }

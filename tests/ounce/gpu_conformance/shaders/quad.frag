@@ -1,4 +1,6 @@
 #version 450
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
 layout(set = 0, binding = 0) uniform sampler2D u_tex2d;
 layout(set = 0, binding = 1) uniform sampler2D u_offscreen_rt;
 

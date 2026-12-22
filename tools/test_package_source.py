@@ -1,6 +1,8 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
 """Offline checks for the corresponding-source and link-map guards."""
 import io
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -10,7 +12,7 @@ from unittest.mock import patch
 
 from package_release import (LIBRARIES, MEDIA, RUNTIME_LIBS, check_link_map, check_media,
                              check_recording_paths, check_runtime_link, check_staged_inputs)
-from package_source import SourceTar, project_file
+from package_source import SourceTar, git_tree, project_file
 from runtime_sources import BUILTINS, BUILTIN_FILES, RUNTIMES, check_runtime_sources, selected
 from source_notices import BASE_SDK_ONLY, FREEBSD, LEDGER, OMIT, SHADER, UAPI, credits, restore
 from standalone_inputs import (ARCHIVES, SIRIT_ROOT, ZSTD_ROOT, check_standalone_build,
@@ -23,6 +25,36 @@ class SourcePackageTest(unittest.TestCase):
         self.tar = tarfile.open(fileobj=io.BytesIO(), mode="w")
         self.addCleanup(self.tar.close)
         self.out = SourceTar(self.tar)
+
+    def test_shader_export_uses_only_selected_tree_and_patch(self):
+        path = "src/shader_recompiler/scalar.cpp"
+        change = (f"--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-before\n+after\n").encode()
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", repo, *args]).strip()
+
+            git("init", "-q")
+            target = repo / path
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"before\n")
+            (repo / "other.cpp").write_bytes(b"before\n")
+            git("add", path, "other.cpp")
+            base = git("write-tree")
+            target.write_bytes(b"staged\n")
+            git("add", path)
+            staged = git("write-tree")
+            target.write_bytes(b"local\n")
+            objects = repo / ".git" / "objects"
+            original = set(objects.rglob("*"))
+            files = {name: data for name, data, _ in git_tree(repo, base, [], change)}
+            self.assertEqual(files, {path: b"after\n", "other.cpp": b"before\n"})
+            with self.assertRaisesRegex(ValueError, "Unexpected paths"):
+                list(git_tree(repo, base, [], change.replace(path.encode(), b"other.cpp")))
+            self.assertEqual(git("write-tree"), staged)
+            self.assertEqual(target.read_bytes(), b"local\n")
+            self.assertEqual(set(objects.rglob("*")), original)
 
     def test_build_products(self):
         for name in ("private.MFRAME", "library.a", "sample.nro", "test.spv", "capture.rdc",

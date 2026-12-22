@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
 """Analyze a binary timeline exported after a clean run via debug_client.py timeline.
 
 Ranges are inclusive. The preceding present anchors the first interval. Durations

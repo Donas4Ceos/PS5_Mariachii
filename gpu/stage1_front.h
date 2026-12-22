@@ -1,7 +1,11 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "cpu/cpu_state.h"
 #include "gpu/draw_packet.h"
+#include "gpu/mframe.h"
 #include "gpu/mme64.h"
 #include "gpu/mme64_jit.h"
 #include "gpu/rcu_cache.h"
@@ -11,6 +15,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace mariachii::hot { class HotLoader; }
@@ -63,6 +68,71 @@ struct Stage1FrameStats {
     double parse_ms = 0.0;
 };
 
+// Immutable per-frame snapshot of Maxwell3D/KeplerCompute TIC/TSC descriptor pool prefixes
+// (32 bytes per entry). Protects earlier draws/dispatches against intra-frame CPU slot overwrites.
+struct PoolSnapDesc {
+    uint64_t pool_va = 0ull;
+    uint32_t offset = 0u;
+    uint32_t entry_count = 0u;
+};
+
+struct TicTscPoolSnapshots {
+    std::vector<uint8_t> tic_bytes;
+    std::vector<PoolSnapDesc> tic_snaps; // index 0 unused; snap_id is 1-based
+    std::vector<uint16_t> draw_tic_snap; // indexed by draw_idx (0 = read live fastmem)
+    std::vector<uint16_t> comp_tic_snap; // indexed by compute_idx (0 = read live fastmem)
+
+    std::vector<uint8_t> tsc_bytes;
+    std::vector<PoolSnapDesc> tsc_snaps; // index 0 unused; snap_id is 1-based
+    std::vector<uint16_t> draw_tsc_snap; // indexed by draw_idx (0 = read live fastmem)
+    std::vector<uint16_t> comp_tsc_snap; // indexed by compute_idx (0 = read live fastmem)
+
+    void Clear() {
+        tic_bytes.clear();
+        tic_snaps.clear();
+        draw_tic_snap.clear();
+        comp_tic_snap.clear();
+        tsc_bytes.clear();
+        tsc_snaps.clear();
+        draw_tsc_snap.clear();
+        comp_tsc_snap.clear();
+    }
+    void Swap(TicTscPoolSnapshots& o) noexcept {
+        tic_bytes.swap(o.tic_bytes);
+        tic_snaps.swap(o.tic_snaps);
+        draw_tic_snap.swap(o.draw_tic_snap);
+        comp_tic_snap.swap(o.comp_tic_snap);
+        tsc_bytes.swap(o.tsc_bytes);
+        tsc_snaps.swap(o.tsc_snaps);
+        draw_tsc_snap.swap(o.draw_tsc_snap);
+        comp_tsc_snap.swap(o.comp_tsc_snap);
+    }
+    bool Empty() const { return tic_snaps.size() <= 1u && tsc_snaps.size() <= 1u; }
+    uint16_t DrawTicSnapId(uint32_t draw_idx) const {
+        return draw_idx < draw_tic_snap.size() ? draw_tic_snap[draw_idx] : 0u;
+    }
+    uint16_t DrawTscSnapId(uint32_t draw_idx) const {
+        return draw_idx < draw_tsc_snap.size() ? draw_tsc_snap[draw_idx] : 0u;
+    }
+    uint16_t CompTicSnapId(uint32_t comp_idx) const {
+        return comp_idx < comp_tic_snap.size() ? comp_tic_snap[comp_idx] : 0u;
+    }
+    uint16_t CompTscSnapId(uint32_t comp_idx) const {
+        return comp_idx < comp_tsc_snap.size() ? comp_tsc_snap[comp_idx] : 0u;
+    }
+    const uint8_t* LookupEntry(bool is_tsc, uint16_t snap_id, uint64_t pool_va, uint32_t idx) const {
+        if (snap_id == 0u) return nullptr;
+        const auto& snaps = is_tsc ? tsc_snaps : tic_snaps;
+        const auto& bytes = is_tsc ? tsc_bytes : tic_bytes;
+        if (snap_id >= snaps.size()) return nullptr;
+        const PoolSnapDesc& s = snaps[snap_id];
+        if (s.pool_va != pool_va || idx >= s.entry_count) return nullptr;
+        const size_t off = static_cast<size_t>(s.offset) + static_cast<size_t>(idx) * 32u;
+        if (off + 32u > bytes.size()) return nullptr;
+        return bytes.data() + off;
+    }
+};
+
 // Stage 1 GPU Front-End (Maxwell3D / KeplerCompute GPFIFO State Machine):
 // - Consumes real NX2 GPFIFO pushbuffer words
 // - Snapshots inline/bound uniforms into the per-frame UboBumpRing
@@ -98,6 +168,12 @@ public:
         draw_prefix_fn_ = fn;
         draw_prefix_user_ = user;
     }
+    DrawPrefix CurrentDrawPrefix() const {
+        if (HasParkedChannels() || draws_.size() <= kBatchDraws || passes_.empty()) return {};
+        const uint32_t stable = static_cast<uint32_t>(draws_.size() - 1u);
+        return {draws_.data(), draw_resources_.data(), stable, passes_.data(),
+                static_cast<uint32_t>(passes_.size())};
+    }
 
     void Init(DeviceBumpBuffer* ubo_ring, size_t desc_stride);
     void SetSemaphoreCallback(SemaphoreCallbackFn cb, void* user) {
@@ -126,6 +202,13 @@ public:
         gpu_va_fn_ = fn;
         gpu_va_user_ = user;
     }
+    using TryParallelForFn = bool (*)(uint32_t count, uint32_t max_workers,
+                                      void (*body)(uint32_t begin, uint32_t end, uint32_t wid, void* u),
+                                      void* body_user, void* pctx);
+    void SetTryParallelFor(TryParallelForFn fn, void* user) {
+        try_pfor_fn_ = fn;
+        try_pfor_user_ = user;
+    }
     void SetGpuVaSpanMapper(GpuVaToSpanFn fn, void* user) {
         gpu_va_span_fn_ = fn;
         gpu_va_span_user_ = user;
@@ -133,6 +216,12 @@ public:
     void RegisterShaderCbufHints(uint64_t vs_va, uint64_t fs_va,
                                  const uint32_t need_mask[3], const uint32_t need_sizes[3][18],
                                  uint64_t gs_va = 0);
+    // Lock-free SPSC producer entry called by RenderThread (c11); drained exclusively by
+    // Stage1FrontEnd (c12) at BeginFrame() so cbuf_hints_ is never mutated cross-thread.
+    bool EnqueueShaderCbufHints(uint64_t vs_va, uint64_t fs_va,
+                                const uint32_t need_mask[3], const uint32_t need_sizes[3][18],
+                                uint64_t gs_va = 0);
+    uint32_t DrainShaderCbufHints();
     void RestoreMaxwell3DRegs(const uint32_t* regs, size_t count);
     void RestoreMaxwell3DShadowRegs(const uint32_t* shadow_regs, size_t count);
     // Trace snapshots: the compute engine's registers and the compute macro bank (code + bind table).
@@ -179,11 +268,23 @@ public:
         std::vector<std::pair<uint64_t, uint64_t>> invalidations;
         std::vector<std::pair<uint64_t, uint64_t>> cpu_tex_uploads;
         std::vector<std::pair<uint64_t, uint64_t>> native_order_writes;
+        TicTscPoolSnapshots tic_tsc_snaps;
+        MframeStage1Data stage1_capture;
     };
     void ExchangeFrame(FrameArena& frame);
+    void CaptureStateSnapshot(MframeStage1Snapshot& out) const;
+    void RestoreStateSnapshot(const MframeStage1Snapshot& in);
+    void SetRawPushbufCapture(bool enable) { raw_capture_armed_ = enable; }
+    bool RawPushbufCaptureActive() const { return raw_capture_active_; }
+    const MframeStage1Data& CapturedStage1() const {
+        static const MframeStage1Data kEmpty{};
+        return captured_stage1_ ? *captured_stage1_ : kEmpty;
+    }
     void BeginFrame(uint32_t frame_slot = 0);
     void OnSubmitBoundary();
     void FlushDeferredCbufsNow();
+    void SnapshotUnsnapshottedVbRanges();
+    void SnapshotActiveTicTscPools(bool snap_tic = true, bool snap_tsc = true);
     void SetGpuTlbEpochPtr(const std::atomic<uint64_t>* ptr) {
         gpu_tlb_epoch_ptr_ = ptr;
         last_seen_tlb_epoch_ = ptr ? ptr->load(std::memory_order_acquire) : 0ull;
@@ -223,7 +324,11 @@ public:
     const std::vector<OcclusionQueryOp>& OccQueries() const { return occ_queries_; }
     void SetGpuWrittenFilter(const uint64_t bloom[512], bool bloom_all, uint64_t min_g, uint64_t max_e,
                              const std::pair<uint64_t, uint64_t>* ranges, size_t range_count) {
-        std::memcpy(gpu_written_bloom_, bloom, sizeof(gpu_written_bloom_));
+        if (bloom != nullptr) {
+            std::memcpy(gpu_written_bloom_, bloom, sizeof(gpu_written_bloom_));
+        } else {
+            std::memset(gpu_written_bloom_, 0, sizeof(gpu_written_bloom_));
+        }
         gpu_written_bloom_all_ = bloom_all;
         gpu_written_min_g_ = min_g;
         gpu_written_max_e_ = max_e;
@@ -239,6 +344,7 @@ public:
         }
         ClearCbPageCache();
     }
+    bool IsGpuWrittenRange(uint64_t gva, uint64_t len) const { return IsInsideGpuWrittenSsbo(gva, len); }
     DeviceBumpBuffer* UboRingPtr() const { return ubo_ring_; }
     const Stage1FrameStats& Stats() const { return stats_; }
     const RcuBufferCache& BufferCache() const { return buffer_cache_; }
@@ -248,10 +354,10 @@ public:
     uint64_t ProgramRegionVa() const { return program_region_va_; }
     uint64_t TicPoolVa() const { return tic_pool_va_; }
     uint64_t BoundCbufVa(uint32_t stage, uint32_t slot) const {
-        return (stage < 4 && slot < 18) ? bound_cbuf_va_[stage][slot] : 0ull;
+        return (stage < 5 && slot < 18) ? bound_cbuf_va_[stage][slot] : 0ull;
     }
     uint32_t BoundCbufSize(uint32_t stage, uint32_t slot) const {
-        return (stage < 4 && slot < 18) ? bound_cbuf_size_[stage][slot] : 0u;
+        return (stage < 5 && slot < 18) ? bound_cbuf_size_[stage][slot] : 0u;
     }
     const std::vector<DiscoveredShader>& DiscoveredShaders() const { return discovered_shaders_; }
     uint64_t DmaCopiesExecuted() const { return dma_copies_executed_; }
@@ -295,8 +401,9 @@ private:
         return subch_class_[0] != 0u && (subch_class_[0] & 0xFFu) == 0x97u && (subch_class_[0] >> 8) < 0xC5u;
     }
     bool IsMaxwellCompute() const {
-        return (subch_class_[1] != 0u && (subch_class_[1] & 0xFFu) == 0xC0u && (subch_class_[1] >> 8) < 0xC5u) ||
-               (subch_class_[1] == 0u && IsMaxwell3D());
+        if (subch_class_[1] != 0u && (subch_class_[1] & 0xFFu) == 0xC0u) return (subch_class_[1] >> 8) < 0xC5u;
+        if (subch_class_[0] != 0u && (subch_class_[0] & 0xFFu) == 0xC0u) return (subch_class_[0] >> 8) < 0xC5u;
+        return subch_class_[1] == 0u && IsMaxwell3D();
     }
     bool IsMaxwellGob() const {
         if (IsMaxwell3D()) return true;
@@ -307,21 +414,56 @@ private:
     void ExecuteMaxwellMme32(uint32_t slot, const uint32_t* params, size_t param_count);
     void UploadInlineWords(const uint32_t* words, size_t n);
     bool ExecuteIndirectMacro(uint32_t slot, const uint32_t* params, size_t param_count, uint64_t param1_gva);
+    bool ExecuteIndirectCountMacro(uint32_t slot, const uint32_t* params, size_t param_count,
+                                   uint64_t param4_gva, uint64_t param5_gva);
 #ifndef MARIACHII_PUBLIC_BUILD
     hot::HotLoader* macro_loader_ = nullptr;
     bool stage1_hot_active_ = false;
 #endif
     void ExecuteMacroSlow(uint32_t method, const uint32_t* params, size_t count, uint32_t subch,
-                          uint64_t param1_gva, bool param1_indirect);
-    void ExecuteMacroCall(uint32_t method, const uint32_t* params, size_t param_count, uint32_t subch = 0, uint64_t param1_gva = 0, bool param1_indirect = false);
+                          uint64_t param0_gva, bool param0_indirect,
+                          uint64_t param1_gva, bool param1_indirect,
+                          uint64_t param4_gva = 0, bool param4_indirect = false,
+                          uint64_t param5_gva = 0, bool param5_indirect = false);
+    void ExecuteMacroCall(uint32_t method, const uint32_t* params, size_t param_count, uint32_t subch = 0,
+                          uint64_t param0_gva = 0, bool param0_indirect = false,
+                          uint64_t param1_gva = 0, bool param1_indirect = false,
+                          uint64_t param4_gva = 0, bool param4_indirect = false,
+                          uint64_t param5_gva = 0, bool param5_indirect = false);
     void EnqueueComputeQmd(const uint32_t qmd[64], bool force_barrier = false);
-    void SignalComputeQmd(uint64_t qmd_addr, uint32_t arg);
+    void SignalComputeQmd(uint64_t qmd_addr, uint32_t arg, const uint32_t* preloaded_qmd = nullptr);
     void EmitDrawPacket(uint32_t vertex_count, uint32_t instance_count, bool indexed = false, uint64_t indirect_gva = 0);
+    [[gnu::noinline]] void EmitDrawCbufSlow(DrawResources& res, const PassBatch& cur, uint32_t cur_draw_idx,
+                                            uint64_t hk_vs, uint64_t hk_gs, uint64_t fs_va,
+                                            uint32_t num_cbuf_stages, bool same_prog);
     void StartNewPass(bool clear_color, bool clear_depth = false);
     void FlushInlineUbo();
     uint64_t ActiveRt0Va(uint32_t* out_w = nullptr, uint32_t* out_h = nullptr) const;
     uint32_t ActiveRts(uint64_t out_vas[8], uint32_t* out_w = nullptr, uint32_t* out_h = nullptr) const;
+    void ScaledZetaDims(uint32_t& out_zw, uint32_t& out_zh) const;
+    void RecordMsaaSurface(uint64_t va, uint8_t log2_x, uint8_t log2_y);
+    void LookupMsaaSurface(uint64_t va, uint8_t& out_log2_x, uint8_t& out_log2_y) const;
+    void RecordRecentRtVa(uint64_t va, uint64_t end_va = 0ull);
+    bool IsRecentOrPassRt(uint64_t addr) const;
+    void RegisterDrawVbRanges(uint32_t draw_idx, const DrawResources& res, const DrawPacket& pkt);
+    [[gnu::noinline]] void PreSnapshotOverlappingVbRangesSlow(uint64_t dst_gva, uint64_t len);
+    inline void PreSnapshotOverlappingVbRanges(uint64_t dst_gva, uint64_t len) {
+        if (__builtin_expect(active_vb_ranges_.empty() || len == 0ull || dst_gva < 0x100000ull, 1)) return;
+        const uint64_t dst_end = (dst_gva <= UINT64_MAX - len) ? (dst_gva + len) : UINT64_MAX;
+        if (__builtin_expect(dst_end <= active_vb_min_gva_ || dst_gva >= active_vb_max_end_, 1)) return;
+        PreSnapshotOverlappingVbRangesSlow(dst_gva, len);
+    }
     void UpdateActiveRt();
+    inline void ForcePassBoundary() {
+        if (!passes_.empty() &&
+            (passes_.back().draw_count > 0u || passes_.back().clear_on_load ||
+             passes_.back().rt_clear_mask != 0u || passes_.back().clear_depth_on_load ||
+             passes_.back().clear_stencil_on_load || passes_.back().clear_rect_count > 0u)) {
+            current_rt_set_hash_ = 0;
+            force_pass_boundary_ = true;
+            channel_rt_stale_ = true;
+        }
+    }
     inline void FlushActiveRt() {
         if (__builtin_expect((jit_ctx_.state_dirty_mask & kDirtyRt) != 0u, 0)) {
             jit_ctx_.state_dirty_mask &= ~kDirtyRt;
@@ -356,7 +498,82 @@ private:
     uint64_t current_rt_va_ = 0;
     uint64_t current_rt_set_hash_ = 0;
     uint64_t current_zeta_va_ = 0;
+    struct RecentMsaaSurface {
+        uint64_t va = 0ull;
+        uint8_t log2_x = 0u;
+        uint8_t log2_y = 0u;
+    };
+    static constexpr uint32_t kRecentMsaaSlots = 64u;
+    RecentMsaaSurface recent_msaa_surfaces_[kRecentMsaaSlots]{};
+    uint32_t recent_msaa_next_ = 0u;
+    struct RecentRtEntry {
+        uint64_t va = 0ull;
+        uint64_t end_va = 0ull;
+        uint64_t cpu_va = 0ull;
+        uint64_t cpu_end_va = 0ull;
+    };
+    inline uint64_t TranslateGpuToCpuVa(uint64_t gva) const {
+        if (gva < 0x100000ull) return 0ull;
+        const uint8_t* p = nullptr;
+        if (gpu_va_span_fn_ != nullptr) {
+            uint64_t contig = 0ull;
+            p = gpu_va_span_fn_(gva, &contig, gpu_va_span_user_);
+        } else if (gpu_va_fn_ != nullptr) {
+            p = gpu_va_fn_(gva, gpu_va_user_);
+        }
+        if (p == nullptr) return 0ull;
+        if (fastmem_base_ != nullptr && p >= fastmem_base_) {
+            const uint64_t cva = static_cast<uint64_t>(p - fastmem_base_);
+            return (cva >= 0x100000ull && cva < 0x4000000000ull) ? cva : 0ull;
+        }
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+    }
+    static constexpr uint32_t kRecentRtSlots = 64u;
+    RecentRtEntry recent_rt_vas_[kRecentRtSlots]{};
+    uint32_t recent_rt_next_ = 0u;
+    uint32_t last_msaa_idx_ = 0u;
+    uint32_t last_recent_rt_idx_ = 0u;
+    uint64_t last_vb_bloom_pg_[4]{};
+    uint32_t last_vb_bloom_next_ = 0u;
+    struct ActiveVbRange {
+        uint64_t gva;
+        uint64_t end_gva;
+        uint32_t draw_idx;
+        uint8_t stream; // 0..15 = VB stream, 0xFF = index buffer
+        uint8_t snapped;
+        uint8_t exact;  // 1 = end_gva is exact byte range; 0 = indexed VB estimate
+        uint8_t ib_fmt; // 0=u8, 1=u16, 2=u32 (for lazy indexed VB sizing)
+    };
+    std::vector<ActiveVbRange> active_vb_ranges_;
+    std::vector<uint8_t> vb_presnap_tmp_ib_;
+    // Epoch-tagged member caches for SnapshotUnsnapshottedVbRanges (eliminates ~6 KiB stack zeroing
+    // per mid-frame syncpoint poll and persists clean IB max-index bounds across syncpoint batches).
+    struct VbDedupSlot { uint64_t gva; uint32_t want; uint32_t off; uint32_t got; uint32_t epoch; };
+    struct VbIbMaxSlot { uint64_t ib_gva; uint32_t count; uint32_t max_idx; uint32_t epoch; uint8_t isz; uint8_t any; };
+    struct VbCleanSlot { uint64_t gva; uint64_t end_gva; uint32_t epoch; };
+    VbDedupSlot vb_dedup_tab_[512][2]{};
+    uint8_t vb_dedup_rr_[512]{};
+    struct VbCopyChunk {
+        const uint8_t* src;
+        uint32_t dst_off;
+        uint32_t len;
+    };
+    std::vector<VbCopyChunk> vb_copy_chunks_;
+    TryParallelForFn try_pfor_fn_ = nullptr;
+    void* try_pfor_user_ = nullptr;
+    VbIbMaxSlot vb_ib_max_cache_[1024]{};
+    VbCleanSlot vb_clean_cache_[2048]{};
+    struct GvaSpanSlot { uint64_t gva; const uint8_t* ptr; uint64_t contig; };
+    mutable GvaSpanSlot gva_span_cache_[256]{};
+    uint32_t vb_batch_epoch_ = 0u;
+    uint32_t vb_ib_frame_epoch_ = 0u;
+    uint32_t unsnapped_vb_cursor_ = 0u;
+    uint64_t active_vb_bloom_[1024]{}; // 65536-bit 4 KiB page bloom for fast non-overlapping write rejection
+    uint64_t active_vb_min_gva_ = UINT64_MAX;
+    uint64_t active_vb_max_end_ = 0ull;
+    uint32_t vb_write_epoch_ = 1u;
     bool channel_rt_stale_ = false;
+    bool force_pass_boundary_ = false;
     uint64_t last_inline_cb_va_ = 0;
     uint32_t last_inline_cb_epoch_ = 0;
     uint32_t last_inline_cb_size_ = 0;
@@ -415,33 +632,37 @@ private:
     bool st_cache_raw_valid_ = false;
     uint32_t raster_cache_flags_ = 0;
     uint8_t raster_cache_po_mask_ = 0; // bit 0=point, 1=line, 2=fill polygon offset enable
-    // Fast per-draw cbuf replay cache (invalidated whenever bindings/inline writes/hints change)
+    // Fast 1-entry MRU per-draw cbuf replay metadata (cold template payload lives at the end of Stage1FrontEnd)
+    struct CbufSizePlan {
+        uint32_t need;
+        uint32_t snapshot;
+    };
     uint32_t cbuf_ver_ = 1;
     uint32_t last_cbuf_ver_ = 0;
     uint64_t last_cbuf_vs_ = 0;
     uint64_t last_cbuf_gs_ = 0;
     uint64_t last_cbuf_fs_ = 0;
+    DrawCbufBlock* last_cbuf_block_ = nullptr;
+    uint64_t last_cbuf_root_va_ = 0ull;
     uint32_t last_cbuf_stages_ = 0;
+    uint32_t last_cbuf_pass_idx_ = UINT32_MAX;
     uint32_t last_cbuf_guest_mask_[3]{};
     uint32_t last_cbuf_valid_mask_[3]{};
     uint32_t last_cbuf_inline_mask_[3]{};
     uint32_t last_cbuf_hint_mask_[3]{};
     uint32_t last_cbuf_def_cnt_ = 0;
-    DrawCbufBlock* last_cbuf_block_ = nullptr;
-    uint32_t last_cbuf_pass_idx_ = UINT32_MAX;
+    uint32_t last_cbuf_count_ = 0;
+    uint32_t last_inline_count_ = 0;
     uint8_t last_cbuf_tex_slot_ = 0xFFu;
     uint8_t last_cbuf_f2i_ = 0xFFu;
     bool last_cbuf_has_root_ = false;
-    uint64_t last_cbuf_root_va_ = 0ull;
     bool hle_dp_skip_cached_ = true;
     uint64_t last_hle_cb_va_ = 0ull;
     uint32_t last_hle_cb_bank_ = 0u;
-    struct CbufSizePlan {
-        uint32_t need;
-        uint32_t snapshot;
-    };
+    inline void BindConstBufferInline(uint32_t st_idx, uint32_t v);
+    [[gnu::noinline]] void BindConstBufferFast(uint32_t st_idx, uint32_t v);
     inline void WriteInlineCbufWord(uint32_t value);
-    void PrepareInlineCbuf(uint64_t cb_va, uint32_t cb_sz);
+    [[gnu::noinline]] void PrepareInlineCbuf(uint64_t cb_va, uint32_t cb_sz);
     inline void PrepareInlineCbufFast(uint64_t cb_va, uint32_t cb_sz) {
         const uint32_t size = cb_sz ? cb_sz : 65536u;
         if (__builtin_expect(last_inline_cb_va_ == cb_va && last_inline_cb_epoch_ == cb_inline_epoch_ &&
@@ -451,36 +672,30 @@ private:
         PrepareInlineCbuf(cb_va, cb_sz);
     }
     inline bool TryFastM3dAction(uint32_t m, uint32_t v);
-    // This template belongs exclusively to the parser. A draw gets an
-    // immutable copy, never a pointer into a prior batch being prepared.
-    DrawCbufEntry last_cbuf_entries_[54]{};
-    CbufSizePlan last_cbuf_sizes_[54]{};
-    uint8_t last_cbuf_slot_idx_[3][18]{};
-    uint32_t last_cbuf_count_ = 0;
-    uint32_t last_inline_count_ = 0;
-    uint8_t last_inline_indices_[54]{};
+    [[gnu::noinline]] bool TryFastM3dActionSlow(uint32_t m, uint32_t v);
+    [[gnu::noinline]] bool TryFastComputeAction(uint32_t m, uint32_t v);
     uint64_t prep_cache_va_ = 0;
     uint64_t prep_cache_end_ = 0;
-    uint32_t prep_cache_mask_[4]{};
+    uint32_t prep_cache_mask_[5]{};
     bool prep_cache_other_overlap_ = false;
     inline void OnCbufUnbound(uint32_t st, uint32_t bit) {
         if ((prep_cache_mask_[st] & bit) != 0u) prep_cache_va_ = 0ull;
     }
     uint64_t tic_pool_va_ = 0;
     uint64_t tsc_pool_va_ = 0;
-    uint64_t bound_cbuf_va_[4][18]{};   // [0]=VS/Task, [1]=FS, [2]=GS, [3]=TE/Mesh
-    uint32_t bound_cbuf_size_[4][18]{};
-    uint64_t cbuf_host_va_[4][18]{};
-    uint32_t cbuf_host_sz_[4][18]{};
-    uint32_t cbuf_bound_mask_[4]{};
+    uint64_t bound_cbuf_va_[5][18]{};   // [0]=VS/Task, [1]=FS, [2]=GS, [3]=TE/Mesh, [4]=TC
+    uint32_t bound_cbuf_size_[5][18]{};
+    uint64_t cbuf_host_va_[5][18]{};
+    uint32_t cbuf_host_sz_[5][18]{};
+    uint32_t cbuf_bound_mask_[5]{};
     // A binding spans at most two 64 KiB pages. Exact ranges confirm every hit.
-    uint32_t cbuf_candidates_[128][4]{};
+    uint32_t cbuf_candidates_[128][5]{};
     inline void IndexCbuf(uint32_t stage, uint32_t slot, uint64_t gva, uint32_t size);
     struct InlineScan { uint64_t gva, size; size_t end; };
     InlineScan inline_scanned_[128]{};
-    uint32_t cbuf_dirty_mask_[4]{};
-    uint32_t cbuf_tracked_size_[4][18]{};
-    uint32_t cbuf_is_inline_mask_[4]{};
+    uint32_t cbuf_dirty_mask_[5]{};
+    uint32_t cbuf_tracked_size_[5][18]{};
+    uint32_t cbuf_is_inline_mask_[5]{};
     uint64_t last_snap_gva_ = 0;
     const uint8_t* last_snap_ptr_ = nullptr;
     uint64_t last_snap_contig_ = 0;
@@ -501,7 +716,9 @@ private:
     };
     static constexpr uint32_t kCbufActiveBuckets = 64u;
     static constexpr uint32_t kCbufActiveBucketCap = 64u;
-    CbufFrameSlot cbuf_frame_cache_[4096]{};
+    static constexpr uint32_t kCbufCacheSets = 4096u;
+    static constexpr uint32_t kCbufCacheSlots = kCbufCacheSets * 2u; // 2-way set associative (8192 slots)
+    CbufFrameSlot cbuf_frame_cache_[kCbufCacheSlots]{};
     uint16_t cbuf_active_bkt_[kCbufActiveBuckets][kCbufActiveBucketCap]{};
     uint8_t cbuf_active_cnt_[kCbufActiveBuckets]{};
     uint64_t cbuf_active_nonempty_mask_ = 0ull;
@@ -573,6 +790,21 @@ private:
     std::vector<uint8_t> inline_copy_data_;
     std::vector<OccSpan> occ_spans_;
     std::vector<OcclusionQueryOp> occ_queries_;
+    TicTscPoolSnapshots tic_tsc_snaps_;
+    std::vector<uint8_t> tic_snap_scratch_;
+    std::vector<uint8_t> tsc_snap_scratch_;
+    uint32_t tic_snap_patched_draws_ = 0u;
+    uint32_t tic_snap_patched_comps_ = 0u;
+    uint32_t tsc_snap_patched_draws_ = 0u;
+    uint32_t tsc_snap_patched_comps_ = 0u;
+    uint16_t last_tic_snap_id_ = 0u;
+    uint16_t last_tsc_snap_id_ = 0u;
+    bool tic_pool_snap_needed_ = false;
+    bool tsc_pool_snap_needed_ = false;
+    bool tic_pool_dma_dirty_ = false;
+    bool tsc_pool_dma_dirty_ = false;
+    uint16_t CapturePoolSnapshot(bool is_tsc, uint64_t pool_va, uint32_t limit_reg);
+    void NoteGuestWriteForTicTsc(uint64_t gva, uint64_t span);
     bool zpass_enabled_ = false;
     bool zpass_ever_set_ = false;
     bool zpass_cleared_this_frame_ = false;
@@ -670,6 +902,13 @@ private:
         if (gpu_written_ranges_.empty() || len == 0 || gva < 0x100000ull) return false;
         const uint64_t end = gva + len;
         if (gva < gpu_written_min_g_ || end > gpu_written_max_e_) return false;
+        if (!gpu_written_bloom_all_) {
+            const uint64_t pg = gva & ~0xFFFFull;
+            const uint32_t h1 = static_cast<uint32_t>(((pg >> 16) ^ (pg >> 28)) & 32767u);
+            if (((gpu_written_bloom_[h1 >> 6] >> (h1 & 63u)) & 1ull) == 0ull) return false;
+            const uint32_t h2 = static_cast<uint32_t>(((pg >> 12) * 2654435761ull) >> 17) & 32767u;
+            if (((gpu_written_bloom_[h2 >> 6] >> (h2 & 63u)) & 1ull) == 0ull) return false;
+        }
         size_t lo = 0, hi = gpu_written_ranges_.size();
         while (lo < hi) {
             const size_t mid = (lo + hi) >> 1;
@@ -703,6 +942,7 @@ private:
                 back.copy_bytes + len <= 65536u) {
                 inline_copy_data_.insert(inline_copy_data_.end(), bytes, bytes + len);
                 back.copy_bytes += static_cast<uint32_t>(len);
+                ForcePassBoundary();
                 return true;
             }
         }
@@ -717,6 +957,7 @@ private:
         inline_copy_data_.insert(inline_copy_data_.end(), bytes, bytes + len);
         gpu_copies_.push_back(gp);
         MarkComputeBarrier(7u);
+        ForcePassBoundary();
         return true;
     }
     Stage1FrameStats stats_{};
@@ -769,15 +1010,22 @@ private:
         // collecting parameters, the puller's semaphore registers, and work parked behind an unmet acquire.
         uint32_t rem_words = 0, rem_mode = 0, rem_method = 0, rem_subch = 0;
         uint32_t pend_method = 0, pend_subch = 0;
+        uint64_t pend_p0_gva = 0;
+        bool pend_p0_indirect = false;
         uint64_t pend_p1_gva = 0;
         bool pend_p1_indirect = false;
         std::vector<uint32_t> pend_words;
         uint64_t sem_addr = 0;
         uint32_t sem_payload = 0;
+        uint64_t amp_sem_addr = 0;
+        uint64_t amp_sem_payload = 0;
+        bool wfi_pending = false;
         bool suspended = false, running = false;
         uint8_t producer_mask = kProdNone;
         uint64_t acq_addr = 0;
-        uint32_t acq_op = 0, acq_value = 0;
+        uint32_t acq_op = 0;
+        uint64_t acq_value = 0;
+        bool acq_is_64b = false;
         uint64_t cpu_poll_generation = 0;
         struct Run {
             size_t first, count;
@@ -799,9 +1047,9 @@ private:
         uint64_t tic_pool_va = 0;
         uint64_t tsc_pool_va = 0;
         uint64_t program_region_va = 0;
-        uint64_t bound_cbuf_va[4][18]{};
-        uint32_t bound_cbuf_size[4][18]{};
-        uint32_t cbuf_bound_mask[4]{};
+        uint64_t bound_cbuf_va[5][18]{};
+        uint32_t bound_cbuf_size[5][18]{};
+        uint32_t cbuf_bound_mask[5]{};
         uint32_t root_tables[8][64]{};
         uint32_t root_table_sel = 0;
         uint32_t root_table_off = 0;
@@ -839,11 +1087,19 @@ private:
     void SwitchChannel(uint32_t slot);
     size_t ParseWords(const uint32_t* words, size_t count, uint64_t base_gpu_va, uint32_t next_hdr = 0);
     void ParkWords(ChannelState& ch, const uint32_t* words, size_t count, uint64_t base_gpu_va);
+    static uint32_t ReduceSemaphoreValue(uint32_t op, bool is_signed, uint32_t cur, uint32_t payload);
+    static uint64_t ReduceSemaphoreValue64(uint32_t op, bool is_signed, uint64_t cur, uint64_t payload);
+    static uint32_t MapHostDmaReductionOp(uint32_t host_op);
     void ReleaseSemaphore(uint64_t addr, uint32_t payload, bool long_report,
                           ReleasePoint point = ReleasePoint::Completion);
+    void ReleaseSemaphore64(uint64_t addr, uint64_t payload, bool long_report,
+                            ReleasePoint point = ReleasePoint::Completion);
+    void ExecuteAmpereSemExecute(uint32_t value);
+    void ExecuteReportSemaphore(uint32_t addr_hi, uint32_t addr_lo, uint32_t payload,
+                                uint32_t report_d, bool is_3d);
     bool SemaphoreWord(uint64_t addr, uint32_t* out) const; // last released value, else guest memory
-    bool AcquireMet(uint64_t addr, uint32_t op, uint32_t value, uint8_t* out_prod_mask = nullptr,
-                    uint64_t* cpu_poll_generation = nullptr) const;
+    bool AcquireMet(uint64_t addr, uint32_t op, uint64_t value, uint8_t* out_prod_mask = nullptr,
+                    uint64_t* cpu_poll_generation = nullptr, bool is_64b = false) const;
     bool IsGpuReleasedSemaphore(uint64_t addr) const;
     void MarkExternalUnmetSemaphore(uint64_t addr);
     struct SemEntry {
@@ -968,6 +1224,9 @@ private:
     uint32_t subch_class_[8]{};
     uint64_t pull_sem_addr_ = 0;
     uint32_t pull_sem_payload_ = 0;
+    uint64_t amp_sem_addr_ = 0;
+    uint64_t amp_sem_payload_ = 0;
+    bool wfi_pending_ = false;
     uint64_t dma_sem_addr_ = 0;
     uint32_t dma_sem_payload_ = 0;
     uint64_t dma_src_addr_ = 0;
@@ -1000,11 +1259,27 @@ private:
     uint32_t pending_macro_subch_ = 0;
     uint32_t pending_macro_buf_[4096]{};
     uint32_t pending_macro_count_ = 0;
+    uint64_t pending_macro_p0_gva_ = 0;
     uint64_t pending_macro_p1_gva_ = 0;
+    uint64_t pending_macro_p4_gva_ = 0;
+    uint64_t pending_macro_p5_gva_ = 0;
+    bool pending_macro_p0_indirect_ = false;
     bool pending_macro_p1_indirect_ = false;
+    bool pending_macro_p4_indirect_ = false;
+    bool pending_macro_p5_indirect_ = false;
     uint64_t pending_indirect_gva_ = 0;
     uint64_t pending_fifo_indirect_gva_ = 0;
-    uint8_t pending_indirect_kind_ = 0; // 1=DrawArraysIndirect, 2=DrawIndexedIndirect, 4=DrawMeshTasksIndirect
+    uint64_t pending_fifo_indirect_count_gva_ = 0;
+    uint64_t pending_indirect_count_gva_ = 0;
+    uint32_t pending_indirect_max_draws_ = 1;
+    uint32_t pending_indirect_stride_ = 0;
+    uint8_t pending_indirect_kind_ = 0; // 1=DrawArraysIndirect, 2=DrawIndexedIndirect, 4=DrawMeshTasksIndirect, 5=MultiDrawIndexedIndirectCount, 6=MultiDrawIndirectCount
+    uint32_t cur_macro_method_ = 0;
+    uint32_t cur_macro_params_[6]{};
+#ifndef MARIACHII_PUBLIC_BUILD
+    uint32_t mme_dma_gw_logs_ = 0;
+#endif
+    bool pass_cap_warned_ = false;
     uint64_t comp_ind_gvas_[64]{};
     uint32_t comp_ind_next_ = 0;
     int32_t pending_indirect_bv_hint_ = 0;
@@ -1031,6 +1306,7 @@ private:
     void* gpu_va_user_ = nullptr;
     GpuVaToSpanFn gpu_va_span_fn_ = nullptr;
     void* gpu_va_span_user_ = nullptr;
+    Progress* active_progress_ = nullptr;
     struct DebugControlState* dbg_state_ = nullptr;
     bool prof_frame_ = false;
     bool prof_next_frame_ = false;
@@ -1057,14 +1333,72 @@ private:
     uint32_t prof_cbuf_cache_bumps_ = 0;
     uint64_t prof_cbuf_match_ns_ = 0;
     uint32_t prof_shadow_macro_calls_ = 0;
+    uint64_t prof_tic_snap_ns_ = 0;
+    uint32_t prof_tic_snap_cnt_ = 0;
+    uint64_t prof_vb_snap_ns_ = 0;
+    uint32_t prof_vb_snap_cnt_ = 0;
+    uint64_t prof_vb_snap_bytes_ = 0;
     uint64_t last_dirty_cb_page_va_ = UINT64_MAX;
     uint32_t last_dirty_cb_epoch_ = 0;
     uint8_t* dirty_pages_ = nullptr;
     const uint8_t* dirty_pages_next_ = nullptr;
+    const uint8_t* dirty_pages_prev_ = nullptr;
     std::atomic<uint8_t*>* dirty_pages_ptr_ = nullptr;
     const uint8_t* fastmem_base_ = nullptr;
     inline uint8_t* ActiveDirtyPages() const {
         return (dirty_pages_ptr_ != nullptr) ? dirty_pages_ptr_->load(std::memory_order_acquire) : dirty_pages_;
+    }
+    inline bool HasDirtyPageTracking() const {
+        return ActiveDirtyPages() != nullptr && fastmem_base_ != nullptr;
+    }
+    inline bool IsHostRangeDirty(const uint8_t* ptr, size_t len, bool include_prev) const {
+        const uint8_t* dp0 = ActiveDirtyPages();
+        if (dp0 == nullptr || fastmem_base_ == nullptr || ptr == nullptr || len == 0u) return true;
+        if (ptr < fastmem_base_) return true;
+        const uint64_t cva = static_cast<uint64_t>(ptr - fastmem_base_);
+        if (cva >= 0x4000000000ull) return true;
+        const uint64_t end_va = cva + static_cast<uint64_t>(len) - 1ull;
+        const uint64_t s0 = cva >> cpu::kDirtyPageShift;
+        const uint64_t s1 = end_va >> cpu::kDirtyPageShift;
+        const uint8_t* dp1 = dirty_pages_next_;
+        const uint8_t* dp2 = include_prev ? dirty_pages_prev_ : nullptr;
+        for (uint64_t s = s0; s <= s1; ++s) {
+            const uint32_t idx = static_cast<uint32_t>(s & cpu::kDirtyPageMask);
+            uint8_t v = __atomic_load_n(&dp0[idx], __ATOMIC_RELAXED);
+            if (dp1 != nullptr) v |= __atomic_load_n(&dp1[idx], __ATOMIC_RELAXED);
+            if (dp2 != nullptr) v |= __atomic_load_n(&dp2[idx], __ATOMIC_RELAXED);
+            if (v != 0u) return true;
+        }
+        return false;
+    }
+    inline bool IsGvaRangeDirty(uint64_t gva, uint64_t len, bool include_prev) const {
+        if (!HasDirtyPageTracking() || len == 0ull || gva < 0x100000ull) return true;
+        if (gpu_va_span_fn_ != nullptr) {
+            uint64_t done = 0ull;
+            while (done < len) {
+                const uint64_t cur = gva + done;
+                const uint32_t sc = static_cast<uint32_t>(((cur >> 12) ^ (cur >> 22)) & 255u);
+                const auto& ce = gva_span_cache_[sc];
+                const uint8_t* p = nullptr;
+                uint64_t contig = 0ull;
+                if (ce.ptr != nullptr && cur >= ce.gva && cur < ce.gva + ce.contig) {
+                    const uint64_t off = cur - ce.gva;
+                    p = ce.ptr + off;
+                    contig = ce.contig - off;
+                } else {
+                    p = gpu_va_span_fn_(cur, &contig, gpu_va_span_user_);
+                    if (p != nullptr && contig > 0ull) {
+                        gva_span_cache_[sc] = {cur, p, contig};
+                    }
+                }
+                if (!p || contig == 0ull) return true;
+                const uint64_t take = (len - done < contig) ? (len - done) : contig;
+                if (IsHostRangeDirty(p, static_cast<size_t>(take), include_prev)) return true;
+                done += take;
+            }
+            return false;
+        }
+        return true;
     }
     inline void MarkDirtyHostPtr(const uint8_t* dst, size_t len) const {
         uint8_t* dp = ActiveDirtyPages();
@@ -1079,9 +1413,11 @@ private:
 public:
     void SetDebugState(struct DebugControlState* dbg) { dbg_state_ = dbg; }
     void SetDirtyPageTable(uint8_t* dirty_pages, const uint8_t* fastmem_base,
-                           const uint8_t* dirty_pages_next = nullptr) {
+                           const uint8_t* dirty_pages_next = nullptr,
+                           const uint8_t* dirty_pages_prev = nullptr) {
         dirty_pages_ = dirty_pages;
         dirty_pages_next_ = dirty_pages_next;
+        dirty_pages_prev_ = dirty_pages_prev;
         fastmem_base_ = fastmem_base;
     }
     void SetDirtyPageTablePtr(std::atomic<uint8_t*>* dirty_pages_ptr, const uint8_t* fastmem_base) {
@@ -1090,6 +1426,34 @@ public:
     }
     void AddParseNs(uint64_t ns) { frame_parse_ns_ += ns; }
 private:
+    void RecordRawPushbuf(int32_t channel_id, const uint32_t* words, size_t count,
+                          uint64_t base_gpu_va, uint32_t next_hdr);
+    void NoteRawCaptureReadRange(uint64_t gva, uint64_t bytes) const;
+    bool raw_capture_armed_ = false;
+    bool raw_capture_active_ = false;
+    size_t raw_capture_words_ = 0u;
+    mutable std::unique_ptr<MframeStage1Data> captured_stage1_;
+
+    // Lock-free SPSC queue for c11 -> c12 shader cbuf hint publication (drained in BeginFrame).
+    struct QueuedCbufHint {
+        uint64_t vs_va = 0;
+        uint64_t fs_va = 0;
+        uint64_t gs_va = 0;
+        uint32_t need_mask[3]{};
+        uint32_t need_sizes[3][18]{};
+    };
+    static constexpr uint32_t kHintQueueCap = 256u; // power of 2
+    QueuedCbufHint hint_queue_[kHintQueueCap]{};
+    alignas(64) std::atomic<uint32_t> hint_q_head_{0u};
+    alignas(64) std::atomic<uint32_t> hint_q_tail_{0u};
+
+    // Cold 1-entry MRU cbuf template payload placed after jit_ctx_ so hot parser state
+    // (regs_, cached_vb_*, ds_cache_, bound_cbuf_va_, cbuf_dirty_mask_, jit_ctx_) stays compact in L1D.
+    // Owned exclusively by Stage1FrontEnd; draws receive immutable copies in draw_arenas_.
+    DrawCbufEntry last_cbuf_entries_[54]{};
+    CbufSizePlan last_cbuf_sizes_[54]{};
+    uint8_t last_cbuf_slot_idx_[3][18]{};
+    uint8_t last_inline_indices_[54]{};
 };
 
 } // namespace mariachii::gpu

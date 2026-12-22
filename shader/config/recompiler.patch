@@ -1,0 +1,2498 @@
+Mariachii shader compiler changes, 2026-12-22
+Base: PS5_Lichii e1965a896c635da36e8e59dc4b2bb1f863859ba5
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Adapted from the Eden Emulator Project (copyright 2026) and earlier
+yuzu Emulator Project contributions. See LICENSES/Lichii-history.txt
+for historical credits by file. Original file notices stay in place.
+
+diff --git a/src/shader_recompiler/backend/spirv/emit_spirv.cpp b/src/shader_recompiler/backend/spirv/emit_spirv.cpp
+index 9373f43832d21a3245adefb40bb0e892d53f0424..64aebdbc5a554fb9f57c691913484becb40d58e6 100644
+--- a/src/shader_recompiler/backend/spirv/emit_spirv.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv.cpp
+@@ -170,6 +170,13 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
+                 ctx.OpBranch(label);
+             }
+             current_block = node.data.block;
++            ctx.hmma_shuf_memo.clear();
++            ctx.hmma_extract_memo.clear();
++            ctx.hmma_f16_a_ring = {};
++            ctx.hmma_f16_b_ring = {};
++            ctx.hmma_f16_a_next = 0;
++            ctx.hmma_f16_b_next = 0;
++            ctx.hmma_lane_cache_valid = false;
+             ctx.AddLabel(label);
+             for (IR::Inst& inst : node.data.block->Instructions()) {
+                 EmitInst(ctx, &inst);
+@@ -285,7 +292,8 @@ void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
+         // The staged software HMMA waits on subgroup barriers that need every lane of the warp,
+         // and a call may follow a closed If; only maximal reconvergence guarantees the lanes
+         // rejoin there.
+-        if ((Sirit::ValidId(ctx.software_matrix_functions[0]) ||
++        if ((ctx.uses_software_hmma ||
++             Sirit::ValidId(ctx.software_matrix_functions[0]) ||
+              Sirit::ValidId(ctx.software_matrix_functions[1])) &&
+             ctx.profile.support_maximal_reconvergence) {
+             ctx.AddExtension("SPV_KHR_maximal_reconvergence");
+@@ -583,18 +591,8 @@ void SetupCapabilities(const Profile& profile, const Info& info, EmitContext& ct
+     }
+ }
+ 
+-void PatchPhiNodes(IR::Program& program, EmitContext& ctx) {
+-            // Flatten all leading PHIs from each block into a vector
+-            std::vector<IR::Inst*> phi_instructions;
+-            for (IR::Block* block : program.blocks) {
+-                for (auto it = block->begin(); it != block->end(); ++it) {
+-                    if (it->GetOpcode() != IR::Opcode::Phi)
+-                        break;
+-                    phi_instructions.push_back(&*it);
+-                }
+-            }
+-
+-            if (phi_instructions.empty()) {
++void PatchPhiNodes(IR::Program&, EmitContext& ctx) {
++            if (ctx.deferred_phis.empty()) {
+                 return; // nothing to patch
+             }
+ 
+@@ -605,7 +603,7 @@ void PatchPhiNodes(IR::Program& program, EmitContext& ctx) {
+                 if (phi_arg == 0) {
+                     ++phi_index;
+                 }
+-                IR::Inst* phi = phi_instructions[phi_index];
++                IR::Inst* phi = ctx.deferred_phis[phi_index];
+                 return { ctx.Def(phi->Arg(phi_arg)), parent };
+             });
+         }
+@@ -665,8 +663,9 @@ void PatchMeshInstructions(std::vector<u32>& code, const EmitContext& ctx) {
+             const std::array<u32, 5> emit{(5U << 16) | static_cast<u32>(spv::Op::OpEmitMeshTasksEXT),
+                                           tasks[0].value, tasks[1].value, tasks[2].value,
+                                           tasks[3].value};
+-            code.erase(code.begin() + offset, code.begin() + offset + 7);
+-            code.insert(code.begin() + offset, emit.begin(), emit.end());
++            const auto diff = static_cast<std::ptrdiff_t>(offset);
++            code.erase(code.begin() + diff, code.begin() + diff + 7);
++            code.insert(code.begin() + diff, emit.begin(), emit.end());
+             patched = true;
+             offset += emit.size();
+             continue;
+@@ -715,6 +714,7 @@ Id EmitPhi(EmitContext& ctx, IR::Inst* inst) {
+     }
+     // The type of a phi instruction is stored in its flags
+     const Id result_type{TypeId(ctx, inst->Flags<IR::Type>())};
++    ctx.deferred_phis.push_back(inst);
+     return ctx.DeferredOpPhi(result_type, std::span(blocks.data(), blocks.size()));
+ }
+ 
+diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+index 76b91386c9231aec8f491f45e2fe4fc69bc8607b..1b46f1b015b3166d088c38557723af1361f6261d 100644
+--- a/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+@@ -266,15 +266,15 @@ Id TextureImage(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& ind
+             const Id idx{index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index)};
+             const bool non_uniform{
+                 MarkNonUniform(ctx, idx, index, NonUniformKind::UniformTexelBuffer)};
+-            const Id ptr{ctx.OpAccessChain(ctx.image_buffer_type, def.id, idx)};
+-            const Id object{ctx.OpLoad(ctx.image_buffer_type, ptr)};
++            const Id ptr{ctx.OpAccessChain(def.pointer_type, def.id, idx)};
++            const Id object{ctx.OpLoad(def.image_type, ptr)};
+             if (non_uniform) {
+                 DecorateNonUniform(ctx, ptr);
+                 DecorateNonUniform(ctx, object);
+             }
+             return object;
+         }
+-        return ctx.OpLoad(ctx.image_buffer_type, def.id);
++        return ctx.OpLoad(def.image_type, def.id);
+     } else {
+         const TextureDefinition& def{ctx.textures.at(info.descriptor_index)};
+         if (def.count > 1) {
+@@ -336,7 +336,7 @@ bool IsTextureMsaa(EmitContext& ctx, const IR::TextureInstInfo& info) {
+ 
+ bool IsTextureInteger(EmitContext& ctx, const IR::TextureInstInfo& info) {
+     if (info.type == TextureType::Buffer) {
+-        return false;
++        return ctx.texture_buffers.at(info.descriptor_index).is_integer;
+     }
+     return ctx.textures.at(info.descriptor_index).is_integer;
+ }
+@@ -467,11 +467,17 @@ Id ImageGatherSubpixelOffset(EmitContext& ctx, const IR::TextureInstInfo& info,
+     }};
+     switch (info.type) {
+     case TextureType::Color2D:
+-    case TextureType::Color2DRect:
+         return calculate_coords(2);
++    case TextureType::Color2DRect: {
++        // Color2DRect uses unnormalized texel coordinates even when lowered to Dim2D.
++        const Id nudge{ctx.Const(0x1p-9f)};
++        return ctx.OpFAdd(ctx.F32[2], coords, ctx.ConstantComposite(ctx.F32[2], nudge, nudge));
++    }
+     case TextureType::ColorArray2D:
+-    case TextureType::ColorCube:
+         return calculate_coords(3);
++    case TextureType::ColorCube:
++        // Cube coords are 3D direction vectors, and OpImageQuerySizeLod on Cube returns uvec2.
++        return coords;
+     default:
+         return coords;
+     }
+diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_special.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_special.cpp
+index 71ad263c381aaec9802fa725efbb4d6794d4fd7b..079d3516d61c3d9aa742b8fda3ac3b1872141f87 100644
+--- a/src/shader_recompiler/backend/spirv/emit_spirv_special.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv_special.cpp
+@@ -19,7 +19,8 @@ void ConvertDepthMode(EmitContext& ctx) {
+     const Id position{ctx.OpLoad(ctx.F32[4], ctx.output_position)};
+     const Id z{ctx.OpCompositeExtract(type, position, 2u)};
+     const Id w{ctx.OpCompositeExtract(type, position, 3u)};
+-    const Id screen_depth{ctx.OpFMul(type, ctx.OpFAdd(type, z, w), ctx.Constant(type, 0.5f))};
++    const Id sum{ctx.OpFAdd(type, z, w)};
++    const Id screen_depth{ctx.OpFMul(type, sum, ctx.Constant(type, 0.5f))};
+     const Id vector{ctx.OpCompositeInsert(ctx.F32[4], screen_depth, position, 2u)};
+     ctx.OpStore(ctx.output_position, vector);
+ }
+diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_tensor.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_tensor.cpp
+index 166016b4de93fd901c8f2b947d21eeb71d65c596..42adb4647fc2dd70e2de353f6868e7f34261def2 100644
+--- a/src/shader_recompiler/backend/spirv/emit_spirv_tensor.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv_tensor.cpp
+@@ -265,138 +265,317 @@ void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program)
+             needed[depth == 16] = true;
+         }
+     }
+-    for (u32 variant = 0; variant < 2; ++variant) {
+-        if (!needed[variant]) continue;
+-        ctx.AddCapability(spv::Capability::GroupNonUniform);
+-        ctx.AddCapability(spv::Capability::GroupNonUniformShuffle);
+-        if (!ctx.SupportsSubgroups() ||
+-            ctx.profile.has_broken_spirv_subgroup_shuffle)
+-            throw NotImplementedException("Software HMMA requires subgroup shuffle support");
+-        const Id u32ty = ctx.U32[1], f32ty = ctx.F32[1];
+-        ctx.native_half_rounding = CanRoundHalfNatively(ctx.profile, program.info);
+-        const Id f16ty = ctx.native_half_rounding ? ctx.TypeFloat(16) : Id{};
+-        if (ctx.native_half_rounding) {
+-            ctx.AddCapability(spv::Capability::Float16);
+-        }
+-        const auto imm = [&](u32 v) { return ctx.Const(v); };
+-        const auto add = [&](Id a, Id b) { return ctx.OpIAdd(u32ty, a, b); };
+-        const auto and_ = [&](Id a, u32 b) { return ctx.OpBitwiseAnd(u32ty, a, imm(b)); };
+-        const auto unpack = [&](Id v) { return ctx.OpUnpackHalf2x16(ctx.F32[2], v); };
+-        const auto round_half = [&](Id value) {
+-            if (ctx.native_half_rounding) {
+-                // Without NoContraction, RADV folds the conversion pair away and nothing rounds.
+-                const Id half = ctx.OpFConvert(f16ty, value);
+-                ctx.Decorate(half, spv::Decoration::NoContraction);
+-                const Id widened = ctx.OpFConvert(f32ty, half);
+-                ctx.Decorate(widened, spv::Decoration::NoContraction);
+-                return widened;
++    if (!needed[0] && !needed[1]) {
++        return;
++    }
++    ctx.uses_software_hmma = true;
++    ctx.AddCapability(spv::Capability::GroupNonUniform);
++    ctx.AddCapability(spv::Capability::GroupNonUniformShuffle);
++    if (ctx.profile.support_quad_shuffles) {
++        ctx.AddCapability(spv::Capability::GroupNonUniformQuad);
++    }
++    if (!ctx.SupportsSubgroups() || ctx.profile.has_broken_spirv_subgroup_shuffle) {
++        throw NotImplementedException("Software HMMA requires subgroup shuffle support");
++    }
++    ctx.native_half_rounding = CanRoundHalfNatively(ctx.profile, program.info);
++    if (ctx.native_half_rounding) {
++        ctx.AddCapability(spv::Capability::Float16);
++        ctx.hmma_f16_type = ctx.TypeFloat(16);
++        ctx.hmma_f16x2_type = ctx.TypeVector(ctx.hmma_f16_type, 2);
++    }
++}
++
++namespace {
++Id EmitHmmaWord(EmitContext& ctx, Id vec_id, const IR::Value& vec_val, u32 index,
++                bool is_vec4) {
++    if (IR::Inst* src_inst = vec_val.TryInstRecursive()) {
++        const auto op = src_inst->GetOpcode();
++        if ((is_vec4 && op == IR::Opcode::CompositeConstructU32x4) ||
++            (!is_vec4 && op == IR::Opcode::CompositeConstructU32x2)) {
++            const Id direct = ctx.Def(src_inst->Arg(index));
++            if (Sirit::ValidId(direct)) {
++                return direct;
+             }
+-            // Do not express the intermediate rounding as unpack(pack(value)): drivers may
+-            // eliminate that round trip. Round normal significands explicitly, ties to even;
+-            // half subnormals lie on the exactly representable 2^-24 grid.
+-            const Id bits = ctx.OpBitcast(u32ty, value);
+-            const Id magnitude = and_(bits, 0x7fffffffU);
+-            const Id tie = and_(ctx.OpShiftRightLogical(u32ty, magnitude, imm(13)), 1);
+-            const Id rounded = and_(add(add(magnitude, imm(0xfff)), tie), ~0x1fffU);
+-            const Id normal = ctx.OpSelect(u32ty,
+-                ctx.OpUGreaterThanEqual(ctx.U1, rounded, imm(0x47800000)), imm(0x7f800000), rounded);
+-            const Id scaled = ctx.OpFMul(f32ty, ctx.OpBitcast(f32ty, magnitude), ctx.Const(16777216.0f));
+-            const Id subnormal = ctx.OpBitcast(u32ty,
+-                ctx.OpFMul(f32ty, ctx.OpRoundEven(f32ty, scaled), ctx.Const(0x1p-24f)));
+-            const Id finite = ctx.OpSelect(u32ty,
+-                ctx.OpUGreaterThanEqual(ctx.U1, magnitude, imm(0x38800000)), normal, subnormal);
+-            const Id result = ctx.OpSelect(u32ty,
+-                ctx.OpUGreaterThanEqual(ctx.U1, magnitude, imm(0x7f800000)), magnitude, finite);
+-            return ctx.OpBitcast(f32ty, ctx.OpBitwiseOr(u32ty, result, and_(bits, 0x80000000)));
+-        };
+-        const Id type = ctx.TypeFunction(ctx.U32[2], ctx.U32[4], ctx.U32[2], ctx.U32[2]);
+-        const Id fn = ctx.OpFunction(ctx.U32[2], spv::FunctionControlMask::DontInline, type);
+-        ctx.software_matrix_functions[variant] = fn;
+-        const Id matrix_a = ctx.OpFunctionParameter(ctx.U32[4]);
+-        const Id matrix_b = ctx.OpFunctionParameter(ctx.U32[2]);
+-        const Id matrix_c = ctx.OpFunctionParameter(ctx.U32[2]);
+-        ctx.AddLabel();
+-        const Id counter = ctx.AddLocalVariable(ctx.TypePointer(spv::StorageClass::Function, u32ty),
+-                                           spv::StorageClass::Function);
+-        std::array<Id, 4> accumulators;
+-        for (auto& acc : accumulators)
+-            acc = ctx.AddLocalVariable(ctx.TypePointer(spv::StorageClass::Function, f32ty),
+-                                 spv::StorageClass::Function);
+-        std::array<Id, 8> inputs;
+-        for (u32 i = 0; i < 4; ++i)
+-            inputs[i] = ctx.OpCompositeExtract(u32ty, matrix_a, i);
+-        for (u32 i = 0; i < 2; ++i) {
+-            inputs[4 + i] = ctx.OpCompositeExtract(u32ty, matrix_b, i);
+-            inputs[6 + i] = ctx.OpCompositeExtract(u32ty, matrix_c, i);
+         }
+-        for (u32 row = 0; row < 2; ++row) {
+-            const Id c = unpack(inputs[6 + row]);
+-            for (u32 col = 0; col < 2; ++col)
+-                ctx.OpStore(accumulators[row * 2 + col], ctx.OpCompositeExtract(f32ty, c, col));
++    }
++    const EmitContext::HmmaShufMemoKey key{vec_id.value, index};
++    if (const auto it = ctx.hmma_extract_memo.find(key); it != ctx.hmma_extract_memo.end()) {
++        return it->second;
++    }
++    const Id extracted = ctx.OpCompositeExtract(ctx.U32[1], vec_id, index);
++    ctx.hmma_extract_memo.emplace(key, extracted);
++    return extracted;
++}
++
++Id EmitInlineSoftwareHmma(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c, bool is_k16) {
++    const Id u32ty = ctx.U32[1];
++    const Id f32ty = ctx.F32[1];
++    const Id f16ty = ctx.hmma_f16_type;
++    const Id f16x2ty = ctx.hmma_f16x2_type;
++    const auto imm = [&](u32 v) { return ctx.Const(v); };
++    const auto add = [&](Id lhs, Id rhs) { return ctx.OpIAdd(u32ty, lhs, rhs); };
++    const auto and_ = [&](Id lhs, u32 rhs) { return ctx.OpBitwiseAnd(u32ty, lhs, imm(rhs)); };
++    const Id subgroup_scope = imm(static_cast<u32>(spv::Scope::Subgroup));
++
++    const auto round_half = [&](Id value) {
++        if (ctx.native_half_rounding) {
++            // Without NoContraction, RADV folds the conversion pair away and nothing rounds.
++            const Id half = ctx.OpFConvert(f16ty, value);
++            ctx.Decorate(half, spv::Decoration::NoContraction);
++            const Id widened = ctx.OpFConvert(f32ty, half);
++            ctx.Decorate(widened, spv::Decoration::NoContraction);
++            return widened;
+         }
+-        ctx.OpStore(counter, imm(0));
++        // Do not express the intermediate rounding as unpack(pack(value)): drivers may
++        // eliminate that round trip. Round normal significands explicitly, ties to even;
++        // half subnormals lie on the exactly representable 2^-24 grid.
++        const Id bits = ctx.OpBitcast(u32ty, value);
++        const Id magnitude = and_(bits, 0x7fffffffU);
++        const Id tie = and_(ctx.OpShiftRightLogical(u32ty, magnitude, imm(13)), 1);
++        const Id rounded = and_(add(add(magnitude, imm(0xfff)), tie), ~0x1fffU);
++        const Id normal = ctx.OpSelect(
++            u32ty, ctx.OpUGreaterThanEqual(ctx.U1, rounded, imm(0x47800000)), imm(0x7f800000),
++            rounded);
++        const Id scaled = ctx.OpFMul(f32ty, ctx.OpBitcast(f32ty, magnitude), ctx.Const(16777216.0f));
++        const Id subnormal = ctx.OpBitcast(
++            u32ty, ctx.OpFMul(f32ty, ctx.OpRoundEven(f32ty, scaled), ctx.Const(0x1p-24f)));
++        const Id finite = ctx.OpSelect(
++            u32ty, ctx.OpUGreaterThanEqual(ctx.U1, magnitude, imm(0x38800000)), normal, subnormal);
++        const Id result = ctx.OpSelect(
++            u32ty, ctx.OpUGreaterThanEqual(ctx.U1, magnitude, imm(0x7f800000)), magnitude, finite);
++        return ctx.OpBitcast(f32ty, ctx.OpBitwiseOr(u32ty, result, and_(bits, 0x80000000)));
++    };
++
++    if (!ctx.hmma_lane_cache_valid) {
+         const Id lane = ctx.OpLoad(u32ty, ctx.subgroup_local_invocation_id);
+         const Id warp_base = and_(lane, ~31U);
+-        const Id row_base = and_(lane, 28);
+-        const Id col_base = ctx.OpShiftLeftLogical(u32ty, and_(lane, 3), imm(3));
+-        const Id a_base = add(warp_base, row_base);
+-        const Id b_base = add(warp_base, col_base);
+-        // Unrolling a K=8 group lets its shuffles overlap, which latency-bound small dispatches
+-        // need; unrolling all of K=16 raises register pressure and slows large dispatches.
+-        const auto emit_group = [&](auto pick) {
++        if (!ctx.profile.support_quad_shuffles) {
++            ctx.hmma_a_base = add(warp_base, and_(lane, 28));
++        }
++        ctx.hmma_b_base = add(warp_base, ctx.OpShiftLeftLogical(u32ty, and_(lane, 3), imm(3)));
++        ctx.hmma_lane_cache_valid = true;
++    }
++
++    const IR::Value a_val = inst->Arg(0);
++    const IR::Value b_val = inst->Arg(1);
++    const IR::Value c_val = inst->Arg(2).Resolve();
++    std::array<Id, 4> a_words;
++    for (u32 i = 0; i < 4; ++i) {
++        a_words[i] = EmitHmmaWord(ctx, a, a_val, i, true);
++    }
++    std::array<Id, 2> b_words;
++    for (u32 i = 0; i < 2; ++i) {
++        b_words[i] = EmitHmmaWord(ctx, b, b_val, i, false);
++    }
++
++    std::array<bool, 2> c_is_zero{false, false};
++    if (c_val.IsImmediate() && c_val.Type() == IR::Type::U32 && c_val.U32() == 0U) {
++        c_is_zero = {true, true};
++    } else if (IR::Inst* c_inst = c_val.TryInstRecursive();
++               c_inst != nullptr && c_inst->GetOpcode() == IR::Opcode::CompositeConstructU32x2) {
++        for (u32 row = 0; row < 2; ++row) {
++            const IR::Value elem = c_inst->Arg(row).Resolve();
++            c_is_zero[row] = elem.IsImmediate() && elem.Type() == IR::Type::U32 && elem.U32() == 0U;
++        }
++    }
++
++    if (ctx.native_half_rounding) {
++        // Fast native packed FP16x2 path (lowers to 2x-rate VOP3P v_pk_fma_f16 with free opsel on
++        // RDNA2/PS5 and bounds shuffle live ranges to 8 A-words + 8 B-words to avoid VGPR spills).
++        std::array<Id, 2> acc{};
++        for (u32 row = 0; row < 2; ++row) {
++            if (!c_is_zero[row]) {
++                const Id cw = EmitHmmaWord(ctx, c, c_val, row, false);
++                acc[row] = ctx.OpBitcast(f16x2ty, cw);
++            }
++        }
++        const auto fetch_a_f16 = [&](Id word, u32 component) -> Id {
++            EmitContext::HmmaF16ARingEntry* slot = nullptr;
++            for (auto& e : ctx.hmma_f16_a_ring) {
++                if (e.word_id == word.value) {
++                    slot = &e;
++                    break;
++                }
++            }
++            if (slot != nullptr && Sirit::ValidId(slot->comps[component])) {
++                return slot->comps[component];
++            }
++            if (slot == nullptr) {
++                slot = &ctx.hmma_f16_a_ring[ctx.hmma_f16_a_next];
++                ctx.hmma_f16_a_next =
++                    (ctx.hmma_f16_a_next + 1u) % EmitContext::kHmmaF16ARingSize;
++                *slot = {};
++                slot->word_id = word.value;
++            }
++            const Id shuf =
++                ctx.profile.support_quad_shuffles
++                    ? ctx.OpGroupNonUniformQuadBroadcast(u32ty, subgroup_scope, word,
++                                                         imm(component))
++                    : ctx.OpGroupNonUniformShuffle(u32ty, subgroup_scope, word,
++                                                   add(ctx.hmma_a_base, imm(component)));
++            const Id packed = ctx.OpBitcast(f16x2ty, shuf);
++            slot->comps[component] = packed;
++            return packed;
++        };
++        const auto fetch_b_f16 = [&](Id word, u32 component) -> std::pair<Id, Id> {
++            EmitContext::HmmaF16BRingEntry* slot = nullptr;
++            for (auto& e : ctx.hmma_f16_b_ring) {
++                if (e.word_id == word.value) {
++                    slot = &e;
++                    break;
++                }
++            }
++            if (slot != nullptr && Sirit::ValidId(slot->lo[component])) {
++                return {slot->lo[component], slot->hi[component]};
++            }
++            if (slot == nullptr) {
++                slot = &ctx.hmma_f16_b_ring[ctx.hmma_f16_b_next];
++                ctx.hmma_f16_b_next =
++                    (ctx.hmma_f16_b_next + 1u) % EmitContext::kHmmaF16BRingSize;
++                *slot = {};
++                slot->word_id = word.value;
++            }
++            const Id shuf0 = ctx.OpGroupNonUniformShuffle(u32ty, subgroup_scope, word,
++                                                          add(ctx.hmma_b_base, imm(component)));
++            const Id shuf1 = ctx.OpGroupNonUniformShuffle(u32ty, subgroup_scope, word,
++                                                          add(ctx.hmma_b_base, imm(component + 4)));
++            const Id b0 = ctx.OpBitcast(f16x2ty, shuf0);
++            const Id b1 = ctx.OpBitcast(f16x2ty, shuf1);
++            const Id b_lo = ctx.OpVectorShuffle(f16x2ty, b0, b1, 0U, 2U);
++            const Id b_hi = ctx.OpVectorShuffle(f16x2ty, b0, b1, 1U, 3U);
++            slot->lo[component] = b_lo;
++            slot->hi[component] = b_hi;
++            return {b_lo, b_hi};
++        };
++        const auto emit_group_f16 = [&](bool high_group) {
++            const Id b_word = high_group ? b_words[1] : b_words[0];
+             for (u32 component = 0; component < 4; ++component) {
+-                const Id b = pick(inputs[4], inputs[5]);
+-                std::array<Id, 2> bs;
+-                for (u32 col = 0; col < 2; ++col)
+-                    bs[col] = unpack(ctx.OpGroupNonUniformShuffle(
+-                        u32ty, imm(3), b, add(b_base, imm(component + col * 4))));
++                const auto [b_lo, b_hi] = fetch_b_f16(b_word, component);
+                 for (u32 row = 0; row < 2; ++row) {
+-                    const Id as = unpack(ctx.OpGroupNonUniformShuffle(
+-                        u32ty, imm(3), pick(inputs[row], inputs[row + 2]),
+-                        add(a_base, imm(component))));
+-                    for (u32 col = 0; col < 2; ++col) {
+-                        Id value = ctx.OpLoad(f32ty, accumulators[row * 2 + col]);
+-                        for (u32 half = 0; half < 2; ++half) {
+-                            value = ctx.OpFma(f32ty, ctx.OpCompositeExtract(f32ty, as, half),
+-                                              ctx.OpCompositeExtract(f32ty, bs[col], half), value);
+-                            ctx.Decorate(value, spv::Decoration::NoContraction);
+-                        }
+-                        ctx.OpStore(accumulators[row * 2 + col], value);
++                    const Id a_word = high_group ? a_words[row + 2] : a_words[row];
++                    const Id a_pair = fetch_a_f16(a_word, component);
++                    const Id a_lo = ctx.OpVectorShuffle(f16x2ty, a_pair, a_pair, 0U, 0U);
++                    const Id a_hi = ctx.OpVectorShuffle(f16x2ty, a_pair, a_pair, 1U, 1U);
++                    Id v = acc[row];
++                    if (!Sirit::ValidId(v)) {
++                        v = ctx.OpFMul(f16x2ty, a_lo, b_lo);
++                    } else {
++                        v = ctx.OpFma(f16x2ty, a_lo, b_lo, v);
+                     }
++                    v = ctx.OpFma(f16x2ty, a_hi, b_hi, v);
++                    acc[row] = v;
+                 }
+             }
+-            // HMMA.F16 rounds after each K=8 group, including the midpoint of K=16.
+-            for (const Id accumulator : accumulators)
+-                ctx.OpStore(accumulator, round_half(ctx.OpLoad(f32ty, accumulator)));
+         };
+-        if (variant == 0) {
+-            emit_group([](Id low, Id) { return low; });
+-        } else {
+-            const Id header = ctx.OpLabel(), body = ctx.OpLabel(), next = ctx.OpLabel(),
+-                     end = ctx.OpLabel();
+-            ctx.OpBranch(header);
+-            ctx.AddLabel(header);
+-            const Id group = ctx.OpLoad(u32ty, counter);
+-            const Id more = ctx.OpULessThan(ctx.U1, group, imm(2));
+-            ctx.OpLoopMerge(end, next, spv::LoopControlMask::DontUnroll);
+-            ctx.OpBranchConditional(more, body, end);
+-            ctx.AddLabel(body);
+-            const Id upper = ctx.OpIEqual(ctx.U1, group, imm(1));
+-            emit_group([&](Id low, Id high) { return ctx.OpSelect(u32ty, upper, high, low); });
+-            ctx.OpBranch(next);
+-            ctx.AddLabel(next);
+-            ctx.OpStore(counter, add(group, imm(1)));
+-            ctx.OpBranch(header);
+-            ctx.AddLabel(end);
++        emit_group_f16(false);
++        if (is_k16) {
++            emit_group_f16(true);
+         }
+-        std::array<Id, 2> packed;
+-        for (u32 row = 0; row < 2; ++row)
+-            packed[row] = ctx.OpPackHalf2x16(u32ty, ctx.OpCompositeConstruct(ctx.F32[2],
+-                ctx.OpLoad(f32ty, accumulators[row * 2]), ctx.OpLoad(f32ty, accumulators[row * 2 + 1])));
+-        ctx.OpReturnValue(ctx.OpCompositeConstruct(ctx.U32[2], packed[0], packed[1]));
+-        ctx.OpFunctionEnd();
++        return ctx.OpCompositeConstruct(ctx.U32[2], ctx.OpBitcast(u32ty, acc[0]),
++                                        ctx.OpBitcast(u32ty, acc[1]));
+     }
++
++    std::array<Id, 4> acc{};
++    for (u32 row = 0; row < 2; ++row) {
++        if (c_is_zero[row]) {
++            continue;
++        }
++        const Id cw = EmitHmmaWord(ctx, c, c_val, row, false);
++        const Id unpacked = ctx.OpUnpackHalf2x16(ctx.F32[2], cw);
++        for (u32 col = 0; col < 2; ++col) {
++            acc[row * 2 + col] = ctx.OpCompositeExtract(f32ty, unpacked, col);
++        }
++    }
++
++    const auto fetch_a = [&](Id word, u32 component) -> EmitContext::HmmaUnpackedPair {
++        const EmitContext::HmmaShufMemoKey key{word.value, component};
++        if (const auto it = ctx.hmma_shuf_memo.find(key); it != ctx.hmma_shuf_memo.end()) {
++            return it->second;
++        }
++        const Id shuf = ctx.profile.support_quad_shuffles
++                            ? ctx.OpGroupNonUniformQuadBroadcast(u32ty, subgroup_scope, word,
++                                                                 imm(component))
++                            : ctx.OpGroupNonUniformShuffle(u32ty, subgroup_scope, word,
++                                                           add(ctx.hmma_a_base, imm(component)));
++        const Id up = ctx.OpUnpackHalf2x16(ctx.F32[2], shuf);
++        const EmitContext::HmmaUnpackedPair pair{ctx.OpCompositeExtract(f32ty, up, 0),
++                                                 ctx.OpCompositeExtract(f32ty, up, 1)};
++        ctx.hmma_shuf_memo.emplace(key, pair);
++        return pair;
++    };
++
++    const auto fetch_b = [&](Id word, u32 k_off) -> EmitContext::HmmaUnpackedPair {
++        const EmitContext::HmmaShufMemoKey key{word.value, 0x100U | k_off};
++        if (const auto it = ctx.hmma_shuf_memo.find(key); it != ctx.hmma_shuf_memo.end()) {
++            return it->second;
++        }
++        const Id shuf = ctx.OpGroupNonUniformShuffle(u32ty, subgroup_scope, word,
++                                                     add(ctx.hmma_b_base, imm(k_off)));
++        const Id up = ctx.OpUnpackHalf2x16(ctx.F32[2], shuf);
++        const EmitContext::HmmaUnpackedPair pair{ctx.OpCompositeExtract(f32ty, up, 0),
++                                                 ctx.OpCompositeExtract(f32ty, up, 1)};
++        ctx.hmma_shuf_memo.emplace(key, pair);
++        return pair;
++    };
++
++    const auto emit_group = [&](bool high_group, bool need_f32_round) {
++        const Id b_word = high_group ? b_words[1] : b_words[0];
++        for (u32 component = 0; component < 4; ++component) {
++            const std::array<EmitContext::HmmaUnpackedPair, 2> bs{
++                fetch_b(b_word, component),
++                fetch_b(b_word, component + 4),
++            };
++            for (u32 row = 0; row < 2; ++row) {
++                const Id a_word = high_group ? a_words[row + 2] : a_words[row];
++                const auto as = fetch_a(a_word, component);
++                const std::array<Id, 2> a_halves{as.lo, as.hi};
++                for (u32 col = 0; col < 2; ++col) {
++                    const std::array<Id, 2> b_halves{bs[col].lo, bs[col].hi};
++                    Id value = acc[row * 2 + col];
++                    for (u32 half = 0; half < 2; ++half) {
++                        if (!Sirit::ValidId(value)) {
++                            value = ctx.OpFMul(f32ty, a_halves[half], b_halves[half]);
++                        } else {
++                            value = ctx.OpFma(f32ty, a_halves[half], b_halves[half], value);
++                        }
++                        ctx.Decorate(value, spv::Decoration::NoContraction);
++                    }
++                    acc[row * 2 + col] = value;
++                }
++            }
++        }
++        if (need_f32_round) {
++            for (Id& accumulator : acc) {
++                accumulator = round_half(accumulator);
++            }
++        }
++    };
++
++    // HMMA.F16 rounds after each K=8 group; skip the redundant f32->f16->f32 roundtrip on the
++    // final group when converting straight to fp16x2 natively.
++    emit_group(false, is_k16 || !ctx.native_half_rounding);
++    if (is_k16) {
++        emit_group(true, !ctx.native_half_rounding);
++    }
++
++    std::array<Id, 2> packed;
++    if (ctx.native_half_rounding) {
++        for (u32 row = 0; row < 2; ++row) {
++            const Id h0 = ctx.OpFConvert(f16ty, acc[row * 2]);
++            ctx.Decorate(h0, spv::Decoration::NoContraction);
++            const Id h1 = ctx.OpFConvert(f16ty, acc[row * 2 + 1]);
++            ctx.Decorate(h1, spv::Decoration::NoContraction);
++            packed[row] = ctx.OpBitcast(u32ty, ctx.OpCompositeConstruct(f16x2ty, h0, h1));
++        }
++    } else {
++        for (u32 row = 0; row < 2; ++row) {
++            packed[row] = ctx.OpPackHalf2x16(
++                u32ty, ctx.OpCompositeConstruct(ctx.F32[2], acc[row * 2], acc[row * 2 + 1]));
++        }
++    }
++    return ctx.OpCompositeConstruct(ctx.U32[2], packed[0], packed[1]);
+ }
++} // Anonymous namespace
+ 
+ Id EmitTensorMulAdd(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c) {
+     const u32 depth = inst->Flags<u32>();
+@@ -410,7 +589,7 @@ Id EmitTensorMulAdd(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c) {
+     if (depth == 16 && ctx.cooperative_hmma) {
+         return EmitCooperativeHmma(ctx, *ctx.cooperative_hmma, ctx.U32[1], ctx.U32[2], a, b, c);
+     }
+-    return ctx.OpFunctionCall(ctx.U32[2], ctx.software_matrix_functions[depth == 16], a, b, c);
++    return EmitInlineSoftwareHmma(ctx, inst, a, b, c, depth == 16);
+ }
+ 
+ void PatchCooperativeHmma(std::vector<u32>& code, const CooperativeHmmaTypes& types) {
+diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index ebab08b4e700f009e72e614b402e00ba7f47e50c..1e72deac33e87559e6a910b4c4c33219e25c32c3 100644
+--- a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -38,8 +38,10 @@ Id ImageType(EmitContext& ctx, const TextureDescriptor& desc) {
+     const bool ms{desc.is_multisample};
+     switch (desc.type) {
+     case TextureType::Color1D:
++        ctx.AddCapability(spv::Capability::Sampled1D);
+         return ctx.TypeImage(type, spv::Dim::Dim1D, depth, false, false, 1, format);
+     case TextureType::ColorArray1D:
++        ctx.AddCapability(spv::Capability::Sampled1D);
+         return ctx.TypeImage(type, spv::Dim::Dim1D, depth, true, false, 1, format);
+     case TextureType::Color2D:
+     case TextureType::Color2DRect:
+@@ -84,8 +86,10 @@ Id ImageType(EmitContext& ctx, const ImageDescriptor& desc, Id sampled_type) {
+     const spv::ImageFormat format{GetImageFormat(desc.format)};
+     switch (desc.type) {
+     case TextureType::Color1D:
++        ctx.AddCapability(spv::Capability::Image1D);
+         return ctx.TypeImage(sampled_type, spv::Dim::Dim1D, false, false, false, 2, format);
+     case TextureType::ColorArray1D:
++        ctx.AddCapability(spv::Capability::Image1D);
+         return ctx.TypeImage(sampled_type, spv::Dim::Dim1D, false, true, false, 2, format);
+     case TextureType::Color2D:
+         return ctx.TypeImage(sampled_type, spv::Dim::Dim2D, false, false, false, 2, format);
+@@ -478,6 +482,14 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
+     : Sirit::Module(profile_.supported_spirv), profile{profile_}, runtime_info{runtime_info_},
+       requires_coherent_global_memory{program.info.requires_coherent_global_memory},
+       requires_coherent_image_memory{program.info.requires_coherent_image_memory},
++      has_written_storage_buffer{
++          std::ranges::any_of(program.info.storage_buffers_descriptors,
++                              [](const StorageBufferDescriptor& d) { return d.is_written; })},
++      has_written_image{
++          std::ranges::any_of(program.info.image_descriptors,
++                              [](const ImageDescriptor& d) { return d.is_written; }) ||
++          std::ranges::any_of(program.info.image_buffer_descriptors,
++                              [](const ImageBufferDescriptor& d) { return d.is_written; })},
+       vulkan_memory_model{vulkan_memory_model_}, stage{program.stage},
+       texture_rescaling_index{bindings.texture_scaling_index},
+       image_rescaling_index{bindings.image_scaling_index} {
+@@ -751,10 +763,14 @@ void EmitContext::DefineSharedMemory(const IR::Program& program) {
+ Id EmitContext::GuestBarrierSemantics() {
+     auto semantics{spv::MemorySemanticsMask::AcquireRelease |
+                    spv::MemorySemanticsMask::WorkgroupMemory};
+-    if (requires_coherent_global_memory) {
++    // Maxwell/Ampere BAR.SYNC orders global/SSBO and image accesses across the CTA, not just
++    // shared memory. Include UniformMemory/ImageMemory when the shader writes SSBOs or images so
++    // RDNA2/RADV ACO flushes/orders L0/L1 vector memory across workgroup barriers without forcing
++    // Coherent on every descriptor access.
++    if (requires_coherent_global_memory || has_written_storage_buffer) {
+         semantics = semantics | spv::MemorySemanticsMask::UniformMemory;
+     }
+-    if (requires_coherent_image_memory) {
++    if (requires_coherent_image_memory || has_written_image) {
+         semantics = semantics | spv::MemorySemanticsMask::ImageMemory;
+     }
+     return BarrierSemantics(semantics);
+@@ -1597,9 +1613,14 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
+         }
+         functions = &global_memory_functions[route];
+         const Uses& use{uses[route]};
+-        // Every access through all buffers gets its functions; the 64 and 128-bit ones read and
++        const bool any_atomic = std::ranges::any_of(use.atomics, [](bool v) { return v; });
++        const bool any_use = use.accesses[0] || use.accesses[1] || use.accesses[2] ||
++                             use.write_u8 || use.write_u16 || use.compare_exchange || any_atomic;
++        if (!any_use) {
++            continue;
++        }
++        // Only emit widths actually used by this route; the 64 and 128-bit ones read and
+         // write words through the 32-bit ones without descriptor aliasing.
+-        const bool all{route == 0};
+         const bool words{!profile.support_descriptor_aliasing &&
+                          (use.accesses[1] || use.accesses[2])};
+         if (selects_all_buffers && stage != Stage::Task && stage != Stage::Mesh) {
+@@ -1614,15 +1635,15 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
+                                                OpCompositeExtract(U32[1], base_words, 1U)));
+             OpFunctionEnd();
+         }
+-        if (all || use.accesses[0] || words) {
++        if (use.accesses[0] || words) {
+             std::tie(functions->load_u32, functions->write_u32) =
+                 define(&StorageDefinitions::U32, storage_types.U32, U32[1], sizeof(u32));
+         }
+-        if (all || use.accesses[1]) {
++        if (use.accesses[1]) {
+             std::tie(functions->load_u32x2, functions->write_u32x2) =
+                 define(&StorageDefinitions::U32x2, storage_types.U32x2, U32[2], sizeof(u32[2]));
+         }
+-        if (all || use.accesses[2]) {
++        if (use.accesses[2]) {
+             std::tie(functions->load_u32x4, functions->write_u32x4) =
+                 define(&StorageDefinitions::U32x4, storage_types.U32x4, U32[4], sizeof(u32[4]));
+         }
+@@ -1950,21 +1971,42 @@ void EmitContext::DefineTextureBuffers(const Info& info, u32& binding) {
+         return;
+     }
+     const spv::ImageFormat format{spv::ImageFormat::Unknown};
+-    image_buffer_type = TypeImage(F32[1], spv::Dim::Buffer, 0U, false, false, 1, format);
++    Id f32_ptr_type{};
++    Id u32_image_type{};
++    Id u32_ptr_type{};
+ 
+-    const Id type{TypePointer(spv::StorageClass::UniformConstant, image_buffer_type)};
+     texture_buffers.reserve(info.texture_buffer_descriptors.size());
+     for (const TextureBufferDescriptor& desc : info.texture_buffer_descriptors) {
+         if (desc.count != 1) {
+             throw NotImplementedException("Array of texture buffers");
+         }
+-        const Id id{AddGlobalVariable(type, spv::StorageClass::UniformConstant)};
++        Id img_type{};
++        Id ptr_type{};
++        if (desc.is_integer) {
++            if (!Sirit::ValidId(u32_image_type)) {
++                u32_image_type = TypeImage(U32[1], spv::Dim::Buffer, 0U, false, false, 1, format);
++                u32_ptr_type = TypePointer(spv::StorageClass::UniformConstant, u32_image_type);
++            }
++            img_type = u32_image_type;
++            ptr_type = u32_ptr_type;
++        } else {
++            if (!Sirit::ValidId(image_buffer_type)) {
++                image_buffer_type = TypeImage(F32[1], spv::Dim::Buffer, 0U, false, false, 1, format);
++                f32_ptr_type = TypePointer(spv::StorageClass::UniformConstant, image_buffer_type);
++            }
++            img_type = image_buffer_type;
++            ptr_type = f32_ptr_type;
++        }
++        const Id id{AddGlobalVariable(ptr_type, spv::StorageClass::UniformConstant)};
+         Decorate(id, spv::Decoration::Binding, binding);
+         Decorate(id, spv::Decoration::DescriptorSet, 0U);
+         Name(id, NameOf(stage, desc, "texbuf"));
+         texture_buffers.push_back({
+             .id = id,
++            .image_type = img_type,
++            .pointer_type = ptr_type,
+             .count = desc.count,
++            .is_integer = desc.is_integer,
+         });
+         if (profile.supported_spirv >= 0x00010400) {
+             interfaces.push_back(id);
+diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.h b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+index 4ba78731ed29ccfbb65d48450fb64a44f67befae..b145847e7a545081edd48d5f368fb4d2f7423686 100644
+--- a/src/shader_recompiler/backend/spirv/spirv_emit_context.h
++++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+@@ -49,7 +49,10 @@ struct TextureDefinition {
+ 
+ struct TextureBufferDefinition {
+     Id id;
++    Id image_type;
++    Id pointer_type;
+     u32 count;
++    bool is_integer;
+ };
+ 
+ struct ImageBufferDefinition {
+@@ -249,6 +252,8 @@ public:
+     const RuntimeInfo& runtime_info;
+     const bool requires_coherent_global_memory;
+     const bool requires_coherent_image_memory;
++    const bool has_written_storage_buffer;
++    const bool has_written_image;
+     /// Set when HMMA lowers to cooperative matrices, which need the Vulkan memory model.
+     const bool vulkan_memory_model;
+     Stage stage{};
+@@ -419,6 +424,46 @@ public:
+     Id frag_depth{};
+ 
+     std::array<Id, 2> software_matrix_functions{};
++    bool uses_software_hmma{};
++    Id hmma_f16_type{};
++    Id hmma_f16x2_type{};
++    struct HmmaShufMemoKey {
++        u32 word_id{};
++        u32 selector{};
++        bool operator==(const HmmaShufMemoKey& o) const noexcept {
++            return word_id == o.word_id && selector == o.selector;
++        }
++    };
++    struct HmmaShufMemoHash {
++        size_t operator()(const HmmaShufMemoKey& k) const noexcept {
++            return (static_cast<size_t>(k.word_id) * 0x9e3779b97f4a7c15ull) ^
++                   (static_cast<size_t>(k.selector) * 0x517cc1b727220a95ull);
++        }
++    };
++    struct HmmaUnpackedPair {
++        Id lo{};
++        Id hi{};
++    };
++    struct HmmaF16ARingEntry {
++        u32 word_id{};
++        std::array<Id, 4> comps{};
++    };
++    struct HmmaF16BRingEntry {
++        u32 word_id{};
++        std::array<Id, 4> lo{};
++        std::array<Id, 4> hi{};
++    };
++    static constexpr size_t kHmmaF16ARingSize = 8;
++    static constexpr size_t kHmmaF16BRingSize = 8;
++    std::unordered_map<HmmaShufMemoKey, HmmaUnpackedPair, HmmaShufMemoHash> hmma_shuf_memo;
++    std::unordered_map<HmmaShufMemoKey, Id, HmmaShufMemoHash> hmma_extract_memo;
++    std::array<HmmaF16ARingEntry, kHmmaF16ARingSize> hmma_f16_a_ring{};
++    std::array<HmmaF16BRingEntry, kHmmaF16BRingSize> hmma_f16_b_ring{};
++    size_t hmma_f16_a_next{};
++    size_t hmma_f16_b_next{};
++    Id hmma_a_base{};
++    Id hmma_b_base{};
++    bool hmma_lane_cache_valid{};
+     std::optional<CooperativeHmmaTypes> cooperative_hmma; ///< Set when a program lowers HMMA to it
+     /// Set when HMMA runs on 16x16x16 matrices: each 32-lane subgroup owns 384 words of shared
+     /// memory from this word (A, B and C/D tiles of 16x16 fp16, 128 words each).
+@@ -429,6 +474,7 @@ public:
+     bool native_half_rounding{};
+     std::vector<Id> interfaces;
+     std::vector<std::pair<u32, spv::Op>> opcode_rewrites;
++    std::vector<IR::Inst*> deferred_phis;
+ 
+     // Task and mesh programs. Their stage buffer: the task's output region is the task payload
+     // (the mesh stage's input region); the mesh output regions live in workgroup memory until
+diff --git a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
+index 4f59c720e03d8fd229b5bccba3b714cd5f8067a3..66abd60e9b32836698ade0507afa0c5b2df0c0a8 100644
+--- a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
++++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
+@@ -28,6 +28,8 @@ enum class TessellationStage {
+ struct LoweringOptions {
+     bool geometry{};
+     bool tensor{};
++    bool compute{};
++    bool single_warp{};
+     u64 native_code_address{};
+     std::span<const u32> verified_traps{};
+     TessellationStage tessellation_stage = TessellationStage::None;
+@@ -74,6 +76,17 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+     const bool uses_async_copy = std::any_of(code.begin(), code.end(), [](const auto& instruction) {
+         return instruction.Bits(0, 12) == 0xfae;
+     });
++    const bool uses_shared_memory = std::any_of(code.begin(), code.end(), [](const auto& instruction) {
++        switch (instruction.Bits(0, 12)) {
++        case 0x388: case 0x984: case 0x988: case 0x38c: case 0xf8c: case 0xfae: case 0x83b:
++            return true;
++        default:
++            return false;
++        }
++    });
++    const bool uses_bar_sync = std::any_of(code.begin(), code.end(), [](const auto& instruction) {
++        return instruction.Bits(0, 12) == 0xb1d;
++    });
+     for (const auto& instruction : code) {
+         const u32 op = instruction.Bits(0, 12);
+         uses_uniform_bank |= op == 0xf66 || op == 0xf6c || op == 0xf6f;
+@@ -81,7 +94,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+         uses_uniform_bank |= op == 0x987 ||
+             ((op == 0x387 || op == 0x983) && instruction.Bits(91, 1));
+         uses_uniform_bank |= op == 0x3c4 || op == 0x2bd || op == 0x896 || op == 0xf60 || op == 0xc11 || op == 0xd08 || op == 0xc0c || op == 0x986 || op == 0x9a8 || op == 0xc12 || op == 0xc17 || op == 0xe24 || op == 0xc24 || op == 0xd00 || op == 0xd09 || op == 0x9c3 || op == 0xc45 || op == 0x2a4 || op == 0x891 || op == 0x890 || op == 0x290 || op == 0x28c || op == 0x88c || op == 0x287 || op == 0x887 || op == 0x958 || op == 0xab9 || op == 0xabb || op == 0x899 || op == 0xc20 || op == 0xe21 || op == 0xe23 || op == 0xc02 ||
+-                             op == 0x886 || op == 0x3c2 || op == 0xc82 || op == 0x882 || op == 0x292 || op == 0x892 || op == 0x291 || op == 0x981 || op == 0xc13 || op == 0xc10 || op == 0xc23 || op == 0x526 || op == 0x2be || op == 0x8a4 || op == 0xd05 || (op == 0x984 && instruction.Bits(91, 1)) || (op == 0x988 && instruction.Bits(91, 1)) || op == 0x89c || op == 0x883 || op == 0x2a5 || op == 0xd06 || op == 0xf63 || op == 0xf66 || op == 0xf69 || op == 0xc0b || op == 0x8a5 || op == 0x299 || op == 0xc09 || op == 0xc07 || op == 0xc08 || (op == 0x81c && instruction.Bits(67, 1)) || op == 0xc0a ||
++                             op == 0x886 || op == 0x3c2 || op == 0xc82 || op == 0x882 || op == 0x292 || op == 0x892 || op == 0x291 || op == 0x980 || op == 0x981 || op == 0xc13 || op == 0xc10 || op == 0xc23 || op == 0x526 || op == 0x2be || op == 0x8a4 || op == 0xd05 || (op == 0x984 && instruction.Bits(91, 1)) || (op == 0x988 && instruction.Bits(91, 1)) || op == 0x89c || op == 0x883 || op == 0x2a5 || op == 0xd06 || op == 0xf63 || op == 0xf66 || op == 0xf69 || op == 0xc0b || op == 0x8a5 || op == 0x299 || op == 0xc09 || op == 0xc07 || op == 0xc08 || (op == 0x81c && instruction.Bits(67, 1)) || op == 0xc0a ||
+                              (op == 0x83b && instruction.Bits(91, 1));
+     }
+     const auto address_of = [](u32 index) { return 0x50U + index * 8 + ((index + 1) / 3) * 8; };
+@@ -137,6 +150,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+         case 0xa28: case 0x228: case 0x22b: case 0xa2b: case 0x62b: case 0x229: case 0x629:
+             return 2;
+         case 0x21a:
++        case 0x21b:
+             return instruction.Bits(16, 8) == 255 ? 0U : 1U;
+         case 0x310: case 0x312:
+             return instruction.Bits(75, 2) == 3 ? 2U : 1U;
+@@ -144,7 +158,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             return instruction.Bits(75, 2) == 3 ? 2U : 1U;
+         case 0x83b:
+             return instruction.Bits(72, 2) == 3 ? std::nullopt : std::optional<u32>{1U << instruction.Bits(72, 2)};
+-        case 0x381: case 0x981: case 0x984: case 0xb82: {
++        case 0x381: case 0x980: case 0x981: case 0x984: case 0xb82: {
+             const u32 width = instruction.Bits(73, 3);
+             if (width > 6) return std::nullopt;
+             return width == 6 ? 4U : width == 5 ? 2U : 1U;
+@@ -425,6 +439,19 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             return !insn.Bits(91, 1) && bank() < 18 && direct_cbuf_in_table() &&
+                    (insn.Bits(38, 16) % 4) == 0;
+         };
++        // NVN2 root-table banks 24-31 hold 256 bytes (64 dword descriptor slots) each, mapped
++        // sequentially into Maxwell bank 17 at word offset (bank - 24) * 64 + offset.
++        const auto tex_is_root = [&]() { return insn.Bits(54, 5) >= 24; };
++        const auto tex_bank = [&]() -> u32 { return tex_is_root() ? 17U : insn.Bits(54, 5); };
++        const auto tex_offset = [&]() -> u32 {
++            return tex_is_root() ? (insn.Bits(54, 5) - 24U) * 64U + insn.Bits(40, 14)
++                                 : insn.Bits(40, 14);
++        };
++        const auto tex_valid_bank_off = [&]() {
++            const u32 b = insn.Bits(54, 5);
++            const u32 o = insn.Bits(40, 14);
++            return (b < 18 && o <= 0x1fff) || (b >= 24 && o < 64);
++        };
+         std::string_view operand_error;
+         const auto emit = [&](u64 word) { result.instructions.push_back(word); };
+         // Bound Maxwell texture instructions share one descriptor constant buffer per program.
+@@ -1378,7 +1405,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             break;
+         }
+         case 0xb6c: { // TXD 2D or ARRAY_2D, any channels; the two destination pairs anywhere.
+-            const u32 binding = insn.Bits(54, 5), offset = insn.Bits(40, 14);
++            const u32 binding = tex_bank(), offset = tex_offset();
+             const u32 coordinates = insn.Bits(24, 8), derivatives = insn.Bits(32, 8);
+             // Ampere dimensions: 1 = 2D, 5 = ARRAY_2D; Maxwell TXD's are 2 and 3. The coordinates
+             // (x, y[, layer]) and the four gradients sit in the same registers for both.
+@@ -1389,7 +1416,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             // second destination (RZ drops them; a third channel alone may be in an odd register).
+             const u32 mask = insn.Bits(72, 4), channels = static_cast<u32>(std::popcount(mask));
+             if ((insn.words[2] & ~(0xfffU | (1U << 26))) != 0x001e0000 || mask == 0 || insn.Bits(59, 2) ||
+-                (dimension != 1 && dimension != 5) || binding >= 18 || offset > 0x1fff ||
++                (dimension != 1 && dimension != 5) || !tex_valid_bank_off() ||
+                 (channels > 1 && (dest & 1)) || dest >= 248 || (channels <= 2 && high != 255) ||
+                 (high != 255 && ((channels > 3 && (high & 1)) || high >= 248)) ||
+                 coordinates >= 248 || derivatives >= 247)
+@@ -1534,10 +1561,19 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             const u32 logical = insn.words[2] == 0x4000 ? 1U : insn.words[2] == 0x8000 ? 2U : bitwise_and ? 3U : 0U;
+             if (target == ~0U || target == 255 || insn.words[1] ||
+                 (insn.words[2] != 0xc000 && !maximum && !minimum && !logical) ||
+-                (signed_order && !maximum && !minimum) || native_predicate != 7)
++                (signed_order && !maximum && !minimum) || guarded_uniform)
+                 return fail(index, "native warp sum mode");
+-            emit(0x50d8000000070000ULL | 250 | (u64{7} << 39) | (u64{7} << 45) | (u64{1} << 48));
+-            mov_imm(target, minimum || bitwise_and ? ~0U : 0U);
++            const bool predicated = native_predicate != 7;
++            const u32 accum = predicated ? 249U : target;
++            if (predicated) {
++                save_predicate();
++                // Ballot active lanes passing native_predicate and set P6 if any passed.
++                emit(0x50d8000000070000ULL | 250 | (u64{native_predicate} << 39) |
++                     (u64{6} << 45) | (u64{1} << 48));
++            } else {
++                emit(0x50d8000000070000ULL | 250 | (u64{7} << 39) | (u64{7} << 45) | (u64{1} << 48));
++            }
++            mov_imm(accum, minimum || bitwise_and ? ~0U : 0U);
+             for (u32 lane = 0; lane < 32; ++lane) {
+                 emit(0xef10000000070000ULL | 251 | (u64{source} << 8) | (u64{lane} << 20) |
+                     (u64{1} << 28) | (u64{1} << 29) | (u64{31} << 34) | (u64{7} << 48));
+@@ -1551,19 +1587,24 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 emit(0x5c40000000070000ULL | 251 | (u64{251} << 8) | (u64{252} << 20) | (u64{7} << 48) |
+                      (u64{minimum || bitwise_and} << 40) | (u64{minimum || bitwise_and} << 41));
+                 if (minimum) {
+-                    emit(0x5c20000000070000ULL | target | (u64{target} << 8) | (u64{251} << 20) | (u64{7} << 39));
++                    emit(0x5c20000000070000ULL | accum | (u64{accum} << 8) | (u64{251} << 20) | (u64{7} << 39));
+                 } else if (maximum) {
+-                    emit(0x5c20000000070000ULL | target | (u64{target} << 8) | (u64{251} << 20) | (u64{15} << 39));
++                    emit(0x5c20000000070000ULL | accum | (u64{accum} << 8) | (u64{251} << 20) | (u64{15} << 39));
+                 } else if (logical) {
+-                    emit(0x5c40000000070000ULL | target | (u64{target} << 8) | (u64{251} << 20) |
++                    emit(0x5c40000000070000ULL | accum | (u64{accum} << 8) | (u64{251} << 20) |
+                         (u64{bitwise_and ? 0U : logical} << 41) | (u64{7} << 48));
+                 } else {
+-                    emit(0x5c10000000070000ULL | target | (u64{target} << 8) | (u64{251} << 20));
++                    emit(0x5c10000000070000ULL | accum | (u64{accum} << 8) | (u64{251} << 20));
+                 }
+             }
+             if (signed_order)
+-                emit(0x0400000000070000ULL | target | (u64{target} << 8) |
++                emit(0x0400000000070000ULL | accum | (u64{accum} << 8) |
+                      (u64{0x80000000U} << 20) | (u64{2} << 53));
++            if (predicated) {
++                emit(0x5ca0000000070000ULL | target | (u64{accum} << 8) |
++                     (u64{target} << 20) | (u64{6} << 39));
++                restore_predicate();
++            }
+             break;
+         }
+         case 0xf8c: { // ATOMS.POPC.INC.32 with no returned value: one increment per active lane.
+@@ -1614,6 +1655,49 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 (u64{1} << 48));
+             break;
+         }
++        case 0x99a: { // SULD.D.1D/buffer/ARRAY_1D/2D/2D_ARRAY/3D.IGN, bindless register handle.
++            const u32 size = insn.Bits(73, 3);
++            const u32 order = insn.Bits(77, 4);
++            const bool strong = order == 5 || order == 7 || order == 10;
++            const u32 coordinate = insn.Bits(24, 8), handle = insn.Bits(64, 8);
++            const u32 dimension = insn.Bits(61, 3);
++            const u32 coords = dimension >= 4 ? 3U : dimension >= 2 ? 2U : 1U;
++            const u32 regs = size == 6 ? 4U : size == 5 ? 2U : 1U;
++            const u32 reserved = uses_uniform_bank ? high_uniform_base : 246U;
++            if ((insn.words[1] & ~0xe0000000U) ||
++                (insn.words[2] & ~(0x0001e000U | 0x00000e00U | 0x000000ffU)) != 0x001e0000U ||
++                (insn.words[3] & 0xc00001ffU) || dimension > 5 || size > 6 ||
++                (order != 0 && order != 4 && !strong) ||
++                handle >= reserved || dest + regs > reserved || coordinate + coords > reserved)
++                return fail(index, "native bindless unformatted surface load mode");
++            emit(base(0xeb00000000000000ULL) | (u64{coordinate} << 8) | (u64{size} << 20) |
++                 (u64{strong} << 24) | (u64{dimension} << 33) | (u64{handle} << 39) | (u64{1} << 52));
++            if (strong) emit(0xef98000000000000ULL | predicate | (u64{1} << 8)); // MEMBAR.GL
++            break;
++        }
++        case 0x99e: { // SUST.D.1D/buffer/ARRAY_1D/2D/2D_ARRAY/3D.IGN, bindless register handle.
++            const u32 size = insn.Bits(73, 3);
++            const u32 order = insn.Bits(77, 4);
++            const bool strong = order == 5 || order == 7 || order == 10;
++            const u32 data = insn.Bits(32, 8);
++            const u32 coordinate = insn.Bits(24, 8), handle = insn.Bits(64, 8);
++            const u32 dimension = insn.Bits(61, 3);
++            const u32 coords = dimension >= 4 ? 3U : dimension >= 2 ? 2U : 1U;
++            const u32 regs = size == 6 ? 4U : size == 5 ? 2U : 1U;
++            const u32 reserved = uses_uniform_bank ? high_uniform_base : 246U;
++            if (dest != 0 || (insn.words[1] & ~0xe00000ffU) ||
++                (insn.words[2] & ~(0x0001e000U | 0x00000e00U | 0x000000ffU)) != 0x00100000U ||
++                (insn.words[3] & 0xc00001ffU) || dimension > 5 || size > 6 ||
++                (order != 0 && order != 4 && !strong) ||
++                handle >= reserved || data + regs > reserved || coordinate + coords > reserved)
++                return fail(index, "native bindless unformatted surface store mode");
++            if (strong) emit(0xef98000000000000ULL | predicate | (u64{1} << 8)); // MEMBAR.GL
++            emit(0xeb20000000000000ULL | predicate | data | (u64{coordinate} << 8) |
++                 (u64{size} << 20) | (u64{strong} << 24) | (u64{dimension} << 33) |
++                 (u64{handle} << 39) | (u64{1} << 52));
++            if (strong) emit(0xef98000000000000ULL | predicate | (u64{1} << 8));
++            break;
++        }
+         case 0x998:
+         case 0x99c: {
+             const bool store = opcode == 0x99c;
+@@ -1624,9 +1708,9 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             const u32 reserved = uses_uniform_bank ? high_uniform_base : 246U;
+             if ((insn.words[1] & ~(store ? 0xe00000ffU : 0xe0000000U)) ||
+                 (insn.words[2] & ~0xfffU) != (store ? 0x00100000U : 0x001e0000U) ||
+-                (insn.words[3] & 0xc00001ffU) || (dimension != 1 && (dimension < 3 || dimension > 5)) ||
++                (insn.words[3] & 0xc00001ffU) || (dimension != 1 && (dimension < 2 || dimension > 5)) ||
+                 channels == 0 || handle >= reserved || data + count > reserved ||
+-                coordinate + (dimension >= 4 ? 3U : dimension == 3 ? 2U : 1U) > reserved ||
++                coordinate + (dimension >= 4 ? 3U : dimension >= 2 ? 2U : 1U) > reserved ||
+                 (store && (dest != 0 || (channels != 1 && channels != 3 && channels != 15))) ||
+                 (!store && (data % (count == 3 ? 4U : count))))
+                 return fail(index, "native bindless formatted surface mode");
+@@ -1635,16 +1719,16 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 (u64{dimension} << 33) | (u64{handle} << 39));
+             break;
+         }
+-        case 0xb97: { // SULD.P.1D/buffer/2D/2D_ARRAY/3D.IGN, direct descriptor, channel mask at 72-75.
+-            const u32 binding = insn.Bits(54, 5), offset = insn.Bits(40, 14);
++        case 0xb97: { // SULD.P.1D/buffer/ARRAY_1D/2D/2D_ARRAY/3D.IGN, direct descriptor, channel mask at 72-75.
++            const u32 binding = tex_bank(), offset = tex_offset();
+             const u32 coordinate = insn.Bits(24, 8);
+             const u32 channels = insn.Bits(72, 4);
+             const u32 dimension = insn.Bits(61, 3); // Maxwell's dimension codes.
+             const u32 reserved = uses_uniform_bank ? high_uniform_base : 246U;
+             const u32 count = static_cast<u32>(std::popcount(channels));
+-            if ((insn.words[2] & ~0xf00U) != 0x001e0000 || channels == 0 || dimension == 2 || dimension > 5 ||
+-                binding >= 18 || offset > 0x1fff || insn.Bits(59, 2) || dest == 255 ||
+-                coordinate > (dimension >= 4 ? 252U : dimension == 3 ? 253U : 254U) ||
++            if ((insn.words[2] & ~0xf00U) != 0x001e0000 || channels == 0 || dimension > 5 ||
++                !tex_valid_bank_off() || insn.Bits(59, 2) || dest == 255 ||
++                coordinate > (dimension >= 4 ? 252U : dimension >= 2 ? 253U : 254U) ||
+                 (dimension < 2 && (coordinate >= reserved || dest + count > reserved ||
+                                    dest % (count == 3 ? 4U : count))))
+                 return fail(index, "native formatted surface load mode");
+@@ -1656,11 +1740,11 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             break;
+         }
+         case 0xb9d: {
+-            const u32 binding = insn.Bits(54, 5), offset = insn.Bits(40, 14);
++            const u32 binding = tex_bank(), offset = tex_offset();
+             const u32 data = insn.Bits(32, 8), coordinate = insn.Bits(24, 8);
+             const u32 reserved = uses_uniform_bank ? high_uniform_base : 246U;
+             if (insn.words[2] != 0x0010a900 || insn.Bits(61, 3) != 3 ||
+-                insn.Bits(16, 8) != 0 || binding >= 18 || offset > 0x1fff ||
++                insn.Bits(16, 8) != 0 || !tex_valid_bank_off() ||
+                 insn.Bits(59, 2) || data >= reserved || coordinate + 1 >= reserved)
+                 return fail(index, "native byte-addressed surface store mode");
+             if (!bind_texture_buffer(binding))
+@@ -1669,17 +1753,17 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 (u64{4} << 20) | (u64{1} << 23) | (u64{3} << 33) | (u64{offset} << 36));
+             break;
+         }
+-        case 0xb9b: { // SUST.P.1D/buffer/2D/3D.IGN, direct descriptor.
+-            const u32 binding = insn.Bits(54, 5), offset = insn.Bits(40, 14);
++        case 0xb9b: { // SUST.P.1D/buffer/ARRAY_1D/2D/2D_ARRAY/3D.IGN, direct descriptor.
++            const u32 binding = tex_bank(), offset = tex_offset();
+             const u32 data = insn.Bits(32, 8), coordinate = insn.Bits(24, 8);
+             const u32 dimension = insn.Bits(61, 3);
+             const u32 mask = insn.Bits(72, 4);
+             const u32 mode = insn.words[2] & ~0xf00U;
+             const u32 reserved = uses_uniform_bank ? high_uniform_base : 246U;
+             const bool strong = mode == 0x0010a000; // Strong stores are fenced on both sides.
+-            if (!mask || (mode != 0x00100000 && !strong) || dimension == 2 || dimension > 5 ||
+-                binding >= 18 || offset > 0x1fff || insn.Bits(59, 2) || data > 252 ||
+-                coordinate > (dimension >= 4 ? 252U : dimension == 3 ? 253U : 254U) ||
++            if (!mask || (mode != 0x00100000 && !strong) || dimension > 5 ||
++                !tex_valid_bank_off() || insn.Bits(59, 2) || data > 252 ||
++                coordinate > (dimension >= 4 ? 252U : dimension >= 2 ? 253U : 254U) ||
+                 (dimension < 2 && (coordinate >= reserved ||
+                                    data + static_cast<u32>(std::popcount(mask)) > reserved ||
+                                    (mask != 1 && mask != 3 && mask != 15))))
+@@ -1699,15 +1783,15 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+         case 0x593:
+         case 0x394: { // SUATOM.D, direct descriptor, or (0x394) a handle in the register at 64-71.
+             const bool register_handle = opcode == 0x394;
+-            const u32 binding = insn.Bits(54, 5), offset = insn.Bits(40, 14), handle = insn.Bits(64, 8);
++            const u32 binding = tex_bank(), offset = tex_offset(), handle = insn.Bits(64, 8);
+             const u32 data = insn.Bits(32, 8), coordinate = insn.Bits(24, 8);
+             const u32 dimension = insn.Bits(61, 3), operation = insn.Bits(87, 4);
+-            const u32 coordinates = dimension >= 4 ? 3U : dimension == 3 ? 2U : 1U;
++            const u32 coordinates = dimension >= 4 ? 3U : dimension >= 2 ? 2U : 1U;
+             const u32 reserved = uses_uniform_bank ? high_uniform_base : 246U;
+             if ((insn.words[2] & ~(0x07800000U | (register_handle ? 0xffU : 0U))) != 0x001ee000 ||
+-                operation > 8 || dimension == 2 || dimension > 5 ||
++                operation > 8 || dimension > 5 ||
+                 (register_handle ? insn.Bits(40, 21) != 0 || handle >= reserved
+-                                 : binding >= 18 || offset > 0x1fff || insn.Bits(59, 2)) ||
++                                 : !tex_valid_bank_off() || insn.Bits(59, 2)) ||
+                 coordinate + coordinates > reserved ||
+                 (data != 255 && data >= reserved) || (dest != 255 && dest >= reserved) ||
+                 (insn.words[3] & 0xc00001ffU))
+@@ -1726,7 +1810,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+         case 0x59f: // SURED.D.STRONG.{GPU,SYS}.IGN U32, direct descriptor, buffer, 2D or 3D.
+         case 0x3a0: { // The same with a handle in the register at 64-71.
+             const bool register_handle = opcode == 0x3a0;
+-            const u32 binding = insn.Bits(54, 5), offset = insn.Bits(40, 14), handle = insn.Bits(64, 8);
++            const u32 binding = tex_bank(), offset = tex_offset(), handle = insn.Bits(64, 8);
+             const u32 data = insn.Bits(32, 8), coordinate = insn.Bits(24, 8);
+             const u32 dimension = insn.Bits(61, 3);
+             const u32 coordinates = dimension == 1 ? 1U : (dimension == 4 || dimension == 5) ? 3U : 2U;
+@@ -1736,7 +1820,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             if ((mode != 0x0010e000 && mode != 0x00114000) ||
+                 (dimension != 1 && dimension != 3 && dimension != 4 && dimension != 5) ||
+                 (register_handle ? insn.Bits(40, 21) != 0 || handle >= reserved
+-                                 : binding >= 18 || offset > 0x1fff || insn.Bits(59, 2)) ||
++                                 : !tex_valid_bank_off() || insn.Bits(59, 2)) ||
+                 coordinate + coordinates > reserved)
+                 return fail(index, "native surface reduction mode");
+             if (!register_handle) {
+@@ -1769,8 +1853,9 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 right_shift_u64_low(static_cast<u32>(dest), low, high, shift);
+                 break;
+             }
+-            if (opcode == 0x219 && low == 255 && shift_operand &&
+-                (insn.words[2] & ~0x8ffU) == 0x00011400U &&
++            if ((opcode == 0x219 || opcode == 0xc19) && low == 255 && shift != ~0U &&
++                shift_operand &&
++                (insn.words[2] & ~(0x8ffU | (opcode == 0xc19 ? 0x08000000U : 0U))) == 0x00011400U &&
+                 !(insn.words[3] & 0xc00001ffU)) {
+                 const bool wrap = insn.Bits(75, 1) != 0;
+                 if (!wrap)
+@@ -2146,6 +2231,37 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             emit(0x38f0000000070000ULL | (u64{253} << 8) | (u64{mask} << 20));
+             break;
+         }
++        case 0x980: { // LD.E (generic load with uniform 64-bit base; e.g. LD.E.STRONG.SM Rd, [URn+off]).
++            const u32 size = insn.Bits(73, 3);
++            const u32 order = insn.Bits(77, 4);
++            const bool strong = order == 5 || order == 7 || order == 10;
++            const u32 uniform_address =
++                insn.Bits(38, 2) ? ~0U : uniform_register(insn.Bits(32, 6));
++            u32 address = insn.Bits(24, 8);
++            const u32 pred_field = insn.Bits(81, 3);
++            if (size > 6 || (size == 5 && (dest & 1)) || (size == 6 && (dest & 3)) ||
++                (order != 0 && order != 4 && !strong) ||
++                (pred_field != 0 && pred_field != 7) ||
++                (insn.words[2] & ~(0x04000000U | 0x000e0000U | 0x0001e000U | 0xe00U)) != 0x08100100U ||
++                uniform_address == ~0U || (uniform_address & 1))
++                return fail(index, "native generic load uniform addressing mode");
++            if (address == 255) {
++                address = uniform_address;
++            } else {
++                if (insn.Bits(90, 1) && ((address & 1) || address >= 246))
++                    return fail(index, "native generic load register address pair");
++                emit(0x5c10000000000000ULL | predicate | 250 | (u64{uniform_address} << 8) |
++                     (u64{address} << 20) | (u64{1} << 47));
++                emit(0x5c10000000000000ULL | predicate | 251 | (u64{uniform_address + 1} << 8) |
++                     (u64{insn.Bits(90, 1) ? address + 1 : 255} << 20) | (u64{1} << 43));
++                address = 250;
++            }
++            emit(base(0xeed0000000000000ULL) | (u64{address} << 8) |
++                 (u64{insn.Bits(40, 24)} << 20) | (u64{1} << 45) |
++                 (u64{strong} << 46) | (u64{size} << 48));
++            if (strong) emit(0xef98000000000000ULL | predicate | (u64{1} << 8)); // MEMBAR.GL
++            break;
++        }
+         case 0x381: case 0x981: { // LDG.E of 8 to 128 bits, register or uniform 64-bit address.
+             // Sizes as Maxwell's: U8, S8, U16, S16, 32, 64, 128.
+             const u32 size = insn.Bits(73, 3);
+@@ -2326,7 +2442,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             const bool half_short_trunc = opcode == 0x305 && mode == 0x0010e800;
+             const bool half =
+                 signed_half || half_short_trunc || (opcode == 0x305 && (mode & ~0x100U) == 0x0010f000);
+-            const bool small = (mode & ~0xc000U) == 0x00212800;
++            const bool small = (mode & ~0x1c000U) == 0x00202800;
+             const bool short_trunc =
+                 opcode == 0x305 && ((mode & ~0x100U) == 0x0021e800 || half_short_trunc);
+             // Bit 62: |Rs| on the register form, and |c[..]| on the constant-buffer form; bit 63
+@@ -2429,16 +2545,18 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             const bool uniform_handle = opcode == 0xf6f;
+             const bool bindless = opcode != 0xb6f;
+             const u32 handle = uniform_handle ? uniform_register(insn.Bits(40, 6)) : 255;
+-            const u32 binding = insn.Bits(54, 5); // descriptor buffer, as for TLD
++            const u32 binding = tex_bank(), offset = tex_offset(); // descriptor buffer, as for TLD
+             const u32 mask = insn.Bits(72, 4), components = static_cast<u32>(std::popcount(mask));
+             const u32 second_dest = insn.Bits(64, 8);
+             const bool direct = second_dest == 255;
+             if (insn.Bits(59, 5) != (opcode == 0x370 ? 1U : 0U) || mask == 0 || (direct && components > 2) ||
+-                insn.Bits(76, 14) || insn.Bits(91, 1) != (uniform_handle ? 1U : 0U) || (!bindless && binding >= 18) ||
++                insn.Bits(76, 14) || insn.Bits(91, 1) != (uniform_handle ? 1U : 0U) ||
++                (!bindless && !tex_valid_bank_off()) ||
+                 (opcode == 0x370 && (insn.Bits(32, 27) || insn.Bits(24, 8) >= 245)) ||
+                 (uniform_handle && (handle == ~0U || handle >= 246 || insn.Bits(32, 8) || insn.Bits(46, 13))) ||
+                 (!direct && (second_dest >= 245 || dest >= 245)) ||
+-                insn.Bits(40, 14) > 0x1fff || (direct && components == 2 && (dest & 1)) || dest >= 254)
++                (bindless && insn.Bits(40, 14) > 0x1fff) ||
++                (direct && components == 2 && (dest & 1)) || dest >= 254)
+                 return fail(index, "native texture dimension query mode");
+             if (!bindless) {
+                 if (result.required_texture_buffer != ~0U && result.required_texture_buffer != binding)
+@@ -2451,7 +2569,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             }
+             emit((bindless ? 0xdf50000000000000ULL : 0xdf48000000000000ULL) | predicate | (direct ? dest : 250) |
+                  (u64{uniform_handle ? 252U : insn.Bits(24, 8)} << 8) | (u64{1} << 22) | (u64{mask} << 31) |
+-                 (u64{bindless ? 0U : insn.Bits(40, 14)} << 36) | (u64{insn.Bits(90, 1)} << 49));
++                 (u64{bindless ? 0U : offset} << 36) | (u64{insn.Bits(90, 1)} << 49));
+             for (u32 i = 0; !direct && i < components; ++i) {
+                 const u32 target = i < 2 ? (dest == 255 ? 255U : static_cast<u32>(dest) + i) : second_dest + (i - 2);
+                 if (target != 255)
+@@ -2496,14 +2614,14 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 (level && dimension == 1 && ((source_a & 1) || source_a >= 254)) ||
+                 (level && array && ((source_b & 1) || source_b >= 254)) ||
+                 insn.Bits(59, 1) ||
+-                insn.Bits(40, 14) > 0x1fff || insn.Bits(54, 5) >= 18 ||
++                !tex_valid_bank_off() ||
+                 dest == 255 || (!half && (mask & (mask - 1)) && ((dest & 1) || dest >= 254)) ||
+                 (!half && split && mask == 15 && ((second_dest & 1) || second_dest >= 254)) ||
+                 (array && ((source_a & 1) || source_a >= 249)) ||
+                 (volume && ((source_a & 1) || source_a >= 254))) {
+                 return fail(index, "native texel fetch mode or descriptor binding");
+             }
+-            const u32 binding = insn.Bits(54, 5);
++            const u32 binding = tex_bank(), offset = tex_offset();
+             if (!bind_texture_buffer(binding)) {
+                 if (level || offsets || half)
+                     return fail(index, "native texture descriptor buffer conflict");
+@@ -2515,7 +2633,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 copy(250, source_a);
+                 if (array || volume) copy(251, source_a + 1);
+                 if (dimension != 0) copy(array || volume ? 252 : 251, source_b);
+-                emit(0x4c98000000070000ULL | 253 | (u64{15} << 39) | (u64{insn.Bits(40, 14)} << 20) |
++                emit(0x4c98000000070000ULL | 253 | (u64{15} << 39) | (u64{offset} << 20) |
+                      (u64{binding} << 34));
+                 emit(0xdd00000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{253} << 20) |
+                      (u64{array ? 3U : volume ? 4U : dimension == 0 ? 0U : 2U} << 28) | (u64{mask} << 31) |
+@@ -2534,7 +2652,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                     emit(0x5c98000000000000ULL | predicate | (252 + i) | (u64{15} << 39) | (u64{source_b + i} << 20));
+                 }
+                 emit(0xdc00000000000000ULL | predicate | 246 | (u64{250} << 8) | (u64{253} << 20) |
+-                     (u64{3} << 28) | (u64{mask} << 31) | (u64{insn.Bits(40, 14)} << 36) |
++                     (u64{3} << 28) | (u64{mask} << 31) | (u64{offset} << 36) |
+                      (u64{insn.Bits(90, 1)} << 49) | (u64{7} << 51) | (u64{1} << 55));
+                 const u32 components = static_cast<u32>(std::popcount(mask));
+                 for (u32 i = 0; i < components; ++i) {
+@@ -2551,7 +2669,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             }
+             emit((0xda00000000000000ULL & ~(u64{half} << 59)) | predicate | dest | (u64{source_a} << 8) |
+                  (u64{source_b} << 20) | (u64{second_dest} << 28) |
+-                 (u64{insn.Bits(40, 14)} << 36) | (u64{insn.Bits(90, 1)} << 49) |
++                 (u64{offset} << 36) | (u64{insn.Bits(90, 1)} << 49) |
+                  (u64{swizzle} << 50) |
+                  (u64{offsets ? (level ? 12U : 4U)
+                       : array ? 8U : volume ? 7U : dimension == 0 ? (level ? 1U : 0U) : (level ? 5U : 2U)} << 53));
+@@ -2605,15 +2723,19 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             const u32 mask = insn.Bits(72, 4), second_dest = insn.Bits(64, 8);
+             const u32 source_a = insn.Bits(24, 8), source_b = insn.Bits(32, 8);
+             const u32 dimension = insn.Bits(61, 3);
++            const bool half = insn.Bits(79, 1) != 0;
+             const bool array = dimension == 5, volume = dimension == 2;
+             const bool split = second_dest != 255;
+             const u32 components = static_cast<u32>(std::popcount(mask));
++            const u32 first_span = half ? ((!split && components > 2) ? 2U : 1U)
++                                        : (split ? (std::min)(components, 2U) : components);
++            const u32 second_span = half ? 1U : (components - 2U);
+             if (handle == ~0U || handle >= 246 || insn.Bits(46, 13) || !insn.Bits(91, 1) ||
+-                !insn.Bits(60, 1) || insn.Bits(59, 1) || insn.Bits(76, 5) || insn.Bits(81, 3) != 7 ||
++                !insn.Bits(60, 1) || insn.Bits(59, 1) || (insn.Bits(76, 5) & ~0x8U) || insn.Bits(81, 3) != 7 ||
+                 insn.Bits(87, 3) != 1 || (dimension != 0 && dimension != 1 && !array && !volume) ||
+                 mask == 0 || ((array || volume) && source_a + 1 >= high_uniform_base) ||
+-                (dest != 255 && dest + (split ? (std::min)(components, 2U) : components) > high_uniform_base) ||
+-                (split && components > 2 && second_dest + components - 2 > high_uniform_base))
++                (dest != 255 && dest + first_span > high_uniform_base) ||
++                (split && components > 2 && second_dest + second_span > high_uniform_base))
+                 return fail(index, "native bindless texel fetch mode");
+             const auto copy = [&](u32 target, u32 source) {
+                 emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) | (u64{source} << 20));
+@@ -2625,6 +2747,25 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             emit(0xdd00000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{246} << 20) |
+                  (u64{array ? 3U : volume ? 4U : dimension == 0 ? 0U : 2U} << 28) | (u64{mask} << 31) |
+                  (u64{insn.Bits(90, 1)} << 49) | (u64{7} << 51));
++            if (half) {
++                // FP16 results: (c0, c1) packed into the first destination, (c2, c3) into the
++                // second (F2F writes the half in the low 16 bits; ISCADD merges).
++                const auto pack = [&](u32 target, u32 low, u32 high) {
++                    if (target == 255) return;
++                    emit(0x5ca8000000000000ULL | predicate | 246 | (u64{1} << 8) | (u64{2} << 10) |
++                         (u64{low} << 20));
++                    emit(0x5ca8000000000000ULL | predicate | 247 | (u64{1} << 8) | (u64{2} << 10) |
++                         (u64{high} << 20));
++                    emit(0x5c18000000000000ULL | predicate | target | (u64{247} << 8) |
++                         (u64{246} << 20) | (u64{16} << 39));
++                };
++                pack(static_cast<u32>(dest), 250, components > 1 ? 251U : 255U);
++                if (components > 2) {
++                    pack(split ? second_dest : (dest == 255 ? 255U : static_cast<u32>(dest) + 1),
++                         252, components > 3 ? 253U : 255U);
++                }
++                break;
++            }
+             for (u32 i = 0; i < components; ++i) {
+                 const u32 target = !split || i < 2 ? (dest == 255 ? 255U : static_cast<u32>(dest) + i)
+                                                    : second_dest + (i - 2);
+@@ -2657,7 +2798,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                              : opcode == 0x36a ? insn.Bits(32, 8) : 255;
+             const u32 mask = insn.Bits(72, 4), second_dest = insn.Bits(64, 8);
+             const u32 source_a = insn.Bits(24, 8), source_b = insn.Bits(32, 8);
+-            const u32 binding = insn.Bits(54, 5), dimension = insn.Bits(61, 3);
++            const u32 binding = tex_bank(), offset = tex_offset(), dimension = insn.Bits(61, 3);
+             // Coordinates: all from Ra when Rb is RZ, else split as for TEX (2D: Ra, Rb).
+             constexpr std::array<u32, 4> coordinate_count{1, 2, 3, 3};
+             const u32 coordinates = dimension < 4 ? coordinate_count[dimension] : 0;
+@@ -2667,7 +2808,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 (in_a < coordinates && source_b + (coordinates - in_a) > 246) ||
+                 (opcode == 0xf69 && (handle >= 246 || insn.Bits(46, 13) || !insn.Bits(91, 1))) ||
+                 (opcode == 0x36a && (handle >= 246 || insn.Bits(40, 19) || insn.Bits(91, 1))) ||
+-                (!bindless && (insn.Bits(40, 14) > 0x1fff || binding >= 18 ||
++                (!bindless && (!tex_valid_bank_off() ||
+                                (result.required_texture_buffer != ~0U && result.required_texture_buffer != binding))))
+                 return fail(index, "native texture LOD query mode");
+             if (!bindless) result.required_texture_buffer = binding;
+@@ -2677,7 +2818,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             if (bindless) emit(0x5c98000000000000ULL | predicate | 246 | (u64{15} << 39) | (u64{handle} << 20));
+             emit((bindless ? 0xdf60000000000000ULL : 0xdf58000000000000ULL) | predicate | 250 | (u64{250} << 8) |
+                  (u64{bindless ? 246U : 255U} << 20) | (u64{dimension * 2} << 28) | (u64{mask} << 31) |
+-                 (u64{bindless ? 0U : insn.Bits(40, 14)} << 36) | (u64{insn.Bits(90, 1)} << 49));
++                 (u64{bindless ? 0U : offset} << 36) | (u64{insn.Bits(90, 1)} << 49));
+             const u32 components = static_cast<u32>(std::popcount(mask));
+             const bool split = second_dest != 255;
+             for (u32 i = 0; i < components; ++i) {
+@@ -2726,7 +2867,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             const u32 handle = bindless ? uniform_register(insn.Bits(40, 6)) : 255;
+             const u32 mask = insn.Bits(72, 4), second_dest = insn.Bits(64, 8);
+             const u32 source_a = insn.Bits(24, 8), source_b = insn.Bits(32, 8);
+-            const u32 binding = insn.Bits(54, 5);
++            const u32 binding = tex_bank(), offset = tex_offset();
+             // Bit 76: a texel offset after the coordinates (x, y in Ra, Ra+1, offsets in Rb, as
+             // for TEX); Maxwell TLD4 takes it as AOFFI (bits 54-55) from Rb.
+             const bool offsets = insn.Bits(76, 1) != 0;
+@@ -2742,8 +2883,9 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 const u32 first_count = second_dest == 255 ? count : std::min(count, 2U);
+                 const u32 second_count = count - first_count;
+                 if (!insn.Bits(60, 1) ||
+-                    (insn.words[2] & ~0x05800fffU) != 0x081e0000U ||
+-                    source_a + 2 > register_limit || source_b >= register_limit ||
++                    (insn.words[2] & ~0x05801fffU) != 0x081e0000U ||
++                    source_a + 2 > register_limit ||
++                    source_b + (offsets ? 2U : 1U) > register_limit ||
+                     (dest != 255 && dest + first_count > register_limit) ||
+                     (second_dest != 255 && second_dest + second_count > register_limit) ||
+                     (dest != 255 && second_dest != 255 && second_count != 0 &&
+@@ -2753,8 +2895,9 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             }
+             if ((insn.Bits(61, 3) != 1 && !array) || (insn.Bits(77, 1) && !per_tap) || insn.Bits(81, 3) != 7 ||
+                 insn.Bits(59, 1) ||
+-                (depth && (bindless || offsets || per_tap || half ||
+-                           !insn.Bits(60, 1) || insn.Bits(80, 1) || insn.Bits(91, 1) ||
++                (depth && (offsets || per_tap || half ||
++                           !insn.Bits(60, 1) || insn.Bits(80, 1) ||
++                           insn.Bits(91, 1) != static_cast<u32>(bindless) ||
+                            (source_a != 255 && source_a + 2 > register_limit) ||
+                            (source_b != 255 && source_b >= register_limit))) ||
+                 (array && !bindless && (!insn.Bits(60, 1) ||
+@@ -2769,13 +2912,14 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                           dest >= register_limit ||
+                           // Up to two taps pack into dest alone (mask 3 with no second register).
+                           (std::popcount(mask) > 2 && second_dest >= register_limit))) ||
+-                (offsets && ((bindless && (array || source_a + 2 > register_limit || source_b >= register_limit)) ||
++                (offsets && ((bindless && (source_a + 2 > register_limit ||
++                                           source_b + (array ? 2U : 1U) > register_limit)) ||
+                              source_b == 255 ||
+                              (source_a != 255 && source_a >= 245))) ||
+                 (per_tap && (bindless || depth || insn.Bits(80, 1) || insn.Bits(91, 1))) ||
+                 insn.Bits(89, 1) || mask == 0 ||
+                 (bindless ? (handle >= 246 || insn.Bits(46, 13) || !insn.Bits(91, 1))
+-                          : (insn.Bits(40, 14) > 0x1fff || binding >= 18)))
++                          : !tex_valid_bank_off()))
+                 return fail(index, "native texture gather mode");
+             // A second descriptor buffer is gathered bindless (TLD4.B), its handle loaded from that
+             // buffer, as TEX does; the shaders mixing two buffers were rejected before.
+@@ -2918,14 +3062,14 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                  (u64{array ? source_a + 1 : y} << 20));
+             if (array)
+                 emit(0x5c98000000000000ULL | predicate | 252 | (u64{15} << 39) | (u64{source_b} << 20));
+-            // An array depth gather packs (layer, x) in Ra and (y, reference) in Rb.
+-            const u32 meta_source = array && depth ? source_b + 1 : source_b;
++            // An array depth or offset gather packs (layer, x) in Ra and (y, ref/AOFFI) in Rb.
++            const u32 meta_source = array && (depth || offsets) ? source_b + 1 : source_b;
+             if (second_buffer) {
+                 // TLD4.B meta registers: the handle first, then the offsets (AOFFI one register,
+                 // PTP the two packed in R248, R249) and the depth reference. With PTP the handle
+                 // goes in R247 so the packed offsets stay where they were written.
+                 const u32 meta = per_tap ? 247U : 246U;
+-                emit(0x4c98000000070000ULL | meta | (u64{15} << 39) | (u64{insn.Bits(40, 14)} << 20) |
++                emit(0x4c98000000070000ULL | meta | (u64{15} << 39) | (u64{offset} << 20) |
+                      (u64{binding} << 34));
+                 if (offsets || depth)
+                     emit(0x5c98000000000000ULL | predicate | 247 | (u64{15} << 39) | (u64{meta_source} << 20));
+@@ -2934,20 +3078,21 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                      (u64{per_tap ? 2U : offsets ? 1U : 0U} << 36) | (u64{insn.Bits(87, 2)} << 38) |
+                      (u64{insn.Bits(90, 1)} << 49) | (u64{depth} << 50) | (u64{7} << 51));
+             } else if (bindless) {
+-                // Meta registers as in the second-buffer form: the handle, then the AOFFI offsets.
++                // Meta registers as in the second-buffer form: the handle, then the AOFFI offsets
++                // or depth reference.
+                 emit(0x5c98000000000000ULL | predicate | 246 | (u64{15} << 39) | (u64{handle} << 20));
+-                if (offsets)
+-                    emit(0x5c98000000000000ULL | predicate | 247 | (u64{15} << 39) | (u64{source_b} << 20));
++                if (offsets || depth)
++                    emit(0x5c98000000000000ULL | predicate | 247 | (u64{15} << 39) | (u64{meta_source} << 20));
+                 emit(0xdec0000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{246} << 20) |
+                      (u64{array ? 3U : 2U} << 28) | (u64{mask} << 31) |
+                      (u64{offsets ? 1U : 0U} << 36) | (u64{insn.Bits(87, 2)} << 38) |
+-                     (u64{insn.Bits(90, 1)} << 49) | (u64{7} << 51));
++                     (u64{insn.Bits(90, 1)} << 49) | (u64{depth} << 50) | (u64{7} << 51));
+             } else {
+             if (offsets || depth)
+                 emit(0x5c98000000000000ULL | predicate | 246 | (u64{15} << 39) | (u64{meta_source} << 20));
+             emit(0xc800000000000000ULL | predicate | 250 | (u64{250} << 8) |
+                  (u64{per_tap ? 248U : offsets || depth ? 246U : 255U} << 20) | (u64{array ? 3U : 2U} << 28) | (u64{mask} << 31) |
+-                 (u64{insn.Bits(40, 14)} << 36) | (u64{insn.Bits(90, 1)} << 49) | (u64{depth} << 50) | (u64{7} << 51) |
++                 (u64{offset} << 36) | (u64{insn.Bits(90, 1)} << 49) | (u64{depth} << 50) | (u64{7} << 51) |
+                  (u64{per_tap ? 2U : offsets ? 1U : 0U} << 54) | (u64{insn.Bits(87, 2)} << 56));
+             }
+             if (half) {
+@@ -2994,12 +3139,12 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             const u32 source_a = insn.Bits(24, 8), source_b = insn.Bits(32, 8);
+             if (!bindless && dimension == 5 && depth_compare && lod == 0 && !split && mask == 1 &&
+                 (result.required_texture_buffer == ~0U ||
+-                 result.required_texture_buffer == insn.Bits(54, 5))) {
++                 result.required_texture_buffer == tex_bank())) {
+                 if (!insn.Bits(60, 1) || insn.Bits(76, 2) || insn.Bits(81, 3) != 7 ||
+-                    insn.Bits(59, 1) || insn.Bits(40, 14) > 0x1fff || insn.Bits(54, 5) >= 18 ||
++                    insn.Bits(59, 1) || !tex_valid_bank_off() ||
+                     (source_a & 1) || (source_b & 1) || source_a >= 248 || source_b >= 248 || dest >= 248)
+                     return fail(index, "native array depth comparison sample mode");
+-                if (!bind_texture_buffer(insn.Bits(54, 5)))
++                if (!bind_texture_buffer(tex_bank()))
+                     return fail(index, "native texture descriptor buffer conflict");
+                 for (u32 i = 0; i < 3; ++i) {
+                     const u32 source = i < 2 ? source_a + i : source_b;
+@@ -3008,7 +3153,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 }
+                 emit(0xc000000000000000ULL | predicate | dest | (u64{250} << 8) |
+                      (u64{source_b + 1} << 20) | (u64{3} << 28) | (u64{1} << 31) |
+-                     (u64{insn.Bits(40, 14)} << 36) | (u64{insn.Bits(90, 1)} << 49) |
++                     (u64{tex_offset()} << 36) | (u64{insn.Bits(90, 1)} << 49) |
+                      (u64{1} << 50) | (u64{7} << 51));
+                 break;
+             }
+@@ -3023,7 +3168,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 // Bit 59 is .B, set in 0x361's encoding.
+                 if (dimension == 6 || insn.Bits(77, 1) || insn.Bits(81, 3) != 7 ||
+                     insn.Bits(59, 1) != (opcode == 0x361 ? 1U : 0U) ||
+-                    (!bindless && (insn.Bits(40, 14) > 0x1fff || insn.Bits(54, 5) >= 18)) ||
++                    (!bindless && !tex_valid_bank_off()) ||
+                     (lod > 3 && lod != 6 && lod != 7) || (depth_compare && mask != 1) || mask == 0)
+                     return false;
+                 const u32 coordinates = coordinate_count[dimension];
+@@ -3053,7 +3198,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 if (bindless && texture_handle >= 246) return false;
+                 // A second descriptor buffer is read bindless: TEX.B takes the handle, loaded from
+                 // that buffer, as its first meta register.
+-                const u32 binding = insn.Bits(54, 5);
++                const u32 binding = tex_bank(), offset = tex_offset();
+                 const bool second_buffer = !bindless && !bind_texture_buffer(binding);
+                 const bool tex_b = bindless || second_buffer;
+                 const auto copy = [&](u32 target, u32 source) {
+@@ -3065,7 +3210,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 u32 next = coordinates + handle_slot;
+                 if (bindless) copy(meta++, texture_handle);
+                 else if (second_buffer)
+-                    emit(0x4c98000000070000ULL | meta++ | (u64{15} << 39) | (u64{insn.Bits(40, 14)} << 20) |
++                    emit(0x4c98000000070000ULL | meta++ | (u64{15} << 39) | (u64{offset} << 20) |
+                          (u64{binding} << 34));
+                 if (has_lod) copy(meta++, value(next++));
+                 if (offsets) copy(meta++, value(next++));
+@@ -3079,7 +3224,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 } else {
+                 emit(0xc000000000000000ULL | predicate | 250 | (u64{250} << 8) |
+                      (u64{meta == 246 ? 255U : 246U} << 20) | (u64{maxwell_type[dimension]} << 28) |
+-                     (u64{mask} << 31) | (u64{insn.Bits(40, 14)} << 36) |
++                     (u64{mask} << 31) | (u64{offset} << 36) |
+                      (u64{insn.Bits(90, 1)} << 49) | (u64{depth_compare} << 50) | (u64{7} << 51) |
+                      (u64{offsets} << 54) | (u64{lod} << 55));
+                 }
+@@ -3123,7 +3268,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 insn.Bits(81, 3) != 7 || (lod > 1 && (lod != 3 || dimension != 1 || depth_compare)) ||
+                 (lod == 3 && ((source_a & 1) || source_a >= 249)) ||
+                 insn.Bits(59, 1) ||
+-                insn.Bits(40, 14) > 0x1fff || insn.Bits(54, 5) != 2 ||
++                !tex_valid_bank_off() || tex_bank() != 2 ||
+                 dest == 255 || (mask & (mask - 1) && ((dest & 1) || dest >= 254)) ||
+                 (split && mask == 15 && ((second_dest & 1) || second_dest >= 254)) ||
+                 (depth_compare && (dimension != 1 || split || mask != 1 || (source_a & 1) || source_a >= 249)) ||
+@@ -3134,7 +3279,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+             }
+             emit((0xd800000000000000ULL & ~(u64{insn.Bits(79, 1)} << 59)) | predicate | dest | (u64{insn.Bits(24, 8)} << 8) |
+                  (u64{insn.Bits(32, 8)} << 20) | (u64{insn.Bits(64, 8)} << 28) |
+-                 (u64{insn.Bits(40, 14)} << 36) | (u64{insn.Bits(90, 1)} << 49) |
++                 (u64{tex_offset()} << 36) | (u64{insn.Bits(90, 1)} << 49) |
+                  (u64{swizzle} << 50) | (u64{dimension == 5 ? (lod ? 8U : 7U) : depth_compare ? (lod ? 6U : 4U) : (lod == 3 ? 3U : lod ? 2U : 1U)} << 53));
+             break;
+         }
+@@ -3456,6 +3601,17 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                  (u64{insn.Bits(73, 1)} << 48));
+             break;
+         }
++        case 0x21b: { // BMSK Rd, Ra, Rb (.CLAMP): mask of width Rb starting at bit Ra.
++            if (insn.words[2] || (insn.words[1] & ~0xffU))
++                return fail(index, "native bit mask mode");
++            if (dest == 255) break;
++            const u32 start = insn.Bits(24, 8), width = insn.Bits(32, 8);
++            mov_imm(250, 1U);
++            emit(0x5c48000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{width} << 20));
++            emit(0x1c00000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{0xffffffffU} << 20));
++            emit(base(0x5c48000000000000ULL) | (u64{250} << 8) | (u64{start} << 20));
++            break;
++        }
+         case 0x81a: {
+             if ((insn.words[2] & ~0x200U) || insn.words[1] > 32 || dest >= 255)
+                 return fail(index, "native sign extend mode");
+@@ -4169,11 +4325,23 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32
+                 last_reconvergence_target = std::max(last_reconvergence_target, target);
+             break;
+         }
+-        case 0x941: case 0x942: case 0x948: // (+ WARPSYNC)
+-            // BSSY / BSYNC / BREAK only manage warp reconvergence: BSYNC waits for the other
+-            // threads and falls through, BREAK drops the thread from that wait. Eden runs threads
+-            // independently, so all three are no-ops (a SYNC would wrongly jump, and a branch
+-            // out of a lowered SSY region would leave its token on Eden's flow stack).
++        case 0x942: // BREAK: drops a thread from a reconvergence token, never a barrier.
++            break;
++        case 0x348: case 0x948: // WARPSYNC reg/imm
++            // @PT does NOT guarantee uniform control flow; emitting BAR.SYNC 0
++            // (OpControlBarrier(Workgroup)) inside divergent branches/loops violates SPIR-V and
++            // can deadlock RDNA2 wave32. All 32 lanes of a single-warp CTA execute in lockstep on
++            // wave32, so MEMBAR.CTA suffices to order warp-shared reads/writes safely.
++            if (options.compute && options.single_warp && !uses_bar_sync) {
++                emit(0xef98000000000000ULL | predicate); // MEMBAR.CTA
++            }
++            break;
++        case 0x941: // BSYNC: warp reconvergence point.
++            // Same as WARPSYNC: never lower BSYNC to BAR.SYNC 0 under @PT because divergent
++            // reconvergence points would deadlock wave32; MEMBAR.CTA orders shared memory safely.
++            if (options.compute && options.single_warp && uses_shared_memory && !uses_bar_sync) {
++                emit(0xef98000000000000ULL | predicate); // MEMBAR.CTA
++            }
+             break;
+         case 0x947: { // BRA
+             // The offset's two low bits: .DIV (2) branches when the warp has diverged, .CONV (3)
+diff --git a/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp b/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
+index 69664e2dbb1859524831a4b3abc2a84165e154bc..29f0037193a9b20d05e2267d883e55e5577af5f4 100644
+--- a/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
++++ b/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
+@@ -7,6 +7,7 @@
+ #include <array>
+ #include <bit>
+ #include <deque>
++#include <limits>
+ #include <map>
+ #include <optional>
+ #include <tuple>
+@@ -775,14 +776,14 @@ struct TrackingConditions {
+         return owner != owners.end() && phi->PhiBlock(arg)->GetOrder() >= owner->second->GetOrder();
+     }
+ 
+-    bool AllowsPhi(const IR::Inst* phi, size_t arg) const {
++    bool AllowsPhi(const IR::Inst* phi, size_t arg, IR::Block* at) const {
+         const auto owner = owners.find(phi);
+-        if (owner == owners.end() || !loops.contains(owner->second) || !loops.contains(current) ||
+-            loops.at(owner->second) != loops.at(current)) {
++        if (owner == owners.end() || !loops.contains(owner->second) || !loops.contains(at) ||
++            loops.at(owner->second) != loops.at(at)) {
+             return true;
+         }
+         const auto merge = merges.find(owner->second);
+-        const auto current_scopes = scopes.find(current);
++        const auto current_scopes = scopes.find(at);
+         if (merge == merges.end() || current_scopes == scopes.end()) {
+             return true;
+         }
+@@ -795,6 +796,21 @@ struct TrackingConditions {
+                 }
+                 const bool taken = positive == known_positive;
+                 const bool bypass = phi->PhiBlock(arg) == branch.header;
++                if (!bypass) {
++                    const auto arg_scopes = scopes.find(phi->PhiBlock(arg));
++                    bool from_taken_body = false;
++                    if (arg_scopes != scopes.end()) {
++                        for (const auto& s : arg_scopes->second) {
++                            if (s.condition == branch.condition) {
++                                from_taken_body = true;
++                                break;
++                            }
++                        }
++                    }
++                    if (!from_taken_body) {
++                        continue;
++                    }
++                }
+                 if (bypass == taken) {
+                     return false;
+                 }
+@@ -802,6 +818,10 @@ struct TrackingConditions {
+         }
+         return true;
+     }
++
++    bool AllowsPhi(const IR::Inst* phi, size_t arg) const {
++        return AllowsPhi(phi, arg, current);
++    }
+ };
+ 
+ /// Visits the constant buffer words summed into a value, nearest first, looking through phis
+@@ -882,11 +902,16 @@ bool SumWords(const IR::Value& value, const IR::Inst* loop, WordSum& sum) {
+ /// Finds the constant buffer words that step strided iterators (CUTLASS-style kernel parameters):
+ /// words added to a loop-carried value on its back edge, and words summed with two or more other
+ /// words into an offset table. A base pointer is neither.
+-StorageBufferSet CollectIteratorWords(IR::Program& program) {
++StorageBufferSet CollectIteratorWords(IR::Program& program, TrackingConditions& conditions) {
+     StorageBufferSet result;
++    std::unordered_map<const IR::Inst*, IR::Block*> inst_blocks;
+     for (IR::Block* const block : program.post_order_blocks) {
+         for (IR::Inst& inst : block->Instructions()) {
+-            if (inst.GetOpcode() == IR::Opcode::Phi) {
++            const auto op = inst.GetOpcode();
++            if (op == IR::Opcode::IAdd32 || op == IR::Opcode::SelectU32) {
++                inst_blocks.emplace(&inst, block);
++            }
++            if (op == IR::Opcode::Phi) {
+                 for (size_t arg = 0; arg < inst.NumArgs(); ++arg) {
+                     WordSum sum;
+                     SumWords(inst.Arg(arg), &inst, sum);
+@@ -894,7 +919,7 @@ StorageBufferSet CollectIteratorWords(IR::Program& program) {
+                         result.insert(sum.words.begin(), sum.words.end());
+                     }
+                 }
+-            } else if (inst.GetOpcode() == IR::Opcode::IAdd32) {
++            } else if (op == IR::Opcode::IAdd32) {
+                 WordSum sum;
+                 if (SumWords(IR::Value{&inst}, nullptr, sum) && sum.words.size() >= 3) {
+                     result.insert(sum.words.begin(), sum.words.end());
+@@ -902,6 +927,46 @@ StorageBufferSet CollectIteratorWords(IR::Program& program) {
+             }
+         }
+     }
++    // Resolve non-loop predicated Phis whose predicate forces a single feasible input at
++    // use_block so dead register-reuse bypass edges cannot stitch a base pointer into a fake SCC.
++    const auto resolve_at = [&](IR::Value value, IR::Block* use_block) -> IR::Value {
++        if (use_block == nullptr) {
++            return value;
++        }
++        small_vector<const IR::Inst*, 8> seen_phis;
++        while (!value.IsImmediate()) {
++            const IR::Inst* cand = value.InstRecursive();
++            if (cand->GetOpcode() != IR::Opcode::Phi) {
++                break;
++            }
++            if (std::ranges::find(seen_phis, cand) != seen_phis.end()) {
++                break;
++            }
++            seen_phis.push_back(cand);
++            bool has_back_edge = false;
++            size_t feasible_count = 0;
++            size_t feasible_arg = 0;
++            for (size_t k = 0; k < cand->NumArgs(); ++k) {
++                if (conditions.IsBackEdge(cand, k)) {
++                    has_back_edge = true;
++                    break;
++                }
++                if (conditions.AllowsPhi(cand, k, use_block)) {
++                    ++feasible_count;
++                    feasible_arg = k;
++                }
++            }
++            if (has_back_edge || feasible_count != 1) {
++                break;
++            }
++            value = cand->Arg(feasible_arg);
++        }
++        return value;
++    };
++    const auto block_of = [&](const IR::Inst* inst) -> IR::Block* {
++        const auto it = inst_blocks.find(inst);
++        return it != inst_blocks.end() ? it->second : nullptr;
++    };
+     std::unordered_map<const IR::Inst*, u32> indices;
+     std::unordered_map<const IR::Inst*, u32> lowlinks;
+     std::unordered_set<const IR::Inst*> on_stack;
+@@ -931,7 +996,10 @@ StorageBufferSet CollectIteratorWords(IR::Program& program) {
+             const bool follows_args = op == IR::Opcode::IAdd32 || op == IR::Opcode::Phi ||
+                                       op == IR::Opcode::SelectU32;
+             if (follows_args && frame.next_arg < inst->NumArgs()) {
+-                const auto& arg = inst->Arg(frame.next_arg++);
++                const size_t arg_idx = frame.next_arg++;
++                IR::Block* const use_block =
++                    op == IR::Opcode::Phi ? inst->PhiBlock(arg_idx) : block_of(inst);
++                const IR::Value arg = resolve_at(inst->Arg(arg_idx), use_block);
+                 if (arg.IsImmediate()) {
+                     continue;
+                 }
+@@ -967,16 +1035,21 @@ StorageBufferSet CollectIteratorWords(IR::Program& program) {
+                 if (add->GetOpcode() != IR::Opcode::IAdd32) {
+                     continue;
+                 }
++                IR::Block* const add_block = block_of(add);
++                conditions.current = add_block;
+                 for (size_t arg = 0; arg < add->NumArgs(); ++arg) {
+-                    const auto& term = add->Arg(arg);
++                    const IR::Value term = resolve_at(add->Arg(arg), add_block);
+                     if (!term.IsImmediate() && members.contains(term.InstRecursive())) {
+                         continue;
+                     }
+-                    ForEachSummedWord(term, [&](StorageBufferAddr word, u32) { result.insert(word); });
++                    ForEachSummedWord(
++                        term, [&](StorageBufferAddr word, u32) { result.insert(word); },
++                        add_block ? &conditions : nullptr);
+                 }
+             }
+         }
+     };
++    IR::Block* const saved_current = conditions.current;
+     for (IR::Block* block : program.post_order_blocks) {
+         for (IR::Inst& inst : block->Instructions()) {
+             if (inst.GetOpcode() == IR::Opcode::Phi) {
+@@ -984,6 +1057,7 @@ StorageBufferSet CollectIteratorWords(IR::Program& program) {
+             }
+         }
+     }
++    conditions.current = saved_current;
+     return result;
+ }
+ 
+@@ -1158,7 +1232,7 @@ std::optional<std::pair<u32, u32>> DynamicPointerSlots(const IR::Value& offset)
+ /// A stride of zero is a single slot. Returns false when a path of the offset matches no slot
+ /// pattern.
+ bool CollectPointerSlots(const IR::Value& offset, small_vector<std::pair<u32, u32>, 4>& slots,
+-                         std::unordered_set<const IR::Inst*>& visited) {
++                         std::unordered_set<const IR::Inst*>& visited, u32 depth = 0) {
+     if (offset.IsImmediate()) {
+         if (std::ranges::find(slots, std::pair{offset.U32(), 0U}) == slots.end()) {
+             slots.emplace_back(offset.U32(), 0U);
+@@ -1176,16 +1250,38 @@ bool CollectPointerSlots(const IR::Value& offset, small_vector<std::pair<u32, u3
+         return true;
+     }
+     switch (inst->GetOpcode()) {
++    case IR::Opcode::IAdd32: {
++        if (depth >= 8) {
++            return false;
++        }
++        const IR::Value lhs{inst->Arg(0)};
++        const IR::Value rhs{inst->Arg(1)};
++        if (lhs.IsImmediate() == rhs.IsImmediate()) {
++            return false;
++        }
++        const u32 addend{lhs.IsImmediate() ? lhs.U32() : rhs.U32()};
++        const IR::Value inner{lhs.IsImmediate() ? rhs : lhs};
++        small_vector<std::pair<u32, u32>, 4> inner_slots;
++        std::unordered_set<const IR::Inst*> inner_visited;
++        const bool complete{CollectPointerSlots(inner, inner_slots, inner_visited, depth + 1)};
++        for (const auto& [base, stride] : inner_slots) {
++            const std::pair shifted{base + addend, stride};
++            if (std::ranges::find(slots, shifted) == slots.end()) {
++                slots.push_back(shifted);
++            }
++        }
++        return complete;
++    }
+     case IR::Opcode::Phi: {
+         bool complete{true};
+         for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+-            complete &= CollectPointerSlots(inst->Arg(arg), slots, visited);
++            complete &= CollectPointerSlots(inst->Arg(arg), slots, visited, depth);
+         }
+         return complete;
+     }
+     case IR::Opcode::SelectU32: {
+-        const bool lhs{CollectPointerSlots(inst->Arg(1), slots, visited)};
+-        return CollectPointerSlots(inst->Arg(2), slots, visited) && lhs;
++        const bool lhs{CollectPointerSlots(inst->Arg(1), slots, visited, depth)};
++        return CollectPointerSlots(inst->Arg(2), slots, visited, depth) && lhs;
+     }
+     default:
+         return false;
+@@ -1222,12 +1318,27 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
+             };
+             switch (inst->GetOpcode()) {
+             case IR::Opcode::IAdd32:
+-            case IR::Opcode::Phi:
+                 for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+-                    follow(inst->Arg(arg), foreign || (inst->GetOpcode() == IR::Opcode::Phi &&
+-                                                       conditions.IsBackEdge(inst, arg)));
++                    follow(inst->Arg(arg), foreign);
+                 }
+                 break;
++            case IR::Opcode::Phi: {
++                small_vector<size_t, 4> feasible;
++                for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
++                    if (foreign || conditions.AllowsPhi(inst, arg)) {
++                        feasible.push_back(arg);
++                    }
++                }
++                if (feasible.empty()) {
++                    for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
++                        feasible.push_back(arg);
++                    }
++                }
++                for (const size_t arg : feasible) {
++                    follow(inst->Arg(arg), foreign || conditions.IsBackEdge(inst, arg));
++                }
++                break;
++            }
+             case IR::Opcode::SelectU32:
+                 follow(inst->Arg(1), foreign);
+                 follow(inst->Arg(2), foreign);
+@@ -1250,18 +1361,22 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
+             }
+         }
+     }
+-    small_vector<const IR::Inst*, 16> pending{low_addr.InstRecursive()};
+-    std::unordered_set<const IR::Inst*> visited{pending.front()};
+-    const auto enqueue = [&](const IR::Value& value) {
+-        if (!value.IsImmediate() && visited.insert(value.InstRecursive()).second) {
+-            pending.push_back(value.InstRecursive());
++    small_vector<std::pair<const IR::Inst*, bool>, 16> pending{{low_addr.InstRecursive(), false}};
++    std::array<std::unordered_set<const IR::Inst*>, 2> visited;
++    visited[0].insert(low_addr.InstRecursive());
++    const auto enqueue = [&](const IR::Value& value, bool next_foreign) {
++        if (!value.IsImmediate() && visited[next_foreign].insert(value.InstRecursive()).second) {
++            pending.emplace_back(value.InstRecursive(), next_foreign);
+         }
+     };
+     for (size_t next = 0; next < pending.size(); ++next) {
+-        const IR::Inst* const inst{pending[next]};
++        const auto [inst, foreign] = pending[next];
+         switch (inst->GetOpcode()) {
+         case IR::Opcode::GetCbufU32:
+         case IR::Opcode::GetCbufU32x2: {
++            if (sources.contains(inst)) {
++                break;
++            }
+             const IR::Value index{inst->Arg(0)};
+             const IR::Value offset{inst->Arg(1)};
+             if (index.IsImmediate() && !offset.IsImmediate()) {
+@@ -1302,25 +1417,47 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
+             break;
+         }
+         case IR::Opcode::IAdd32:
+-        case IR::Opcode::Phi:
+             for (size_t arg = inst->NumArgs(); arg--;) {
+-                enqueue(inst->Arg(arg));
++                enqueue(inst->Arg(arg), foreign);
+             }
+             break;
++        case IR::Opcode::Phi: {
++            small_vector<size_t, 4> feasible;
++            for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
++                if (foreign || conditions.AllowsPhi(inst, arg)) {
++                    feasible.push_back(arg);
++                }
++            }
++            if (feasible.empty()) {
++                for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
++                    feasible.push_back(arg);
++                }
++            } else if (feasible.size() < inst->NumArgs()) {
++                result.pruned_at = conditions.current;
++            }
++            for (size_t idx = feasible.size(); idx--;) {
++                const size_t arg = feasible[idx];
++                enqueue(inst->Arg(arg), foreign || conditions.IsBackEdge(inst, arg));
++            }
++            break;
++        }
+         case IR::Opcode::SelectU32:
+-            enqueue(inst->Arg(1));
+-            enqueue(inst->Arg(2));
++            enqueue(inst->Arg(1), foreign);
++            enqueue(inst->Arg(2), foreign);
+             break;
+         case IR::Opcode::ShuffleIndex:
+             // A pointer made uniform (R2UR broadcasts the first active lane's value).
+-            enqueue(inst->Arg(0));
++            enqueue(inst->Arg(0), true);
+             break;
+         case IR::Opcode::CompositeExtractU32x2:
+             if (inst->Arg(1).IsImmediate() && inst->Arg(1).U32() == 0) {
+-                enqueue(inst->Arg(0));
++                enqueue(inst->Arg(0), foreign);
+             }
+             break;
+         case IR::Opcode::LoadGlobal64: {
++            if (sources.contains(inst)) {
++                break;
++            }
+             // A pointer loaded from the memory a constant buffer pointer points to (the binding
+             // reads it again for every dispatch and draw).
+             // The table address: a tracked low word, or a constant buffer pointer packed whole.
+@@ -1381,29 +1518,54 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
+                 candidates.push_back(pointer);
+                 dynamic = true;
+             };
+-            // Each holder, whether it was reached through a phi or select, and whether its value
+-            // can come from another iteration or lane
+-            small_vector<std::tuple<const IR::Inst*, bool, bool>, 4> holders{
+-                {holder_root, false, foreign_loads.contains(inst)}};
+-            std::array<std::unordered_set<const IR::Inst*>, 2> holder_visited;
+-            holder_visited[std::get<2>(holders.front())].insert(holder_root);
++            // Each holder, its accumulated byte offset, whether it was reached through a phi or
++            // select, and whether its value can come from another iteration or lane.
++            small_vector<std::tuple<const IR::Inst*, s64, bool, bool>, 4> holders{
++                {holder_root, static_cast<s64>(indirect), false, foreign_loads.contains(inst)}};
++            const auto holder_seen = [&](const IR::Inst* target, s64 off, bool next_foreign) {
++                for (const auto& [h, h_off, h_phi, h_foreign] : holders) {
++                    if (h == target && h_off == off && h_foreign == next_foreign) {
++                        return true;
++                    }
++                }
++                return false;
++            };
+             for (size_t pending_holder = 0; pending_holder < holders.size(); ++pending_holder) {
+-                const auto [holder, via_phi, foreign] = holders[pending_holder];
++                const auto [holder, offset, via_phi, foreign] = holders[pending_holder];
+                 const auto enqueue_holder = [&](const IR::Value& value, bool branch,
+-                                                bool back_edge = false) {
++                                                bool back_edge = false,
++                                                std::optional<s64> next_offset = std::nullopt) {
+                     const bool next_foreign{foreign || back_edge};
+-                    if (value.IsImmediate() ||
+-                        (holders.size() >= 8 &&
+-                         !holder_visited[next_foreign].contains(value.InstRecursive()))) {
++                    const s64 resolved_offset{next_offset.value_or(offset)};
++                    if (value.IsImmediate()) {
+                         table_complete = false;
+                         return;
+                     }
+-                    if (holder_visited[next_foreign].insert(value.InstRecursive()).second) {
+-                        holders.emplace_back(value.InstRecursive(), via_phi || branch,
+-                                             next_foreign);
++                    const IR::Inst* const target{value.InstRecursive()};
++                    if (holder_seen(target, resolved_offset, next_foreign)) {
++                        return;
++                    }
++                    if (holders.size() >= 8) {
++                        table_complete = false;
++                        return;
+                     }
++                    holders.emplace_back(target, resolved_offset, via_phi || branch, next_foreign);
+                 };
+                 switch (holder->GetOpcode()) {
++                case IR::Opcode::IAdd32: {
++                    const IR::Value lhs{holder->Arg(0)};
++                    const IR::Value rhs{holder->Arg(1)};
++                    if (lhs.IsImmediate() && !rhs.IsImmediate()) {
++                        enqueue_holder(rhs, false, false,
++                                       offset + static_cast<s64>(static_cast<s32>(lhs.U32())));
++                    } else if (rhs.IsImmediate() && !lhs.IsImmediate()) {
++                        enqueue_holder(lhs, false, false,
++                                       offset + static_cast<s64>(static_cast<s32>(rhs.U32())));
++                    } else {
++                        table_complete = false;
++                    }
++                    continue;
++                }
+                 case IR::Opcode::CompositeExtractU32x2:
+                     if (holder->Arg(1).IsImmediate() && holder->Arg(1).U32() == 0) {
+                         enqueue_holder(holder->Arg(0), false);
+@@ -1444,14 +1606,18 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
+                     table_complete = false;
+                     continue;
+                 }
+-                if (!holder->Arg(0).IsImmediate()) {
++                if (!holder->Arg(0).IsImmediate() || offset < 0 ||
++                    offset > static_cast<s64>(std::numeric_limits<u32>::max()) ||
++                    !Common::IsAligned(offset, 8)) {
+                     table_complete = false;
+                     continue;
+                 }
++                const u32 holder_indirect{static_cast<u32>(offset)};
+                 const u32 index{holder->Arg(0).U32()};
+                 if (holder->Arg(1).IsImmediate()) {
+-                    const StorageBufferAddr pointer{
+-                        .index = index, .offset = holder->Arg(1).U32(), .indirect = indirect};
++                    const StorageBufferAddr pointer{.index = index,
++                                                    .offset = holder->Arg(1).U32(),
++                                                    .indirect = holder_indirect};
+                     if (Common::IsAligned(pointer.offset, 8) &&
+                         env.IsCbufStorageBufferPointer(pointer.index, pointer.offset)) {
+                         add(pointer, via_phi || !holder_addr);
+@@ -1467,13 +1633,15 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
+                     CollectPointerSlots(holder->Arg(1), slots, slot_visited) && !slots.empty();
+                 for (const auto& [first, stride] : slots) {
+                     if (stride != 0) {
+-                        result.arrays.push_back(
+-                            {.first{.index = index, .offset = first, .indirect = indirect},
+-                             .stride = stride});
++                        result.arrays.push_back({.first{.index = index,
++                                                        .offset = first,
++                                                        .indirect = holder_indirect},
++                                                 .stride = stride});
+                     }
+                     for (u32 slot = 0; slot < (stride ? max_slots : 1U); ++slot) {
+-                        const StorageBufferAddr pointer{
+-                            .index = index, .offset = first + slot * stride, .indirect = indirect};
++                        const StorageBufferAddr pointer{.index = index,
++                                                        .offset = first + slot * stride,
++                                                        .indirect = holder_indirect};
+                         if (Common::IsAligned(pointer.offset, 8) &&
+                             env.IsCbufIndirectStorageBufferPointer(pointer.index, pointer.offset,
+                                                                    pointer.indirect)) {
+@@ -1489,39 +1657,52 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
+             break;
+         }
+     }
+-    // The pointer is in one input of an addition (the others are offsets), in every input of a phi
+-    // or select. A greatest fixed point: a phi reached again through a loop is complete when the
+-    // values entering the loop are.
+-    std::unordered_map<const IR::Inst*, bool> complete;
+-    for (const IR::Inst* const inst : pending) {
+-        complete.emplace(inst, true);
++    // The pointer is in one input of an addition (the others are offsets), in every feasible
++    // input of a phi or select. A greatest fixed point: a phi reached again through a loop is
++    // complete when the values entering the loop are.
++    std::array<std::unordered_map<const IR::Inst*, bool>, 2> complete;
++    for (const auto& [inst, foreign] : pending) {
++        complete[foreign].emplace(inst, true);
+     }
+-    const auto is_complete = [&](const IR::Value& value) {
+-        return !value.IsImmediate() && complete.at(value.InstRecursive());
++    const auto is_complete = [&](const IR::Value& value, bool next_foreign) {
++        return !value.IsImmediate() && complete[next_foreign].at(value.InstRecursive());
+     };
+     for (bool changed{true}; changed;) {
+         changed = false;
+-        for (const IR::Inst* const inst : pending) {
++        for (const auto& [inst, foreign] : pending) {
+             bool value{};
+             switch (inst->GetOpcode()) {
+             case IR::Opcode::IAdd32:
+-                value = is_complete(inst->Arg(0)) || is_complete(inst->Arg(1));
++                value = is_complete(inst->Arg(0), foreign) || is_complete(inst->Arg(1), foreign);
+                 break;
+-            case IR::Opcode::Phi:
+-                value = true;
++            case IR::Opcode::Phi: {
++                small_vector<size_t, 4> feasible;
+                 for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+-                    value &= is_complete(inst->Arg(arg));
++                    if (foreign || conditions.AllowsPhi(inst, arg)) {
++                        feasible.push_back(arg);
++                    }
++                }
++                if (feasible.empty()) {
++                    for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
++                        feasible.push_back(arg);
++                    }
++                }
++                value = true;
++                for (const size_t arg : feasible) {
++                    value &= is_complete(inst->Arg(arg),
++                                         foreign || conditions.IsBackEdge(inst, arg));
+                 }
+                 break;
++            }
+             case IR::Opcode::SelectU32:
+-                value = is_complete(inst->Arg(1)) && is_complete(inst->Arg(2));
++                value = is_complete(inst->Arg(1), foreign) && is_complete(inst->Arg(2), foreign);
+                 break;
+             case IR::Opcode::ShuffleIndex:
+-                value = is_complete(inst->Arg(0));
++                value = is_complete(inst->Arg(0), true);
+                 break;
+             case IR::Opcode::CompositeExtractU32x2:
+                 value = inst->Arg(1).IsImmediate() && inst->Arg(1).U32() == 0 &&
+-                        is_complete(inst->Arg(0));
++                        is_complete(inst->Arg(0), foreign);
+                 break;
+             default: {
+                 const auto source{sources.find(inst)};
+@@ -1529,13 +1710,13 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
+                 break;
+             }
+             }
+-            if (value != complete[inst]) {
+-                complete[inst] = value;
++            if (value != complete[foreign][inst]) {
++                complete[foreign][inst] = value;
+                 changed = true;
+             }
+         }
+     }
+-    result.complete = complete.at(low_addr.InstRecursive());
++    result.complete = complete[0].at(low_addr.InstRecursive());
+     return result;
+ }
+ 
+@@ -2340,7 +2521,7 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
+     StorageInfo info;
+     // Without 64-bit integers the backend cannot route global accesses among bound buffers.
+     info.bind_competing_loaded = host_info.support_int64;
+-    info.iterator_words = CollectIteratorWords(program);
++    info.iterator_words = CollectIteratorWords(program, conditions);
+     info.atomic_pointers = CollectAtomicPointers(program);
+     const auto collect = [&] {
+         for (IR::Block* const block : program.post_order_blocks) {
+diff --git a/src/shader_recompiler/ir_opt/ssa_rewrite_pass.cpp b/src/shader_recompiler/ir_opt/ssa_rewrite_pass.cpp
+index 35e7797e19896df84031fa0576c89baf9abcaca9..a1fc4f00e78397e5e521c5d8ea819c1653b000fe 100644
+--- a/src/shader_recompiler/ir_opt/ssa_rewrite_pass.cpp
++++ b/src/shader_recompiler/ir_opt/ssa_rewrite_pass.cpp
+@@ -319,7 +319,7 @@ private:
+         const size_t num_args{phi.NumArgs()};
+         for (size_t arg_index = 0; arg_index < num_args; ++arg_index) {
+             const IR::Value& op{phi.Arg(arg_index)};
+-            if (op.Resolve() == same.Resolve() || op == IR::Value{&phi}) {
++            if (op.Resolve() == same.Resolve() || op.Resolve() == IR::Value{&phi}) {
+                 // Unique value or self-reference
+                 continue;
+             }
+@@ -458,6 +458,51 @@ void SsaRewritePass(IR::Program& program) {
+     for (auto block = program.post_order_blocks.rbegin(); block != end; ++block) {
+         VisitBlock(pass, *block);
+     }
++    // Iteratively eliminate any Phi nodes that became trivial once loop back-edges were sealed
++    // and transitive incomplete Phis collapsed into Identity chains.
++    bool simplified{true};
++    while (simplified) {
++        simplified = false;
++        for (auto block = program.post_order_blocks.rbegin(); block != end; ++block) {
++            IR::Block::InstructionList& list{(*block)->Instructions()};
++            for (auto it = list.begin(); it != list.end();) {
++                IR::Inst& inst = *it++;
++                if (inst.GetOpcode() != IR::Opcode::Phi) {
++                    break;
++                }
++                IR::Value same;
++                bool trivial{true};
++                const size_t num_args{inst.NumArgs()};
++                for (size_t arg_index = 0; arg_index < num_args; ++arg_index) {
++                    const IR::Value op{inst.Arg(arg_index).Resolve()};
++                    if (op == same || op == IR::Value{&inst}) {
++                        continue;
++                    }
++                    if (!same.IsEmpty()) {
++                        trivial = false;
++                        break;
++                    }
++                    same = op;
++                }
++                if (!trivial) {
++                    continue;
++                }
++                list.erase(IR::Block::InstructionList::s_iterator_to(inst));
++                IR::Block::iterator reinsert_point{std::ranges::find_if_not(list, IR::IsPhi)};
++                if (same.IsEmpty()) {
++                    const IR::Opcode undef_op = (inst.Type() == IR::Type::U1)
++                                                    ? IR::Opcode::UndefU1
++                                                    : IR::Opcode::UndefU32;
++                    reinsert_point = (*block)->PrependNewInst(reinsert_point, undef_op);
++                    same = IR::Value{&*reinsert_point};
++                    ++reinsert_point;
++                }
++                list.insert(reinsert_point, inst);
++                inst.ReplaceUsesWith(same);
++                simplified = true;
++            }
++        }
++    }
+     for (auto block = program.post_order_blocks.rbegin(); block != end; ++block) {
+         for (IR::Inst& inst : (*block)->Instructions()) {
+             if (inst.GetOpcode() == IR::Opcode::Phi) {
+diff --git a/src/shader_recompiler/ir_opt/texture_pass.cpp b/src/shader_recompiler/ir_opt/texture_pass.cpp
+index d3b9655f7b09f9772929aef8950b3c0fbeb2e7e9..37e4a5c056d64746d89a52d4677aefae73d1241b 100644
+--- a/src/shader_recompiler/ir_opt/texture_pass.cpp
++++ b/src/shader_recompiler/ir_opt/texture_pass.cpp
+@@ -544,18 +544,35 @@ static inline bool IsTexturePixelFormatIntegerCached(Environment& env,
+ }
+ 
+ 
+-std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block);
+-static inline std::optional<ConstBufferAddr> TrackCached(const IR::Value& v, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
++struct TrackContext {
++    std::unordered_set<const IR::Inst*> active_track;
++    std::unordered_set<const IR::Inst*> active_try;
++    std::unordered_set<const IR::Inst*> failed;
++};
++
++std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block, TrackContext* ctx = nullptr);
++static inline std::optional<ConstBufferAddr> TrackCached(const IR::Value& v, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block, TrackContext* ctx = nullptr) {
++    TrackContext local_ctx;
++    if (ctx == nullptr) {
++        ctx = &local_ctx;
++    }
+     if (const IR::Inst* key = v.TryInstRecursive()) {
+         if (auto it = env.track_cache.find(key); it != env.track_cache.end()) return it->second;
+-        auto found = Track(v, env, host_info, block);
+-        if (found) env.track_cache.emplace(key, *found);
++        if (ctx->failed.contains(key)) return std::nullopt;
++        if (!ctx->active_track.insert(key).second) return std::nullopt;
++        auto found = Track(v, env, host_info, block, ctx);
++        ctx->active_track.erase(key);
++        if (found) {
++            env.track_cache.emplace(key, *found);
++        } else {
++            ctx->failed.insert(key);
++        }
+         return found;
+     }
+-    return Track(v, env, host_info, block);
++    return Track(v, env, host_info, block, ctx);
+ }
+ 
+-std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block);
++std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block, TrackContext* ctx = nullptr);
+ 
+ bool IsMemoryLoad(IR::Opcode opcode) {
+     switch (opcode) {
+@@ -632,7 +649,11 @@ bool ReachesOutsideLoads(const IR::Value& value, const IR::Inst* target, const I
+     return false;
+ }
+ 
+-std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
++std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block, TrackContext* ctx) {
++    TrackContext local_ctx;
++    if (ctx == nullptr) {
++        ctx = &local_ctx;
++    }
+     // A value loaded from memory is not a constant buffer word, whatever its address is built
+     // from: the search does not look into a load's operands (a handle read from a storage
+     // buffer would otherwise be taken from the buffer's address in the constant buffer).
+@@ -647,8 +668,12 @@ std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, c
+     while (!queue.empty()) {
+         const IR::Inst* const inst{queue.front()};
+         queue.pop();
+-        if (const std::optional result = TryGetConstBuffer(inst, env, host_info, block)) {
+-            return result;
++        if (!ctx->failed.contains(inst) && ctx->active_try.insert(inst).second) {
++            const std::optional result = TryGetConstBuffer(inst, env, host_info, block, ctx);
++            ctx->active_try.erase(inst);
++            if (result) {
++                return result;
++            }
+         }
+         if (IsMemoryLoad(inst->GetOpcode()) || IsCbufLoad(inst->GetOpcode())) {
+             continue;
+@@ -667,6 +692,22 @@ std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, c
+         if (IsTextureInstruction(*inst) || IsFloatValue(*inst)) {
+             continue;
+         }
++        // Handle-combining operations (OR / BFI) whose TryGetConstBuffer returned nullopt combine
++        // non-cbuf operands (e.g. LoadStorage32(ssbo, off) | GetCbufU32(0, 0xc0)). Walking past
++        // them would drop one half and misbind the standalone sampler word instead of letting
++        // MakeInst delegate to BuildHandleProgram.
++        if (inst->GetOpcode() == IR::Opcode::BitwiseOr32 ||
++            inst->GetOpcode() == IR::Opcode::BitFieldInsert) {
++            size_t non_imm{};
++            for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
++                if (!ResolveConditionalPhi(inst->Arg(arg), block).IsImmediate()) {
++                    ++non_imm;
++                }
++            }
++            if (non_imm >= 2) {
++                continue;
++            }
++        }
+         for (size_t arg = inst->NumArgs(); arg--;) {
+             const IR::Value arg_value{ResolveConditionalPhi(inst->Arg(arg), block)};
+             if (arg_value.IsImmediate()) {
+@@ -885,6 +926,121 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
+     case IR::Opcode::GetCbufU32:
+     case IR::Opcode::LoadStorage32:
+         return load_word(inst, 0);
++    case IR::Opcode::LoadSharedU32: {
++        // Trace a dominating WriteSharedU32 at the same shared-memory offset within the same
++        // block or a chain of single-predecessor dominating blocks, aborting at any barrier,
++        // shared atomic, or potentially aliasing shared store.
++        const IR::Value load_off{inst->Arg(0)};
++        auto shared_write_size = [](IR::Opcode op) -> u32 {
++            switch (op) {
++            case IR::Opcode::WriteSharedU8: return 1u;
++            case IR::Opcode::WriteSharedU16: return 2u;
++            case IR::Opcode::WriteSharedU32: return 4u;
++            case IR::Opcode::WriteSharedU64: return 8u;
++            case IR::Opcode::WriteSharedU128: return 16u;
++            default: return 0u;
++            }
++        };
++        auto is_shared_barrier_or_atomic = [](IR::Opcode op) -> bool {
++            switch (op) {
++            case IR::Opcode::Barrier:
++            case IR::Opcode::WorkgroupMemoryBarrier:
++            case IR::Opcode::DeviceMemoryBarrier:
++            case IR::Opcode::BarrierVoteInit:
++            case IR::Opcode::BarrierVote:
++            case IR::Opcode::VotedBarrier:
++            case IR::Opcode::SharedAtomicIAdd32:
++            case IR::Opcode::SharedAtomicSMin32:
++            case IR::Opcode::SharedAtomicUMin32:
++            case IR::Opcode::SharedAtomicSMax32:
++            case IR::Opcode::SharedAtomicUMax32:
++            case IR::Opcode::SharedAtomicInc32:
++            case IR::Opcode::SharedAtomicDec32:
++            case IR::Opcode::SharedAtomicAnd32:
++            case IR::Opcode::SharedAtomicOr32:
++            case IR::Opcode::SharedAtomicXor32:
++            case IR::Opcode::SharedAtomicExchange32:
++            case IR::Opcode::SharedAtomicExchange64:
++                return true;
++            default:
++                return false;
++            }
++        };
++        auto offsets_exact_match = [](const IR::Value& a, const IR::Value& b) -> bool {
++            if (a.IsImmediate() && b.IsImmediate()) {
++                return a.U32() == b.U32();
++            }
++            if (!a.IsImmediate() && !b.IsImmediate()) {
++                return a.InstRecursive() == b.InstRecursive();
++            }
++            return false;
++        };
++        auto find_owner_block = [&](const IR::Block* start_blk,
++                                    const IR::Inst* target) -> const IR::Block* {
++            if (start_blk == nullptr) return nullptr;
++            std::unordered_set<const IR::Block*> seen;
++            std::queue<const IR::Block*> q;
++            seen.insert(start_blk);
++            q.push(start_blk);
++            size_t visited_cnt = 0u;
++            while (!q.empty() && visited_cnt < 32u) {
++                const IR::Block* cur = q.front();
++                q.pop();
++                ++visited_cnt;
++                for (const IR::Inst& cur_inst : *cur) {
++                    if (&cur_inst == target) return cur;
++                }
++                for (const IR::Block* pred : cur->ImmPredecessors()) {
++                    if (pred != nullptr && seen.insert(pred).second) {
++                        q.push(pred);
++                    }
++                }
++            }
++            return nullptr;
++        };
++        const IR::Block* cur_blk = find_owner_block(block, inst);
++        std::unordered_set<const IR::Block*> visited_blks;
++        bool need_skip_after = true;
++        for (int hop = 0; hop < 16 && cur_blk != nullptr; ++hop) {
++            if (!visited_blks.insert(cur_blk).second) break;
++            bool seen_target = !need_skip_after;
++            for (auto it = cur_blk->rbegin(); it != cur_blk->rend(); ++it) {
++                const IR::Inst* prev = &*it;
++                if (!seen_target) {
++                    if (prev == inst) seen_target = true;
++                    continue;
++                }
++                const IR::Opcode pop = prev->GetOpcode();
++                if (is_shared_barrier_or_atomic(pop)) {
++                    g_handle_failure = inst->GetOpcode();
++                    return false;
++                }
++                const u32 wsz = shared_write_size(pop);
++                if (wsz == 0u) continue;
++                const IR::Value w_off{prev->Arg(0)};
++                if (pop == IR::Opcode::WriteSharedU32 && offsets_exact_match(w_off, load_off)) {
++                    return BuildHandleProgram(prev->Arg(1), code, budget, cur_blk);
++                }
++                if (load_off.IsImmediate() && w_off.IsImmediate()) {
++                    const u64 l0 = load_off.U32();
++                    const u64 l1 = l0 + 4ull;
++                    const u64 w0 = w_off.U32();
++                    const u64 w1 = w0 + wsz;
++                    if (w1 <= l0 || w0 >= l1) {
++                        continue; // Provably disjoint shared-memory write.
++                    }
++                }
++                g_handle_failure = inst->GetOpcode();
++                return false;
++            }
++            need_skip_after = false;
++            const auto preds = cur_blk->ImmPredecessors();
++            if (preds.size() != 1u) break;
++            cur_blk = preds[0];
++        }
++        g_handle_failure = inst->GetOpcode();
++        return false;
++    }
+     case IR::Opcode::CompositeExtractU32x2:
+     case IR::Opcode::CompositeExtractU32x3:
+     case IR::Opcode::CompositeExtractU32x4: {
+@@ -1239,13 +1395,13 @@ std::optional<u32> TryGetConstant(IR::Value& value, Environment& env) {
+     return ReadCbufCached(env, index_number, offset_number);
+ }
+ 
+-std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
++std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block, TrackContext* ctx) {
+     switch (inst->GetOpcode()) {
+     default:
+         return std::nullopt;
+     case IR::Opcode::BitwiseOr32: {
+-        std::optional lhs{TrackCached(inst->Arg(0), env, host_info, block)};
+-        std::optional rhs{TrackCached(inst->Arg(1), env, host_info, block)};
++        std::optional lhs{TrackCached(inst->Arg(0), env, host_info, block, ctx)};
++        std::optional rhs{TrackCached(inst->Arg(1), env, host_info, block, ctx)};
+         if (!lhs || !rhs) {
+             return std::nullopt;
+         }
+@@ -1277,7 +1433,7 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
+         if (!shift.IsImmediate()) {
+             return std::nullopt;
+         }
+-        std::optional lhs{TrackCached(inst->Arg(0), env, host_info, block)};
++        std::optional lhs{TrackCached(inst->Arg(0), env, host_info, block, ctx)};
+         if (lhs) {
+             lhs->shift_left = shift.U32();
+         }
+@@ -1305,7 +1461,7 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
+                 return std::nullopt;
+             } while (false);
+         }
+-        std::optional lhs{TrackCached(op1, env, host_info, block)};
++        std::optional lhs{TrackCached(op1, env, host_info, block, ctx)};
+         if (lhs) {
+             lhs->shift_left = static_cast<u32>(std::countr_zero(op2.U32()));
+         }
+@@ -1337,12 +1493,12 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
+             vec_inst->GetOpcode() == IR::Opcode::CompositeConstructU32x3 ||
+             vec_inst->GetOpcode() == IR::Opcode::CompositeConstructU32x4) {
+             if (elem < vec_inst->NumArgs()) {
+-                return TrackCached(vec_inst->Arg(elem), env, host_info, block);
++                return TrackCached(vec_inst->Arg(elem), env, host_info, block, ctx);
+             }
+             return std::nullopt;
+         }
+         if (vec_inst->GetOpcode() == IR::Opcode::GetCbufU32x2) {
+-            std::optional addr{TryGetConstBuffer(vec_inst, env, host_info, block)};
++            std::optional addr{TryGetConstBuffer(vec_inst, env, host_info, block, ctx)};
+             if (!addr) {
+                 return std::nullopt;
+             }
+@@ -1566,7 +1722,7 @@ public:
+           texture_descriptors{texture_descriptors_}, image_descriptors{image_descriptors_} {}
+ 
+     u32 Add(const TextureBufferDescriptor& desc) {
+-        return Add(texture_buffer_descriptors, desc, [&desc](const auto& existing) {
++        const u32 index{Add(texture_buffer_descriptors, desc, [&desc](const auto& existing) {
+             return desc.cbuf_index == existing.cbuf_index &&
+                    desc.cbuf_offset == existing.cbuf_offset &&
+                    desc.shift_left == existing.shift_left &&
+@@ -1576,7 +1732,9 @@ public:
+                    desc.count == existing.count && desc.size_shift == existing.size_shift &&
+                    desc.has_secondary == existing.has_secondary &&
+                    desc.handle_program == existing.handle_program;
+-        });
++        })};
++        texture_buffer_descriptors[index].is_integer |= desc.is_integer;
++        return index;
+     }
+ 
+     u32 Add(const ImageBufferDescriptor& desc) {
+@@ -1972,8 +2130,10 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
+         }
+         default:
+             if (flags.type == TextureType::Buffer) {
++                const bool is_integer{is_texture_pixel_format_integer(cbuf)};
+                 index = descriptors.Add(TextureBufferDescriptor{
+                     .has_secondary = cbuf.has_secondary,
++                    .is_integer = is_integer,
+                     .cbuf_index = cbuf.index,
+                     .cbuf_offset = cbuf.offset,
+                     .shift_left = cbuf.shift_left,
+@@ -1984,6 +2144,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
+                     .size_shift = size_shift,
+                     .handle_program = cbuf.handle_program,
+                 });
++                flags.is_integer.Assign(is_integer ? 1 : 0);
+             } else {
+                 count = std::min(count, sampled_dynamic_cap);
+                 // Depth-compare sampling returns a float in Vulkan, so its image must be float
+diff --git a/src/shader_recompiler/shader_info.h b/src/shader_recompiler/shader_info.h
+index 702bd7185bf007171e79e36482703f5d55139205..f18f634d71d666151fdd2d57ca83dc2208471dc2 100644
+--- a/src/shader_recompiler/shader_info.h
++++ b/src/shader_recompiler/shader_info.h
+@@ -186,6 +186,7 @@ struct StorageBufferDescriptor {
+ 
+ struct TextureBufferDescriptor {
+     bool has_secondary;
++    bool is_integer{};
+     u32 cbuf_index;
+     u32 cbuf_offset;
+     u32 shift_left;

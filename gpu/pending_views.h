@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "gpu/image_registry.h"
@@ -15,6 +18,7 @@ struct PendingView {
     uint8_t format;
     uint8_t component;
     bool array;
+    VkFormat want_vk_fmt = VK_FORMAT_UNDEFINED;
 };
 
 template<uint32_t Capacity>

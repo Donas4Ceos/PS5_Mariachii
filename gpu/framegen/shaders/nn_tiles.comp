@@ -6,7 +6,7 @@
 // the fewest mismatches (the smallest move when equal). Written per tile: displacement x, y, mismatch fraction at the best,
 // mismatch fraction without moving.
 //
-// Copyright (C) 2026 Mihawk
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-or-later
 layout(local_size_x = 64) in;
 layout(binding = 0) uniform sampler2D frame0;

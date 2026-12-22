@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: MIT
 //
 // Switch 2 Direct Memory & Scene Transition Benchmark (`dm_scene_transition.nro`):
@@ -950,12 +951,48 @@ static void shutdown_app(App *a) {
     vkDestroyInstance(a->instance, NULL);
 }
 
+// Exercise every constituent 16 KiB mapping, including the edges of a 64 KiB guest unit.
+static bool page_marks(uint8_t *base, size_t units, bool write_marks) {
+    for (size_t step = 0; step < units; ++step) {
+        const size_t i = write_marks ? step : units - 1u - step;
+        volatile uint64_t *page = (volatile uint64_t *)(base + i * 65536u);
+        for (size_t q = 0; q < 4; ++q) {
+            const uint64_t marker = 0xC11DD00D00000000ULL | (i << 8) | q;
+            const size_t pos = q * 2048u;
+            if (write_marks) {
+                page[pos] = marker;
+                page[pos + 2047u] = ~marker;
+            } else if (page[pos] != marker || page[pos + 2047u] != ~marker) {
+                printf("dm_scene_transition: corrupted unit %zu region %zu\n", i, q);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static int page_probe(void) {
+    const size_t units = 288u * 16u;
+    void *raw = malloc((units + 1u) * 65536u);
+    if (!raw) return 1;
+    uint8_t *base = (uint8_t *)(((uintptr_t)raw + 65535u) & ~(uintptr_t)65535u);
+    const bool ok = page_marks(base, units, true) && page_marks(base, units, false);
+    free(raw);
+    if (!ok) return 1;
+    FILE *fp = fopen("sdmc:/dm_page_probe.txt", "w");
+    if (!fp) return 1;
+    fputs("PAGE_PROBE_OK\n", fp);
+    return fclose(fp) != 0;
+}
+
 int main(int argc, char *argv[]) {
     bool ctest_mode = false;
     bool ui_load_mode = false;
     bool heavy_frag_mode = false;
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--ctest") == 0) {
+        if (strcmp(argv[i], "--page-probe") == 0) {
+            return page_probe();
+        } else if (strcmp(argv[i], "--ctest") == 0) {
             ctest_mode = true;
         } else if (strcmp(argv[i], "--ui-load") == 0) {
             ui_load_mode = true;
@@ -973,6 +1010,7 @@ int main(int argc, char *argv[]) {
     init_app(&app);
 
     uint8_t *frag_raw = NULL;
+    uint8_t *frag_heap = NULL;
     const size_t frag_blocks = 96u;
     const size_t kBlock2M = 2ull * 1024ull * 1024ull;
     const size_t frag_bytes = frag_blocks * kBlock2M;
@@ -985,7 +1023,7 @@ int main(int argc, char *argv[]) {
             printf("dm_scene_transition: frag_raw malloc failed\n");
             exit(1);
         }
-        uint8_t *frag_heap = (uint8_t *)(((uintptr_t)frag_raw + (kBlock2M - 1ull)) & ~(uintptr_t)(kBlock2M - 1ull));
+        frag_heap = (uint8_t *)(((uintptr_t)frag_raw + (kBlock2M - 1ull)) & ~(uintptr_t)(kBlock2M - 1ull));
         uint64_t frng = 0xCAFEBABE12345678ULL;
         for (size_t blk = 0; blk < frag_blocks; ++blk) {
             for (size_t sub = 0; sub < 32; ++sub) {
@@ -1001,6 +1039,7 @@ int main(int argc, char *argv[]) {
                 }
             }
         }
+        page_marks(frag_heap, frag_blocks * 32u, true);
     }
 
     SceneAssets scene;
@@ -1035,6 +1074,7 @@ int main(int argc, char *argv[]) {
     // Phase 3: Fresh Scene 2 mixed allocation (24 MiB comp + 32 MiB ent heap + 4 comp + 6 ent textures = 96 MiB)
     allocate_scene_assets(&app, &scene, 24, 32, 4, 6, 0xFFEEDDCCBBAA9988ULL);
     const uint64_t csum2 = scene.checksum;
+    if (frag_heap && !page_marks(frag_heap, frag_blocks * 32u, false)) return 1;
 
     // Render Scene 2 active 3D frames (Cobalt Cyan RGB(25, 175, 235))
     bool wrote_result = false;

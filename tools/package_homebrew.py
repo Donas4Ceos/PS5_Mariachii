@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
 """Stage reviewed launcher and PS5 artwork and produce a reproducible homebrew ZIP."""
 import argparse
 import hashlib
@@ -23,12 +25,12 @@ LICENSES = (
 )
 STATIC_UI = (
     "dual.m3d.zst", "joy.m3d.zst", "pro.m3d.zst", "Controllers.txt",
-    "x-mark.png", "LICENSE-bootstrap-icons.txt",
+    "x-mark.png", "overlay.png", "LICENSE-bootstrap-icons.txt",
     "glyphs.png", "rewards.png", "portraits.png", "mihawk.png", "flags.png", "LICENSE-flag-icons.txt",
     "portraits-fiesta.png", "portraits-legends.png", "portraits-snacks.png", "portraits-space.png",
     "window-seat.ogg", "star-quilt.ogg", "rainy-arcade.ogg", "tiny-tram.ogg",
     "LICENSE-octicons.txt", "gamedb.cc0", "GameDB.txt", "LICENSE-GameDB.txt",
-    "titles-latin.zst", "titles-cjk.zst", "titles-thai.zst",
+    "titles-latin.zst", "titles-cjk.zst", "titles-thai.zst", "titles-arabic.zst",
 )
 RUNTIME = (
     "eboot.bin", "sce_module/libc.prx",
@@ -56,9 +58,47 @@ def check_title(data):
     if not isinstance(param, dict) or param.get("titleId") != TITLE or \
             param.get("contentId") != f"IV0000-{TITLE}_00-PS5MARIACHII0000":
         raise ValueError(f"Expected the Mariachii title and content IDs for {TITLE}")
+    if param.get("applicationDrmType") != "free":
+        raise ValueError("Expected applicationDrmType='free' in sce_sys/param.json (prevents PS5 Home padlock)")
     version = param.get("contentVersion")
     if not isinstance(version, str) or not re.fullmatch(r"[0-9]{2}\.[0-9]{3}\.[0-9]{3}", version):
         raise ValueError("Expected a PS5 contentVersion in NN.NNN.NNN format")
+    return version
+
+
+def display_version(version, releases=ROOT / "docs/releases"):
+    # Only use release headers from this package series. Ignore links to other
+    # versions in the body and drafts for builds newer than this one.
+    series, serial = version.rsplit(".", 1)
+    labels = {}
+    for path in releases.glob("*.md"):
+        with path.open(encoding="utf-8") as source:
+            header = source.read(2048)
+        match = re.search(r"^# Mariachii (Alpha [0-9]+(?:\.[0-9]+)*)[ \t]*\n\s*"
+                          r"\*\*[^*\n]*?(?<![0-9.])([0-9]{2}\.[0-9]{3}\.[0-9]{3})[ \t]*\*\*",
+                          header, re.M)
+        if match and match[2].startswith(series + ".") and match[2] <= version:
+            labels.setdefault(match[2], set()).add(match[1])
+
+    # Tags are fixed-width. Continue from the most recent named build even
+    # when a new Alpha major starts partway through the same PS5 sequence.
+    if labels:
+        tag = max(labels)
+        if len(labels[tag]) != 1:
+            raise ValueError(f"Conflicting Alpha release names for {tag}")
+        name = labels[tag].pop()
+        steps = int(serial) - int(tag.rsplit(".", 1)[1])
+    else:
+        major, middle = map(int, series.split("."))
+        if not major or middle or not int(serial):
+            return version
+        name, steps = f"Alpha {major}", int(serial) - 1
+    if not steps:
+        return name
+    if "." in name:
+        name, suffix = name.rsplit(".", 1)
+        steps += int(suffix)
+    return f"{name}.{steps}"
 
 
 def read(root, relative):
@@ -132,8 +172,12 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check", action="store_true", help="verify the existing archive without writing")
     modes.add_argument("--title-id", action="store_true", help="print the validated install folder name")
+    modes.add_argument("--display-version", action="store_true", help="print the performance overlay version")
     args = parser.parse_args()
-    check_title(read(ROOT, SOURCES["sce_sys/param.json"]))
+    version = check_title(read(ROOT, SOURCES["sce_sys/param.json"]))
+    if args.display_version:
+        print(display_version(version))
+        return
     if args.title_id:
         print(TITLE)
         return

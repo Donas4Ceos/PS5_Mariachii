@@ -1,9 +1,13 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <pthread.h>
 #include <string>
 #include <unordered_map>
@@ -42,7 +46,7 @@ struct VdecOutputInfo {
 // overtaken-frame dropping, and Tegra NV12/RGBA/block-linear output.
 class Nx2VideoEngine {
 public:
-    static constexpr size_t kMaxQueuedInputs = 8u;
+    static constexpr size_t kMaxQueuedInputs = 24u;
     static constexpr size_t kMaxDecodedAhead = 3u;
 
     using ResolveImageFn = bool (*)(uint32_t image_id, VdecImageTarget* out, void* user);
@@ -95,6 +99,13 @@ public:
     uint32_t CompletedSyncpt() const { return syncpt_cur_.load(std::memory_order_acquire); }
     uint32_t HandedSyncpt() const { return handed_.load(std::memory_order_acquire); }
     uint64_t DecodedFrames() const { return frames_decoded_.load(std::memory_order_relaxed); }
+    std::string FormatDebugState() const;
+#ifdef MARIACHII_HOST_BUILD
+    void TestStepPostEosDrainForUnitTest(bool force_elapsed);
+    size_t TestOutputCount() const;
+    bool TestSyncptWaiterPending() const;
+    size_t TestFreeImgCount() const;
+#endif
 
 private:
     struct InputPacket {
@@ -140,7 +151,7 @@ private:
     uint64_t flush_gen_ = 0;
     bool stream_ended_ = false;
     bool end_queued_ = false;
-    bool has_post_eos_waiter_ = false;
+    bool syncpt_waiter_pending_ = false;
     int64_t eos_reached_us_ = 0;
     std::string codec_mime_;
     std::vector<uint8_t> config_data_;
@@ -172,6 +183,7 @@ private:
     uint64_t last_acquire_interval_us_ = 0;
 
     std::deque<InputPacket> inputs_;
+    std::optional<InputPacket> held_input_;
     std::deque<DecodedPic> decoded_;
     std::vector<uint32_t> registered_imgs_;
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> release_fences_;

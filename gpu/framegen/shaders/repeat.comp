@@ -2,7 +2,7 @@
 // PS5_FrameGen - baseline "repeat": the previous frame, unchanged. What a
 // display shows with no generator at all; the floor every method must beat.
 //
-// Copyright (C) 2026 Mihawk
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-or-later
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"

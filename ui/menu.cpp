@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "ui/menu.h"
 #include "ui/artwork.h"
 #include "ui/library_model.h"
@@ -267,7 +270,7 @@ int Menu::RowCount() const {
         case Page::Saves: return 3 + int(saves_.copies.size());
         case Page::Artwork: return 4;
         case Page::Rewards: return 3;
-        case Page::Overlay: return 4;
+        case Page::Overlay: return 6;
         case Page::Audio: return 5;
         case Page::Songs: return static_cast<int>(kMenuSongs.size());
         case Page::Display: return 11;
@@ -313,6 +316,10 @@ void Menu::ChangeOption(int step) {
             cfg_.overlay_pos = static_cast<OverlayPos>(cycle(static_cast<uint32_t>(cfg_.overlay_pos), 4));
         if (row_ == 2) slider(cfg_.overlay_opacity_pct, 5, 45, 96);
         if (row_ == 3) cfg_.overlay_hotkey = cycle(cfg_.overlay_hotkey, 3);
+        if (row_ == 4) cfg_.overlay_theme = static_cast<OverlayTheme>(cycle(static_cast<unsigned>(cfg_.overlay_theme), 2));
+        if (row_ == 5)
+            slider(cfg_.overlay_size_pct, MariachiiConfig::kOverlaySizeStep,
+                   MariachiiConfig::kMinOverlaySize, MariachiiConfig::kMaxOverlaySize);
     } else if (page_ == Page::Display) {
         if (row_ == 0) toggle(cfg_.vsync_locked_60);
         if (row_ == 1) {
@@ -462,15 +469,8 @@ MenuAction Menu::Confirm() {
         GoTo(Page::FrameGenSetup);
     } else if (page_ == Page::FrameGenSetup) {
         RefreshLsfg4Status();
-        if (lsfg4_info_.IsReady()) {
-            sound_ = MenuSound::Confirm;
-            Notify("LSFG 4 DLL detected and verified");
-        } else {
-            sound_ = MenuSound::Notice;
-            Notify(lsfg4_info_.status == gpu::Lsfg4Status::OlderVersionLsfg3Only
-                       ? "Update Lossless Scaling to 3.3+ for LSFG 4"
-                       : "Lossless.dll not found in framegen folder");
-        }
+        sound_ = lsfg4_info_.IsReady() ? MenuSound::Confirm : MenuSound::Notice;
+        Notify(Lsfg4Label(true));
     } else if (page_ == Page::Display && row_ == 10) {
         GoTo(Page::ClearArtwork);
     } else if (page_ == Page::About || page_ == Page::Licenses) Back();
@@ -480,6 +480,19 @@ MenuAction Menu::Confirm() {
 
 void Menu::RefreshLsfg4Status() {
     lsfg4_info_ = gpu::InspectLsfg4Directory(cfg_.data_root);
+}
+
+const char* Menu::Lsfg4Label(bool detailed) const {
+    const auto& words = Words(cfg_.interface_language);
+    switch (lsfg4_info_.status) {
+        case gpu::Lsfg4Status::Ready: return detailed ? words.dll_verified : words.dll_ready;
+        case gpu::Lsfg4Status::OlderVersionLsfg3Only: return detailed ? words.dll_update : words.dll_old;
+        case gpu::Lsfg4Status::ReadError: return words.dll_read;
+        case gpu::Lsfg4Status::InvalidPe: return words.dll_invalid;
+        case gpu::Lsfg4Status::IncompleteShaders: return words.dll_incomplete;
+        case gpu::Lsfg4Status::Missing: return words.dll_missing;
+    }
+    return words.dll_missing;
 }
 
 MenuAction Menu::UpdateKeyboard(const MenuInput& in) {
@@ -664,7 +677,14 @@ MenuAction Menu::Step(const MenuInput& in, float now) {
     const auto model = view_.model;
     const int tab = tab_, index = index_;
     sound_ = MenuSound::None;
-    const auto result = HandleInput(in, now);
+    auto navigation = in;
+    // Follow the visible order without changing physical bindings, the test
+    // viewer, or the fixed Latin key grid.
+    const bool fixed_order = page_ == Page::Search || page_ == Page::Rename || page_ == Page::NewName ||
+                             page_ == Page::Test || page_ == Page::Bind;
+    if (Mirrored() && !fixed_order && in.X())
+        navigation.directions ^= PadMap::masks[14] | PadMap::masks[15];
+    const auto result = HandleInput(navigation, now);
     if (!cfg_.NeedsDownloadNotice()) notice_drawn_ = false;
     if (result != MenuAction::None) sound_ = MenuSound::Confirm;
     if (sound_ == MenuSound::None) {
@@ -770,7 +790,7 @@ MenuAction Menu::HandleInput(const MenuInput& in, float now) {
             if (in.Tap(0)) return Confirm();
             if (page_ == Page::GameLanguage)
                 row_ = browse::Move(row_, dx, dy, std::size(kGameGrid), kGameColumns);
-            else row_ = browse::Move(row_, dx, dy, kInterfaceCount, 4);
+            else row_ = browse::Move(row_, dx, dy, kInterfaceCount, kInterfaceColumns);
         } else if (page_ == Page::Profile) {
             const int shift = int(in.Tap(5)) - int(in.Tap(4));
             const int group = candidate_ / kAvatarsPerGroup;

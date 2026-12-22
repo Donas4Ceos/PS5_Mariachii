@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 // mbedTLS hardware entropy for native Home downloads. The Payload SDK's
 // arc4random shim is non-cryptographic. Fail closed without hardware support.
 #include <cpuid.h>

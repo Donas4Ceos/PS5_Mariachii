@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include <atomic>
@@ -29,8 +32,16 @@ public:
     bool Init(ConsumedCallback on_consumed = nullptr, void* user = nullptr);
     void Shutdown();
 
-    // Appends interleaved stereo S16LE frames into the output ring (non-blocking).
+    // Appends interleaved stereo S16LE frames into the primary output ring (audout / direct, non-blocking).
     void PushStereoS16(const int16_t* interleaved_lr, size_t stereo_frames);
+    // Appends interleaved stereo S16LE frames into the independent auxiliary ring (audren, non-blocking).
+    void PushAuxStereoS16(const int16_t* interleaved_lr, size_t stereo_frames);
+    // Clears only the auxiliary ring (e.g. when reopening the audio renderer session).
+    void ClearAux();
+
+    // Pops up to `max_frames` interleaved stereo S16LE frames, summing active main and aux rings
+    // with int16 saturation. Used by the PS5 output thread and host unit tests.
+    size_t PopMixedGrain(int16_t* out_grain, size_t max_frames);
 
     // Optional volume scale [0.0 .. 1.0].
     void SetMasterVolume(float vol);
@@ -40,8 +51,25 @@ public:
     uint64_t TotalFramesOutput() const { return frames_output_.load(std::memory_order_relaxed); }
     uint64_t UnderrunGrains() const { return underrun_grains_.load(std::memory_order_relaxed); }
     size_t BufferedFrames() const;
+    size_t AuxBufferedFrames() const;
 
 private:
+    struct RingChannel {
+        int16_t samples[kRingFrames * kChannels]{};
+        size_t read_pos = 0;
+        size_t write_pos = 0;
+        size_t buffered = 0;
+
+        void Reset() {
+            read_pos = 0;
+            write_pos = 0;
+            buffered = 0;
+        }
+        void Push(const int16_t* interleaved_lr, size_t stereo_frames, size_t max_latency_frames);
+        size_t Pop(int16_t* out, size_t max_frames);
+    };
+
+    void PushChannel(RingChannel& ch, const int16_t* interleaved_lr, size_t stereo_frames);
     static void* ThreadEntry(void* arg);
     void ThreadLoop();
 
@@ -52,10 +80,8 @@ private:
     std::atomic<bool> stop_{false};
 
     mutable pthread_mutex_t ring_mtx_ = PTHREAD_MUTEX_INITIALIZER;
-    int16_t ring_[kRingFrames * kChannels]{};
-    size_t read_pos_ = 0;
-    size_t write_pos_ = 0;
-    size_t buffered_ = 0;
+    RingChannel main_ring_{};
+    RingChannel aux_ring_{};
 
     std::atomic<float> master_vol_{1.0f};
     std::atomic<uint64_t> frames_pushed_{0};

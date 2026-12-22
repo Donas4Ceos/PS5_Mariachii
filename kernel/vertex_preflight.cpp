@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: MIT
 #include "kernel/ipc_hle.h"
 #include "platform/ps5/log.h"
@@ -116,11 +117,14 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
         }
         return true;
     };
-    for (uint32_t di = begin; di < end; ++di) {
+    auto process_range = [&](uint32_t r_begin, uint32_t r_end) {
+    for (uint32_t di = r_begin; di < r_end; ++di) {
         const auto& d = ctx->input.draws[di];
         if (di >= ctx->input.count) {
             ctx->out[di].vb_mask = 0;
             ctx->out[di].vb_split_mask = 0;
+            ctx->out[di].vb_presnap_mask = 0;
+            ctx->out[di].ib_presnap = 0;
             ctx->out[di].ib_in_span = 0;
             ctx->out[di].ib_u8_widen = 0;
             ctx->out[di].needs_serial = 0;
@@ -128,9 +132,10 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
             ctx->out[di].vb_vertex_bias = 0;
             continue;
         }
+        const auto& dr = ctx->input.resources[di];
         if constexpr (!Early) {
-            if (ctx->translations_valid && di < ctx->prepared && d.pass_index < plan.pass_count &&
-                plan.matching[d.pass_index]) {
+            if (dr.vb_snap == nullptr && ctx->translations_valid && di < ctx->prepared &&
+                d.pass_index < plan.pass_count && plan.matching[d.pass_index]) {
                 const auto& cand = plan.candidates[di];
                 if (cand.pid != 0 && cand.geometry) {
                     const auto* rng = (cand.index != gpu::IndexPlan::kNone)
@@ -144,7 +149,6 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                 }
             }
         }
-        const auto& dr = ctx->input.resources[di];
         const auto& st = dr.State();
         if constexpr (Early) {
             if (d.pass_index != plan.last_pass && d.pass_index < ctx->input.pass_count &&
@@ -343,8 +347,12 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
         // shrinks typical multi-MiB shared VBs down to just the drawn submesh [min_v .. max_v] (3x+ less VRAM/copy!).
         int32_t vb_bias = 0;
         int32_t cand_bias = 0;
+        uint64_t bias_cpu[gpu::kMaxVbStreams]{};
+        uint64_t bias_span[gpu::kMaxVbStreams]{};
+        uint16_t bias_cached_mask = 0u;
         if ((!vs_uses_vid || pid == 0) && dr.indexed && dr.indirect_gpu_va == 0 &&
-            dr.hle_bv_off == UINT32_MAX && ib_has_minmax && dr.vb_valid_mask != 0) {
+            dr.hle_bv_off == UINT32_MAX && ib_has_minmax && dr.vb_valid_mask != 0 &&
+            (dr.vb_snap == nullptr || (dr.vb_snap->vb_mask & static_cast<uint16_t>(~st.vb_instanced_mask)) == 0u)) {
             const int64_t smin = static_cast<int64_t>(dr.base_vertex) + static_cast<int64_t>(ib_mn);
             if (smin >= 256 && smin <= 0x3FFFFFFFll && static_cast<uint64_t>(smin) < mv) {
                 bool bias_ok = true;
@@ -355,6 +363,9 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                     const uint64_t boff = static_cast<uint64_t>(smin) * st.vb_stride[s];
                     const uint64_t qgva = dr.vb_gpu_va[s] + boff;
                     if (qgva >= last_vb_span_gva && qgva < last_vb_span_end) {
+                        bias_cpu[s] = last_vb_span_cpu + (qgva - last_vb_span_gva);
+                        bias_span[s] = last_vb_span_end - qgva;
+                        bias_cached_mask |= static_cast<uint16_t>(1u << s);
                         continue;
                     }
                     uint64_t sp = 0;
@@ -363,6 +374,9 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                         bias_ok = false;
                         break;
                     }
+                    bias_cpu[s] = c;
+                    bias_span[s] = sp;
+                    bias_cached_mask |= static_cast<uint16_t>(1u << s);
                     if (sp > 0) {
                         last_vb_span_gva = qgva;
                         last_vb_span_end = qgva + sp;
@@ -389,7 +403,10 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
             const uint64_t vgva = dr.vb_gpu_va[s] + bias_elems * st.vb_stride[s];
             uint64_t cpu_va;
             uint64_t vb_contig;
-            if (vgva >= last_vb_span_gva && vgva < last_vb_span_end) {
+            if (!is_inst && vb_bias > 0 && (bias_cached_mask & (1u << s)) != 0u) {
+                cpu_va = bias_cpu[s];
+                vb_contig = bias_span[s];
+            } else if (vgva >= last_vb_span_gva && vgva < last_vb_span_end) {
                 cpu_va = last_vb_span_cpu + (vgva - last_vb_span_gva);
                 vb_contig = last_vb_span_end - vgva;
             } else {
@@ -502,8 +519,26 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
         }
         ctx->out[di].vb_mask = valid_m;
         ctx->out[di].vb_split_mask = split_m;
+        ctx->out[di].vb_presnap_mask = (dr.vb_snap != nullptr) ? dr.vb_snap->vb_mask : 0u;
+        ctx->out[di].ib_presnap = (dr.vb_snap != nullptr) ? dr.vb_snap->ib_snap : 0u;
         if constexpr (Early) {
-            candidate.geometry = true;
+            candidate.geometry = (dr.vb_snap == nullptr);
+        }
+    }
+    };
+    if constexpr (Early) {
+        process_range(begin, end);
+    } else {
+        // Prefix planning often completes draws 0..prepared before seal, so static quarter
+        // splits starve workers 0..1 while workers 2..3 shoulder the unprepared tail.
+        // Dynamically steal 128-draw chunks to balance all 4 workers while keeping adjacent-draw locality.
+        const uint32_t total = ctx->draw_count ? ctx->draw_count : end;
+        constexpr uint32_t kDrawChunk = 128u;
+        for (;;) {
+            const uint32_t first = ctx->next_draw.fetch_add(kDrawChunk, std::memory_order_relaxed);
+            if (first >= total) break;
+            const uint32_t last = (first + kDrawChunk < total) ? (first + kDrawChunk) : total;
+            process_range(first, last);
         }
     }
 }

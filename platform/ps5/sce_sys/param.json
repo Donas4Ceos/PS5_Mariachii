@@ -1,10 +1,13 @@
 {
   "applicationCategoryType": 0,
+  "applicationDrmType": "free",
   "attribute": 0,
   "attribute2": 0,
   "attribute3": 138674240,
+  "conceptId": "99021",
+  "contentBadgeType": 1,
   "contentId": "IV0000-PPSA99021_00-PS5MARIACHII0000",
-  "contentVersion": "01.000.003",
+  "contentVersion": "01.000.004",
   "kernel": {
     "flexibleMemorySize": 805306368,
     "cpuPageTableSize": 134217728,

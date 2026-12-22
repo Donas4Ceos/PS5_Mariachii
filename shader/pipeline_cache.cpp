@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "shader/pipeline_cache.h"
 #include "gpu/tegra_regs.h"
 #include "platform/ps5/log.h"
@@ -22,6 +25,21 @@ namespace {
 void PopulateBindingResolveMeta(CompiledPipeline& cp) {
     if (cp.is_compute) {
         MarkBareComputeSsboBindings(cp.bindings);
+    }
+    for (size_t bi = 0; bi < cp.bindings.size(); ++bi) {
+        auto& b = cp.bindings[bi];
+        b.has_adj_cbuf_binding = false;
+        if (b.type == 1u && b.indirect_offset == 0xFFFFFFFFu) {
+            for (size_t oj = 0; oj < cp.bindings.size(); ++oj) {
+                if (oj == bi) continue;
+                const auto& ob = cp.bindings[oj];
+                if (ob.cbuf_index == b.cbuf_index && ob.indirect_offset == 0xFFFFFFFFu &&
+                    (ob.cbuf_offset == b.cbuf_offset + 4u || ob.cbuf_offset == b.cbuf_offset + 8u)) {
+                    b.has_adj_cbuf_binding = true;
+                    break;
+                }
+            }
+        }
     }
     cp.ubo_binding_indices.clear();
     cp.ssbo_binding_indices.clear();
@@ -51,11 +69,13 @@ void PopulateBindingResolveMeta(CompiledPipeline& cp) {
     std::memset(cp.ssbo_cbuf_mask, 0, sizeof(cp.ssbo_cbuf_mask));
     std::memset(cp.tex_cbuf_mask, 0, sizeof(cp.tex_cbuf_mask));
     cp.has_ssbo_handle_program = false;
+    cp.has_wr_ssbo = false;
     for (uint8_t bi_u8 : cp.resolve_binding_indices) {
         const auto& b = cp.bindings[bi_u8];
-        const uint32_t st = (b.stage_mask & 8u) ? 2u : ((b.stage_mask & 2u) ? 1u : 0u);
+        const uint32_t st = StageMaskToCbufStage(b.stage_mask);
         if (b.type == 1u) {
             cp.ssbo_binding_indices.push_back(bi_u8);
+            if (b.is_written) cp.has_wr_ssbo = true;
             if (b.cbuf_index < 18u) {
                 const uint32_t bit = 1u << b.cbuf_index;
                 cp.ssbo_cbuf_mask[st] |= bit;
@@ -143,6 +163,8 @@ bool PipelineCache::Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFo
     entries_.clear();
     entries_.reserve(64);
     has_ptr_list_fill_ = false;
+    has_batch_transfer_ = false;
+    has_any_gfx_ssbo_write_.store(false, std::memory_order_relaxed);
     last_saved_cache_bytes_ = 0;
     vk_pipe_cache_ = VK_NULL_HANDLE;
 #ifndef MARIACHII_HOST_BUILD
@@ -370,6 +392,7 @@ void PipelineCache::Shutdown() {
     }
     entries_.clear();
     pending_aco_.clear();
+    has_any_gfx_ssbo_write_.store(false, std::memory_order_relaxed);
 #ifndef MARIACHII_HOST_BUILD
     platform::shader_dm_reserve.Shutdown(ReleaseReserve);
 #endif
@@ -583,7 +606,8 @@ const CompiledPipeline* PipelineCache::GetOrCompileCompute(const Sm86Insn* cs_sa
 
 const CompiledPipeline* PipelineCache::PublishCompiledPipeline(CompiledPipeline&& cp, uint64_t vs_gpu_va,
                                                                uint64_t gs_gpu_va, uint64_t fs_gpu_va,
-                                                               bool async_tag, bool* out_is_new) {
+                                                               bool async_tag, bool* out_is_new,
+                                                               uint64_t tcs_gpu_va, uint64_t tes_gpu_va) {
     if (out_is_new) *out_is_new = false;
     for (const auto& e : entries_) {
         if (e.key == cp.key && e.is_compute == cp.is_compute) {
@@ -595,6 +619,8 @@ const CompiledPipeline* PipelineCache::PublishCompiledPipeline(CompiledPipeline&
     const uint32_t pid = static_cast<uint32_t>(entries_.size() + 1);
     cp.pipeline_id = pid;
     cp.vs_gpu_va = vs_gpu_va;
+    cp.tcs_gpu_va = tcs_gpu_va;
+    cp.tes_gpu_va = tes_gpu_va;
     cp.gs_gpu_va = gs_gpu_va;
     cp.fs_gpu_va = fs_gpu_va;
     if (cp.ptr_list_fill.valid) {
@@ -616,6 +642,9 @@ const CompiledPipeline* PipelineCache::PublishCompiledPipeline(CompiledPipeline&
     const uint32_t blk_w = cp.mesh_block_words;
     const uint32_t max_p = cp.mesh_max_primitives;
     const uint32_t p_v = cp.mesh_prim_verts;
+    if (!cp.is_compute && cp.has_wr_ssbo) {
+        has_any_gfx_ssbo_write_.store(true, std::memory_order_release);
+    }
     entries_.push_back(std::move(cp));
     if (has_vk_pipe) {
         if (is_mesh) {
@@ -659,7 +688,11 @@ uint64_t PipelineCache::ComputeSwitch2Key(uint64_t vs_gpu_va, uint64_t fs_gpu_va
                                           const uint32_t* rt_blend,
                                           uint32_t stencil_state,
                                           VkFormat depth_fmt,
-                                          uint64_t gs_gpu_va) const {
+                                          uint64_t gs_gpu_va,
+                                          uint64_t tcs_gpu_va,
+                                          uint64_t tes_gpu_va,
+                                          uint32_t tess_params,
+                                          uint32_t patch_vertices) const {
     const uint32_t att_cnt = (color_att_count <= 8u) ? color_att_count : 1u;
     const VkFormat eff_color_fmt = (color_fmt != VK_FORMAT_UNDEFINED) ? color_fmt : color_format_;
     const VkFormat eff_depth_fmt = depth_fmt;
@@ -668,9 +701,11 @@ uint64_t PipelineCache::ComputeSwitch2Key(uint64_t vs_gpu_va, uint64_t fs_gpu_va
         att_fmts[ai] = (color_fmts_in != nullptr && color_fmts_in[ai] != VK_FORMAT_UNDEFINED)
                            ? color_fmts_in[ai] : eff_color_fmt;
     }
+    const bool has_tess = !pair.tcs_spirv.empty() && !pair.tes_spirv.empty() &&
+                          (ctx_ != nullptr && ctx_->has_tessellation_shader);
     const bool has_gs = !pair.gs_spirv.empty();
     const bool dyn13 = (ctx_ != nullptr && ctx_->has_vk13_dyn_state);
-    const bool dyn_topo = (dyn13 && !has_gs);
+    const bool dyn_topo = (dyn13 && !has_gs && !has_tess);
     const bool dyn_vi = (ctx_ != nullptr && ctx_->has_vertex_input_dynamic_state);
     const bool eds3_blend = (ctx_ != nullptr && ctx_->has_eds3_blend);
     const bool eds3_cmask = (ctx_ != nullptr && ctx_->has_eds3_color_write_mask);
@@ -685,10 +720,10 @@ uint64_t PipelineCache::ComputeSwitch2Key(uint64_t vs_gpu_va, uint64_t fs_gpu_va
     auto topo_class_key = [](uint32_t t) -> uint32_t {
         if (t == 0u) return 0xFu;
         if (t == 1u || t == 3u || t == 10u || t == 11u) return 0xEu;
-        if (t == 14u) return 0xDu;
-        return 0u;
+        return 0u; // PATCH_LIST (14) without tessellation clamps to TRIANGLE_LIST (0)
     };
-    const uint32_t key_topo = dyn_topo ? topo_class_key(topology) : topology;
+    const uint32_t eff_topo = has_tess ? 14u : ((topology == 14u) ? 4u : topology);
+    const uint32_t key_topo = dyn_topo ? topo_class_key(eff_topo) : eff_topo;
     uint32_t used_streams = 0u;
     if (!dyn_vi && vtx_attrib_regs != nullptr && vb_stride != nullptr) {
         for (uint32_t a = 0; a < 32u; ++a) {
@@ -710,6 +745,14 @@ uint64_t PipelineCache::ComputeSwitch2Key(uint64_t vs_gpu_va, uint64_t fs_gpu_va
     if (pair.f2i_nan_indefinite) key ^= 0x5c8eb2a66c68abe3ull;
     if (pair.xfb_layout_hash != 0ull) {
         key ^= pair.xfb_layout_hash * 0x94d049bb133111ebull ^ (pair.xfb_raster_discard ? 0x58464252ull : 0x58464231ull);
+    }
+    if (has_tess) {
+        const uint32_t max_patch = (ctx_->max_tessellation_patch_size > 0u) ? ctx_->max_tessellation_patch_size : 32u;
+        const uint32_t eff_pv = std::clamp(patch_vertices, 1u, max_patch);
+        key ^= (tcs_gpu_va * 0x94d049bb133111ebull) ^
+               (tes_gpu_va * 0x2545f4914f6cdd1dull) ^
+               (static_cast<uint64_t>(tess_params) << 20) ^
+               (static_cast<uint64_t>(eff_pv) << 40) ^ 0x54455353ull;
     }
     if (gs_gpu_va != 0) {
         key ^= gs_gpu_va * 0x517cc1b727220a95ull;
@@ -760,9 +803,16 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
                                          VkFormat depth_fmt,
                                          uint64_t gs_gpu_va,
                                          CompiledPipeline* out_cp,
-                                         bool* out_transient_oom) const {
+                                         bool* out_transient_oom,
+                                         uint64_t tcs_gpu_va,
+                                         uint64_t tes_gpu_va,
+                                         uint32_t tess_params,
+                                         uint32_t patch_vertices) const {
     if (out_transient_oom) *out_transient_oom = false;
     if (!out_cp) return false;
+    if (!ctx_ || !ctx_->device || !pair.ok || pair.vs_spirv.empty()) {
+        return false;
+    }
     const uint32_t att_cnt = (color_att_count <= 8u) ? color_att_count : 1u;
     const VkFormat eff_color_fmt = (color_fmt != VK_FORMAT_UNDEFINED) ? color_fmt : color_format_;
     const VkFormat eff_depth_fmt = depth_fmt;
@@ -771,18 +821,32 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
         att_fmts[ai] = (color_fmts_in != nullptr && color_fmts_in[ai] != VK_FORMAT_UNDEFINED)
                            ? color_fmts_in[ai] : eff_color_fmt;
     }
+    const bool has_tcs = !pair.tcs_spirv.empty();
+    const bool has_tes = !pair.tes_spirv.empty();
+    if (has_tcs != has_tes || (has_tcs && !ctx_->has_tessellation_shader)) {
+        platform::Log("pipe_cache: WARN rejected incomplete/unsupported tess pipeline (tcs=%d tes=%d feat=%d)",
+                      has_tcs ? 1 : 0, has_tes ? 1 : 0, ctx_->has_tessellation_shader ? 1 : 0);
+        return false;
+    }
+    const bool has_tess = has_tcs && has_tes && ctx_->has_tessellation_shader;
+    const uint32_t max_patch = (ctx_->max_tessellation_patch_size > 0u) ? ctx_->max_tessellation_patch_size : 32u;
+    if (has_tess && (pair.tcs_invocations == 0u || pair.tcs_invocations > max_patch)) {
+        platform::Log("pipe_cache: WARN rejected tess pipeline tcs_invocations=%u max=%u (tcs=0x%llx tes=0x%llx)",
+                      pair.tcs_invocations, max_patch,
+                      static_cast<unsigned long long>(tcs_gpu_va),
+                      static_cast<unsigned long long>(tes_gpu_va));
+        return false;
+    }
     const bool has_gs = !pair.gs_spirv.empty();
     const bool dyn13 = (ctx_ != nullptr && ctx_->has_vk13_dyn_state);
-    const bool dyn_topo = (dyn13 && !has_gs);
+    const bool dyn_topo = (dyn13 && !has_gs && !has_tess);
     const bool dyn_vi = (ctx_ != nullptr && ctx_->has_vertex_input_dynamic_state);
     const uint64_t key = ComputeSwitch2Key(vs_gpu_va, fs_gpu_va, pair, vtx_attrib_regs, vb_stride,
                                            topology, draw_flags, color_fmt, color_att_count,
                                            vb_instanced_mask, color_mask_packed, color_fmts_in,
-                                           rt_blend, stencil_state, depth_fmt, gs_gpu_va);
+                                           rt_blend, stencil_state, depth_fmt, gs_gpu_va,
+                                           tcs_gpu_va, tes_gpu_va, tess_params, patch_vertices);
     const bool has_fs = !pair.fs_spirv.empty();
-    if (!ctx_ || !ctx_->device || !pair.ok || pair.vs_spirv.empty()) {
-        return false;
-    }
     auto spv_has_exec_model = [](const std::vector<uint32_t>& spv, uint32_t want_model) -> bool {
         if (spv.size() < 8u || spv[0] != 0x07230203u) return false;
         size_t i = 5u;
@@ -797,17 +861,20 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
         return false;
     };
     if (!spv_has_exec_model(pair.vs_spirv, 0u) ||
+        (has_tess && (!spv_has_exec_model(pair.tcs_spirv, 1u) || !spv_has_exec_model(pair.tes_spirv, 2u))) ||
         (has_gs && !spv_has_exec_model(pair.gs_spirv, 3u)) ||
         (has_fs && !spv_has_exec_model(pair.fs_spirv, 4u))) {
-        platform::Log("pipe_cache: WARN rejected invalid SPIR-V entry model (vs=0x%llx gs=0x%llx fs=0x%llx)",
+        platform::Log("pipe_cache: WARN rejected invalid SPIR-V entry model (vs=0x%llx tcs=0x%llx tes=0x%llx gs=0x%llx fs=0x%llx)",
                       static_cast<unsigned long long>(vs_gpu_va),
+                      static_cast<unsigned long long>(tcs_gpu_va),
+                      static_cast<unsigned long long>(tes_gpu_va),
                       static_cast<unsigned long long>(gs_gpu_va),
                       static_cast<unsigned long long>(fs_gpu_va));
         return false;
     }
 
     const uint64_t t0 = platform::NowNs();
-    const bool use_gpl = pair.split_descriptor_sets && !has_gs && !pair.xfb_raster_discard &&
+    const bool use_gpl = pair.split_descriptor_sets && !has_gs && !has_tess && !pair.xfb_raster_discard &&
                          pair.xfb_layout_hash == 0ull && ctx_->has_gpl_fast_link && dyn13 &&
                          dyn_vi && dyn_topo &&
                          (att_cnt == 0u || (ctx_->has_eds3_blend && ctx_->has_eds3_color_write_mask)) &&
@@ -828,7 +895,9 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
         vb.descriptorCount = b.count > 0 ? b.count : 1u;
         vb.stageFlags = ((b.stage_mask & 1u) ? static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_VERTEX_BIT) : 0u) |
                         ((b.stage_mask & 2u) ? static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_FRAGMENT_BIT) : 0u) |
-                        ((b.stage_mask & 8u) ? static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_GEOMETRY_BIT) : 0u);
+                        ((b.stage_mask & 8u) ? static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_GEOMETRY_BIT) : 0u) |
+                        ((b.stage_mask & 16u) ? static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) : 0u) |
+                        ((b.stage_mask & 32u) ? static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) : 0u);
         if (b.type == 0u) vb.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         else if (b.type == 1u) vb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         else if (b.type == 2u) vb.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -875,6 +944,32 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
         return false;
     }
 
+    VkShaderModule tcs_mod = VK_NULL_HANDLE;
+    VkShaderModule tes_mod = VK_NULL_HANDLE;
+    if (has_tess) {
+        VkShaderModuleCreateInfo tcsci{};
+        tcsci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        tcsci.codeSize = pair.tcs_spirv.size() * sizeof(uint32_t);
+        tcsci.pCode = pair.tcs_spirv.data();
+        if (ctx_->CreateShaderModule(ctx_->device, &tcsci, nullptr, &tcs_mod) != VK_SUCCESS) {
+            ctx_->DestroyShaderModule(ctx_->device, vs_mod, nullptr);
+            ctx_->DestroyPipelineLayout(ctx_->device, pl, nullptr);
+            ctx_->DestroyDescriptorSetLayout(ctx_->device, dsl, nullptr);
+            return false;
+        }
+        VkShaderModuleCreateInfo tesci{};
+        tesci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        tesci.codeSize = pair.tes_spirv.size() * sizeof(uint32_t);
+        tesci.pCode = pair.tes_spirv.data();
+        if (ctx_->CreateShaderModule(ctx_->device, &tesci, nullptr, &tes_mod) != VK_SUCCESS) {
+            ctx_->DestroyShaderModule(ctx_->device, tcs_mod, nullptr);
+            ctx_->DestroyShaderModule(ctx_->device, vs_mod, nullptr);
+            ctx_->DestroyPipelineLayout(ctx_->device, pl, nullptr);
+            ctx_->DestroyDescriptorSetLayout(ctx_->device, dsl, nullptr);
+            return false;
+        }
+    }
+
     VkShaderModule gs_mod = VK_NULL_HANDLE;
     if (has_gs) {
         VkShaderModuleCreateInfo gsci{};
@@ -882,6 +977,8 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
         gsci.codeSize = pair.gs_spirv.size() * sizeof(uint32_t);
         gsci.pCode = pair.gs_spirv.data();
         if (ctx_->CreateShaderModule(ctx_->device, &gsci, nullptr, &gs_mod) != VK_SUCCESS) {
+            if (tes_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, tes_mod, nullptr);
+            if (tcs_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, tcs_mod, nullptr);
             ctx_->DestroyShaderModule(ctx_->device, vs_mod, nullptr);
             ctx_->DestroyPipelineLayout(ctx_->device, pl, nullptr);
             ctx_->DestroyDescriptorSetLayout(ctx_->device, dsl, nullptr);
@@ -897,6 +994,8 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
         fsci.pCode = pair.fs_spirv.data();
         if (ctx_->CreateShaderModule(ctx_->device, &fsci, nullptr, &fs_mod) != VK_SUCCESS) {
             if (gs_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, gs_mod, nullptr);
+            if (tes_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, tes_mod, nullptr);
+            if (tcs_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, tcs_mod, nullptr);
             ctx_->DestroyShaderModule(ctx_->device, vs_mod, nullptr);
             ctx_->DestroyPipelineLayout(ctx_->device, pl, nullptr);
             ctx_->DestroyDescriptorSetLayout(ctx_->device, dsl, nullptr);
@@ -925,13 +1024,25 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
         return false;
     };
 
-    VkPipelineShaderStageCreateInfo stages[3]{};
+    VkPipelineShaderStageCreateInfo stages[5]{};
     uint32_t stage_cnt = 0;
     stages[stage_cnt].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[stage_cnt].stage = VK_SHADER_STAGE_VERTEX_BIT;
     stages[stage_cnt].module = vs_mod;
     stages[stage_cnt].pName = "main";
     ++stage_cnt;
+    if (has_tess) {
+        stages[stage_cnt].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[stage_cnt].stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
+        stages[stage_cnt].module = tcs_mod;
+        stages[stage_cnt].pName = "main";
+        ++stage_cnt;
+        stages[stage_cnt].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[stage_cnt].stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+        stages[stage_cnt].module = tes_mod;
+        stages[stage_cnt].pName = "main";
+        ++stage_cnt;
+    }
     if (has_gs) {
         stages[stage_cnt].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[stage_cnt].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
@@ -995,16 +1106,26 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
 
     VkPipelineInputAssemblyStateCreateInfo ia{};
     ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    const VkPrimitiveTopology req_topo = gpu::tegra::DecodeMaxwellTopology(topology);
-    const bool is_line_topo =
-        (topology == 1u || topology == 3u || topology == 10u || topology == 11u);
-    ia.topology = (!dyn_topo || topology == 0u || topology == 14u || is_line_topo)
-                      ? (dyn_topo && is_line_topo ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : req_topo)
-                      : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    ia.primitiveRestartEnable = (!dyn_topo && (ia.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
-                                               ia.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP))
-                                    ? VK_TRUE
-                                    : VK_FALSE;
+    if (has_tess) {
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+        ia.primitiveRestartEnable = VK_FALSE;
+    } else {
+        const VkPrimitiveTopology req_topo = (topology == 14u)
+                                                 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+                                                 : gpu::tegra::DecodeMaxwellTopology(topology);
+        const bool is_line_topo =
+            (topology == 1u || topology == 3u || topology == 10u || topology == 11u);
+        ia.topology = (!dyn_topo || topology == 0u || is_line_topo)
+                          ? (dyn_topo && is_line_topo ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : req_topo)
+                          : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        ia.primitiveRestartEnable = (!dyn_topo && (ia.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+                                                   ia.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP))
+                                        ? VK_TRUE
+                                        : VK_FALSE;
+    }
+    VkPipelineTessellationStateCreateInfo tess_ci{};
+    tess_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
+    tess_ci.patchControlPoints = std::clamp(patch_vertices, 1u, max_patch);
     VkPipelineViewportStateCreateInfo vp{};
     vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
     vp.viewportCount = 1;
@@ -1152,6 +1273,7 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
     gpci.pStages = stages;
     gpci.pVertexInputState = dyn_vi ? nullptr : &vi;
     gpci.pInputAssemblyState = &ia;
+    gpci.pTessellationState = has_tess ? &tess_ci : nullptr;
     gpci.pViewportState = &vp;
     gpci.pRasterizationState = &rs;
     gpci.pMultisampleState = &ms;
@@ -1165,6 +1287,8 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
         if (out_transient_oom) *out_transient_oom = true;
         if (fs_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, fs_mod, nullptr);
         if (gs_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, gs_mod, nullptr);
+        if (tes_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, tes_mod, nullptr);
+        if (tcs_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, tcs_mod, nullptr);
         ctx_->DestroyShaderModule(ctx_->device, vs_mod, nullptr);
         ctx_->DestroyPipelineLayout(ctx_->device, pl, nullptr);
         ctx_->DestroyDescriptorSetLayout(ctx_->device, dsl, nullptr);
@@ -1175,6 +1299,8 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
     arena.Finish();
     if (fs_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, fs_mod, nullptr);
     if (gs_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, gs_mod, nullptr);
+    if (tes_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, tes_mod, nullptr);
+    if (tcs_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, tcs_mod, nullptr);
     ctx_->DestroyShaderModule(ctx_->device, vs_mod, nullptr);
     const uint64_t elapsed_ns = platform::NowNs() - t0;
     compile_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
@@ -1201,6 +1327,9 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
     cp.owns_layouts = true;
     cp.frag_color_mask = pair.frag_color_mask;
     cp.has_fs = has_fs;
+    cp.has_tess = has_tess;
+    cp.tcs_gpu_va = tcs_gpu_va;
+    cp.tes_gpu_va = tes_gpu_va;
     cp.radv_aco_us = aco_us;
     cp.vs_spirv_bytes = pair.vs_spirv.size() * 4;
     cp.fs_spirv_bytes = pair.fs_spirv.size() * 4;
@@ -1210,9 +1339,13 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
     cp.cbuf_need_mask[0] = pair.vs_cbuf_mask;
     cp.cbuf_need_mask[1] = pair.fs_cbuf_mask;
     cp.cbuf_need_mask[2] = pair.gs_cbuf_mask;
+    cp.cbuf_need_mask[3] = pair.tcs_cbuf_mask;
+    cp.cbuf_need_mask[4] = pair.tes_cbuf_mask;
     std::memcpy(cp.cbuf_need_sizes[0], pair.vs_cbuf_sizes, sizeof(pair.vs_cbuf_sizes));
     std::memcpy(cp.cbuf_need_sizes[1], pair.fs_cbuf_sizes, sizeof(pair.fs_cbuf_sizes));
     std::memcpy(cp.cbuf_need_sizes[2], pair.gs_cbuf_sizes, sizeof(pair.gs_cbuf_sizes));
+    std::memcpy(cp.cbuf_need_sizes[3], pair.tcs_cbuf_sizes, sizeof(pair.tcs_cbuf_sizes));
+    std::memcpy(cp.cbuf_need_sizes[4], pair.tes_cbuf_sizes, sizeof(pair.tes_cbuf_sizes));
     cp.uses_render_area = pair.uses_render_area;
     cp.uses_rescaling = pair.uses_rescaling;
     cp.ptr_list_fill = pair.ptr_list_fill;
@@ -1280,12 +1413,15 @@ const CompiledPipeline* PipelineCache::GetOrCompileSwitch2(uint64_t vs_gpu_va, u
                                                            const uint32_t* rt_blend,
                                                            uint32_t stencil_state,
                                                            VkFormat depth_fmt,
-                                                           uint64_t gs_gpu_va, bool* out_transient_oom) {
+                                                           uint64_t gs_gpu_va, bool* out_transient_oom,
+                                                           uint64_t tcs_gpu_va, uint64_t tes_gpu_va,
+                                                           uint32_t tess_params, uint32_t patch_vertices) {
     if (out_transient_oom) *out_transient_oom = false;
     const uint64_t key = ComputeSwitch2Key(vs_gpu_va, fs_gpu_va, pair, vtx_attrib_regs, vb_stride,
                                            topology, draw_flags, color_fmt, color_att_count,
                                            vb_instanced_mask, color_mask_packed, color_fmts_in,
-                                           rt_blend, stencil_state, depth_fmt, gs_gpu_va);
+                                           rt_blend, stencil_state, depth_fmt, gs_gpu_va,
+                                           tcs_gpu_va, tes_gpu_va, tess_params, patch_vertices);
     for (const auto& e : entries_) {
         if (e.key == key) return &e;
     }
@@ -1293,10 +1429,12 @@ const CompiledPipeline* PipelineCache::GetOrCompileSwitch2(uint64_t vs_gpu_va, u
     if (!BuildSwitch2Pipeline(vs_gpu_va, fs_gpu_va, pair, vtx_attrib_regs, vb_stride, topology,
                               draw_flags, color_fmt, color_att_count, vb_instanced_mask,
                               color_mask_packed, color_fmts_in, rt_blend, stencil_state,
-                              depth_fmt, gs_gpu_va, &cp, out_transient_oom)) {
+                              depth_fmt, gs_gpu_va, &cp, out_transient_oom,
+                              tcs_gpu_va, tes_gpu_va, tess_params, patch_vertices)) {
         return nullptr;
     }
-    return PublishCompiledPipeline(std::move(cp), vs_gpu_va, gs_gpu_va, fs_gpu_va, false);
+    return PublishCompiledPipeline(std::move(cp), vs_gpu_va, gs_gpu_va, fs_gpu_va, false, nullptr,
+                                   tcs_gpu_va, tes_gpu_va);
 }
 
 bool PipelineCache::BuildSwitch2ComputePipeline(uint64_t cs_gpu_va,
@@ -1454,6 +1592,7 @@ bool PipelineCache::BuildSwitch2ComputePipeline(uint64_t cs_gpu_va,
     cp.radv_aco_us = aco_us;
     cp.is_compute = true;
     cp.uses_hmma = cs_out.uses_hmma;
+    cp.batch_transfer = cs_out.batch_transfer;
     cp.vs_spirv_bytes = cs_out.spirv.size() * 4;
     cp.bindings = cs_out.bindings;
     cp.handle_programs = cs_out.handle_programs;
@@ -1509,6 +1648,9 @@ const CompiledPipeline* PipelineCache::GetOrCompileSwitch2Compute(uint64_t cs_gp
     const uint32_t pid = static_cast<uint32_t>(entries_.size() + 1);
     cp.pipeline_id = pid;
     cp.cs_gpu_va = cs_gpu_va;
+    if (cp.batch_transfer.valid) {
+        has_batch_transfer_ = true;
+    }
     const double aco_us = cp.radv_aco_us;
     entries_.push_back(std::move(cp));
     platform::Log("pipe_cache: RADV ACO COMPUTE PASS id=%u cs=0x%llx wg=(%u,%u,%u) | cs=%zuB bindings=%zu dsize=%zuB aco=%.2f ms",
@@ -1547,8 +1689,22 @@ const CompiledPipeline* PipelineCache::ReflectAndEnqueueSwitch2Compute(uint64_t 
     }
     const uint64_t key = (spv_h * 0x9e3779b97f4a7c15ull) ^ (wg_key * 0xbf58476d1ce4e5b9ull) ^
                          (ssbo_sig * 0x94d049bb133111ebull) ^ 0x43533200ull;
-    for (const auto& e : entries_) {
-        if (e.key == key && e.is_compute) return &e;
+    for (auto& e : entries_) {
+        if (e.key == key && e.is_compute) {
+            if (e.aco_deferred_hmma && e.pipeline == VK_NULL_HANDLE) {
+                e.aco_deferred_hmma = false;
+                PendingAcoJob job{};
+                job.kind = PendingAcoKind::Compute;
+                job.pipeline_id = e.pipeline_id;
+                job.vs_gpu_va = cs_gpu_va;
+                job.cs_out = std::move(cs_out);
+                job.workgroup[0] = workgroup[0];
+                job.workgroup[1] = workgroup[1];
+                job.workgroup[2] = workgroup[2];
+                pending_aco_.push_back(std::move(job));
+            }
+            return &e;
+        }
     }
     const uint32_t pid = static_cast<uint32_t>(entries_.size() + 1);
     CompiledPipeline cp{};
@@ -1557,6 +1713,7 @@ const CompiledPipeline* PipelineCache::ReflectAndEnqueueSwitch2Compute(uint64_t 
     cp.cs_gpu_va = cs_gpu_va;
     cp.is_compute = true;
     cp.uses_hmma = cs_out.uses_hmma;
+    cp.batch_transfer = cs_out.batch_transfer;
     cp.vs_spirv_bytes = cs_out.spirv.size() * 4;
     cp.bindings = cs_out.bindings;
     cp.handle_programs = cs_out.handle_programs;
@@ -1569,6 +1726,17 @@ const CompiledPipeline* PipelineCache::ReflectAndEnqueueSwitch2Compute(uint64_t 
         }
     }
     PopulateBindingResolveMeta(cp);
+    if (cp.batch_transfer.valid) {
+        has_batch_transfer_ = true;
+        const auto& bt = cp.batch_transfer;
+        platform::Log("pipe_cache: IR batch copy/fill id=%u cs=0x%llx cb%u(+cb%u@%u) stride=%u dst=0x%x src=0x%x cnt=0x%x op=0x%x vec=%u fill=%u tail=0x%x",
+                      pid, static_cast<unsigned long long>(cs_gpu_va),
+                      bt.base_cbuf, bt.overflow_cbuf, bt.overflow_wg, bt.stride_bytes,
+                      bt.dst_offset, bt.src_offset, bt.count_offset, bt.op_offset,
+                      bt.vec_bit, bt.fill_bit, bt.tail_mask);
+        entries_.push_back(std::move(cp));
+        return &entries_.back();
+    }
     entries_.push_back(std::move(cp));
 
     PendingAcoJob job{};
@@ -2037,8 +2205,28 @@ bool PipelineCache::ReflectSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_v
                                            uint64_t gs_gpu_va,
                                            bool async_tag,
                                            CompiledPipeline* out_cp,
-                                           PendingAcoJob* out_job) const {
+                                           PendingAcoJob* out_job,
+                                           uint64_t tcs_gpu_va,
+                                           uint64_t tes_gpu_va,
+                                           uint32_t tess_params,
+                                           uint32_t patch_vertices) const {
     if (!out_cp || !out_job || !ctx_ || !ctx_->device || !pair.ok || pair.vs_spirv.empty()) {
+        return false;
+    }
+    const bool has_tcs = !pair.tcs_spirv.empty();
+    const bool has_tes = !pair.tes_spirv.empty();
+    if (has_tcs != has_tes || (has_tcs && !ctx_->has_tessellation_shader)) {
+        platform::Log("pipe_cache: WARN rejected incomplete/unsupported tess pipeline (tcs=%d tes=%d feat=%d)",
+                      has_tcs ? 1 : 0, has_tes ? 1 : 0, ctx_->has_tessellation_shader ? 1 : 0);
+        return false;
+    }
+    const bool has_tess = has_tcs && has_tes && ctx_->has_tessellation_shader;
+    const uint32_t max_patch = (ctx_->max_tessellation_patch_size > 0u) ? ctx_->max_tessellation_patch_size : 32u;
+    if (has_tess && (pair.tcs_invocations == 0u || pair.tcs_invocations > max_patch)) {
+        platform::Log("pipe_cache: WARN rejected tess pipeline tcs_invocations=%u max=%u (tcs=0x%llx tes=0x%llx)",
+                      pair.tcs_invocations, max_patch,
+                      static_cast<unsigned long long>(tcs_gpu_va),
+                      static_cast<unsigned long long>(tes_gpu_va));
         return false;
     }
     const bool has_gs = !pair.gs_spirv.empty();
@@ -2057,10 +2245,13 @@ bool PipelineCache::ReflectSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_v
         return false;
     };
     if (!spv_has_exec_model(pair.vs_spirv, 0u) ||
+        (has_tess && (!spv_has_exec_model(pair.tcs_spirv, 1u) || !spv_has_exec_model(pair.tes_spirv, 2u))) ||
         (has_gs && !spv_has_exec_model(pair.gs_spirv, 3u)) ||
         (has_fs && !spv_has_exec_model(pair.fs_spirv, 4u))) {
-        platform::Log("pipe_cache: WARN rejected invalid SPIR-V entry model (vs=0x%llx gs=0x%llx fs=0x%llx)",
+        platform::Log("pipe_cache: WARN rejected invalid SPIR-V entry model (vs=0x%llx tcs=0x%llx tes=0x%llx gs=0x%llx fs=0x%llx)",
                       static_cast<unsigned long long>(vs_gpu_va),
+                      static_cast<unsigned long long>(tcs_gpu_va),
+                      static_cast<unsigned long long>(tes_gpu_va),
                       static_cast<unsigned long long>(gs_gpu_va),
                       static_cast<unsigned long long>(fs_gpu_va));
         return false;
@@ -2068,12 +2259,16 @@ bool PipelineCache::ReflectSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_v
     const uint64_t key = ComputeSwitch2Key(vs_gpu_va, fs_gpu_va, pair, vtx_attrib_regs, vb_stride,
                                            topology, draw_flags, color_fmt, color_att_count,
                                            vb_instanced_mask, color_mask_packed, color_fmts_in,
-                                           rt_blend, stencil_state, depth_fmt, gs_gpu_va);
+                                           rt_blend, stencil_state, depth_fmt, gs_gpu_va,
+                                           tcs_gpu_va, tes_gpu_va, tess_params, patch_vertices);
 
     CompiledPipeline cp{};
     cp.key = key;
     cp.frag_color_mask = pair.frag_color_mask;
     cp.has_fs = has_fs;
+    cp.has_tess = has_tess;
+    cp.tcs_gpu_va = tcs_gpu_va;
+    cp.tes_gpu_va = tes_gpu_va;
     cp.vs_spirv_bytes = pair.vs_spirv.size() * 4;
     cp.fs_spirv_bytes = pair.fs_spirv.size() * 4;
     cp.bindings = pair.bindings;
@@ -2081,9 +2276,13 @@ bool PipelineCache::ReflectSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_v
     cp.cbuf_need_mask[0] = pair.vs_cbuf_mask;
     cp.cbuf_need_mask[1] = pair.fs_cbuf_mask;
     cp.cbuf_need_mask[2] = pair.gs_cbuf_mask;
+    cp.cbuf_need_mask[3] = pair.tcs_cbuf_mask;
+    cp.cbuf_need_mask[4] = pair.tes_cbuf_mask;
     std::memcpy(cp.cbuf_need_sizes[0], pair.vs_cbuf_sizes, sizeof(pair.vs_cbuf_sizes));
     std::memcpy(cp.cbuf_need_sizes[1], pair.fs_cbuf_sizes, sizeof(pair.fs_cbuf_sizes));
     std::memcpy(cp.cbuf_need_sizes[2], pair.gs_cbuf_sizes, sizeof(pair.gs_cbuf_sizes));
+    std::memcpy(cp.cbuf_need_sizes[3], pair.tcs_cbuf_sizes, sizeof(pair.tcs_cbuf_sizes));
+    std::memcpy(cp.cbuf_need_sizes[4], pair.tes_cbuf_sizes, sizeof(pair.tes_cbuf_sizes));
     cp.uses_render_area = pair.uses_render_area;
     cp.uses_rescaling = pair.uses_rescaling;
     cp.ptr_list_fill = pair.ptr_list_fill;
@@ -2122,8 +2321,12 @@ bool PipelineCache::ReflectSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_v
     PendingAcoJob job{};
     job.kind = PendingAcoKind::Graphics;
     job.vs_gpu_va = vs_gpu_va;
+    job.tcs_gpu_va = tcs_gpu_va;
+    job.tes_gpu_va = tes_gpu_va;
     job.gs_gpu_va = gs_gpu_va;
     job.fs_gpu_va = fs_gpu_va;
+    job.tess_params = tess_params;
+    job.patch_vertices = patch_vertices;
     job.async_tag = async_tag;
     job.gfx_pair = std::move(pair);
     if (vtx_attrib_regs != nullptr) {
@@ -2243,7 +2446,8 @@ bool PipelineCache::CompilePendingAco(const PendingAcoJob& job, CompiledPipeline
             job.vb_instanced_mask, job.color_mask_packed,
             job.has_color_fmts ? job.color_fmts : nullptr,
             job.has_rt_blend ? job.rt_blend : nullptr,
-            job.stencil_state, job.depth_fmt, job.gs_gpu_va, out_vk, out_transient_oom);
+            job.stencil_state, job.depth_fmt, job.gs_gpu_va, out_vk, out_transient_oom,
+            job.tcs_gpu_va, job.tes_gpu_va, job.tess_params, job.patch_vertices);
     }
     if (job.kind == PendingAcoKind::Mesh) {
         return BuildSwitch2MeshPipeline(
@@ -2254,6 +2458,22 @@ bool PipelineCache::CompilePendingAco(const PendingAcoJob& job, CompiledPipeline
             job.stencil_state, job.depth_fmt, out_vk, out_transient_oom);
     }
     return BuildSwitch2ComputePipeline(job.vs_gpu_va, job.cs_out, job.workgroup, out_vk, out_transient_oom);
+}
+
+bool PipelineCache::CancelPendingAcoForPipeline(uint32_t pipeline_id) {
+    if (pipeline_id == 0u || pipeline_id > entries_.size()) return false;
+    auto& dst = entries_[pipeline_id - 1u];
+    if (!dst.is_compute || dst.pipeline != VK_NULL_HANDLE) return false;
+    const size_t before = pending_aco_.size();
+    pending_aco_.erase(
+        std::remove_if(pending_aco_.begin(), pending_aco_.end(),
+                       [pipeline_id](const PendingAcoJob& j) {
+                           return j.kind == PendingAcoKind::Compute && j.pipeline_id == pipeline_id;
+                       }),
+        pending_aco_.end());
+    if (pending_aco_.size() == before) return false;
+    dst.aco_deferred_hmma = true;
+    return true;
 }
 
 void PipelineCache::CommitPendingAco(PendingAcoJob&& job, CompiledPipeline&& built,
@@ -2274,6 +2494,7 @@ void PipelineCache::CommitPendingAco(PendingAcoJob&& job, CompiledPipeline&& bui
         DestroyCompiledPipeline(built);
         return;
     }
+    dst.aco_deferred_hmma = false;
     dst.pipeline = built.pipeline;
     dst.layout = built.layout;
     dst.desc_layout = built.desc_layout;
@@ -2340,7 +2561,8 @@ uint32_t PipelineCache::InvalidateShaderByVa(uint64_t gpu_va) {
     const bool all = (gpu_va == UINT64_MAX);
     uint32_t evicted = 0u;
     for (auto& e : entries_) {
-        const bool match = all || (e.vs_gpu_va == gpu_va) || (e.gs_gpu_va == gpu_va) ||
+        const bool match = all || (e.vs_gpu_va == gpu_va) || (e.tcs_gpu_va == gpu_va) ||
+                           (e.tes_gpu_va == gpu_va) || (e.gs_gpu_va == gpu_va) ||
                            (e.fs_gpu_va == gpu_va) || (e.cs_gpu_va == gpu_va);
         if (!match) continue;
         if (e.key == 0ull && e.pipeline == VK_NULL_HANDLE &&
@@ -2351,15 +2573,29 @@ uint32_t PipelineCache::InvalidateShaderByVa(uint64_t gpu_va) {
         DestroyCompiledPipeline(e);
         e.key = 0ull;
         e.vs_gpu_va = 0ull;
+        e.tcs_gpu_va = 0ull;
+        e.tes_gpu_va = 0ull;
         e.gs_gpu_va = 0ull;
         e.fs_gpu_va = 0ull;
         e.cs_gpu_va = 0ull;
+        e.has_tess = false;
+        e.aco_deferred_hmma = false;
+        e.has_wr_ssbo = false;
         ++evicted;
     }
+    bool any_gfx_wr = false;
+    for (const auto& e : entries_) {
+        if (e.key != 0ull && !e.is_compute && e.has_wr_ssbo) {
+            any_gfx_wr = true;
+            break;
+        }
+    }
+    has_any_gfx_ssbo_write_.store(any_gfx_wr, std::memory_order_release);
     if (!pending_aco_.empty()) {
         pending_aco_.erase(
             std::remove_if(pending_aco_.begin(), pending_aco_.end(), [&](const PendingAcoJob& j) {
-                return all || (j.vs_gpu_va == gpu_va) || (j.gs_gpu_va == gpu_va) ||
+                return all || (j.vs_gpu_va == gpu_va) || (j.tcs_gpu_va == gpu_va) ||
+                       (j.tes_gpu_va == gpu_va) || (j.gs_gpu_va == gpu_va) ||
                        (j.fs_gpu_va == gpu_va);
             }),
             pending_aco_.end());
@@ -3038,12 +3274,12 @@ bool PipelineCache::BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, ui
     if (vs_layout == VK_NULL_HANDLE || fs_layout == VK_NULL_HANDLE || comb_layout == VK_NULL_HANDLE) return false;
 
     const bool is_line = (topology == 1u || topology == 3u || topology == 10u || topology == 11u);
-    const uint32_t topo_class = (topology == 0u) ? 2u : (is_line ? 1u : (topology == 14u ? 3u : 0u));
+    // GPL is only used when !has_tess: clamp PATCH_LIST (14) to TRIANGLE_LIST (VUID 00430/08889).
+    const uint32_t topo_class = (topology == 0u) ? 2u : (is_line ? 1u : 0u);
     const VkPrimitiveTopology vk_topo =
         (topology == 0u) ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
                          : (is_line ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
-                                    : (topology == 14u ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST
-                                                       : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST));
+                                    : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 
     const VkPipeline vi_lib = GetOrCreateGplViLib(topo_class, vk_topo, out_transient_oom);
     if (vi_lib == VK_NULL_HANDLE) return false;
@@ -3106,9 +3342,13 @@ bool PipelineCache::BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, ui
     cp.cbuf_need_mask[0] = pair.vs_cbuf_mask;
     cp.cbuf_need_mask[1] = pair.fs_cbuf_mask;
     cp.cbuf_need_mask[2] = pair.gs_cbuf_mask;
+    cp.cbuf_need_mask[3] = 0u;
+    cp.cbuf_need_mask[4] = 0u;
     std::memcpy(cp.cbuf_need_sizes[0], pair.vs_cbuf_sizes, sizeof(pair.vs_cbuf_sizes));
     std::memcpy(cp.cbuf_need_sizes[1], pair.fs_cbuf_sizes, sizeof(pair.fs_cbuf_sizes));
     std::memcpy(cp.cbuf_need_sizes[2], pair.gs_cbuf_sizes, sizeof(pair.gs_cbuf_sizes));
+    std::memset(cp.cbuf_need_sizes[3], 0, sizeof(cp.cbuf_need_sizes[3]));
+    std::memset(cp.cbuf_need_sizes[4], 0, sizeof(cp.cbuf_need_sizes[4]));
     cp.uses_render_area = pair.uses_render_area;
     cp.uses_rescaling = pair.uses_rescaling;
     cp.ptr_list_fill = pair.ptr_list_fill;

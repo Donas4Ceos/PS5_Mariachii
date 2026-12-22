@@ -1,10 +1,112 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "gpu/ubo_ring.h"
 #include "platform/memory_account.h"
 #include "platform/ps5/log.h"
 
+#include <algorithm>
 #include <cstring>
+#include <new>
+#ifndef MARIACHII_HOST_BUILD
+#include <immintrin.h>
+#endif
 
 namespace mariachii::gpu {
+
+// Keep normal 4 MiB binds and the same GPU VA even when the kernel only has
+// smaller holes. Nodes are owned either by one active chunk or by a pending
+// unbind. The scratch arrays are reused under sparse_mtx_, off worker stacks.
+struct DeviceBumpBuffer::SparseState {
+    static constexpr uint32_t kMaxBinds = 2 * kMaxSparseChunks;
+    static constexpr uint16_t kNodes = kMaxBinds + kMaxSparseChunks;
+    struct Node {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        uint16_t next = 0;
+        uint32_t bytes = 0;
+    };
+    Node nodes[kNodes + 1]{};
+    uint16_t free_head = 1;
+    uint16_t active[kMaxSparseChunks]{};
+    uint16_t pending[kMaxSparseChunks]{};
+    uint32_t pending_count = 0;
+    size_t pending_bytes = 0;
+    VkSparseMemoryBind binds[kMaxBinds]{};
+    uint16_t indices[kMaxSparseChunks]{};
+    bool fresh[kMaxSparseChunks]{};
+    size_t alignment;
+    uint32_t split_chunks = 0;
+    uint32_t allocation_failures = 0;
+#ifndef MARIACHII_PUBLIC_BUILD
+    uint64_t bind_ns = 0, longest_bind_ns = 0;
+    uint32_t submissions = 0, queue_errors = 0;
+#endif
+
+    explicit SparseState(size_t unit) : alignment(unit) {
+        for (uint16_t i = 1; i < kNodes; ++i) nodes[i].next = i + 1;
+    }
+
+    void Release(VkContext& ctx, uint16_t& head) {
+        while (head) {
+            const uint16_t index = head;
+            auto& node = nodes[index];
+            head = node.next;
+            ctx.FreeMemory(ctx.device, node.memory, nullptr);
+            node = {VK_NULL_HANDLE, free_head};
+            free_head = index;
+        }
+    }
+
+    // A failed queue operation can already have changed part of a range.
+    // Re-establish every mapping from the same backing before republishing.
+    bool Repair(uint32_t chunk, size_t bytes, uint32_t& count) {
+        VkDeviceSize offset = VkDeviceSize{chunk} << kSparseChunkShift;
+        for (uint16_t i = active[chunk]; i; i = nodes[i].next) {
+            const auto& node = nodes[i];
+            if (count == kMaxBinds || node.bytes > bytes) return false;
+            binds[count++] = {offset, node.bytes, node.memory, 0, 0};
+            offset += node.bytes;
+            bytes -= node.bytes;
+        }
+        return !bytes;
+    }
+
+    // Until queue submission, all fresh pieces can be rolled back together.
+    bool Allocate(VkContext& ctx, uint32_t chunk, size_t bytes, VkMemoryAllocateInfo& info,
+                  uint32_t& count) {
+        size_t done = 0;
+        size_t step = bytes;
+        auto* tail = &active[chunk];
+        while (done < bytes) {
+            if (!free_head || count == kMaxBinds) return false;
+            info.allocationSize = std::min(step, bytes - done);
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            const VkResult result = ctx.AllocateMemory(ctx.device, &info, nullptr, &memory);
+            if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                // Smaller than 2 MiB also avoids the driver's large-page alignment.
+                // Under severe fragmentation the remaining holes may be
+                // single guest units. Respect the driver's bind alignment.
+                const size_t smaller = step > (1u << 20) ? 1u << 20 :
+                                       step > (256u << 10) ? 256u << 10 : 64u << 10;
+                const size_t next = std::max(smaller, alignment);
+                if (next >= info.allocationSize || next % alignment ||
+                    bytes - done > (kMaxBinds - count) * next) return false;
+                step = next;
+                continue;
+            }
+            if (result != VK_SUCCESS || !memory) return false;
+            const auto index = free_head;
+            free_head = nodes[index].next;
+            nodes[index] = {memory, 0, static_cast<uint32_t>(info.allocationSize)};
+            *tail = index;
+            tail = &nodes[index].next;
+            binds[count++] = {(VkDeviceSize{chunk} << kSparseChunkShift) + done,
+                              info.allocationSize, memory, 0, 0};
+            done += info.allocationSize;
+        }
+        return true;
+    }
+};
 
 bool DeviceBumpBuffer::Init(VkContext* ctx, size_t size_bytes, VkBufferUsageFlags usage,
                             bool demand_sparse, bool gpu_only) {
@@ -73,14 +175,13 @@ bool DeviceBumpBuffer::Init(VkContext* ctx, size_t size_bytes, VkBufferUsageFlag
                 bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
                 bdai.buffer = buffer_;
                 gpu_va_ = ctx_->GetBufferDeviceAddress(ctx_->device, &bdai);
-                if (gpu_va_ != 0ull) {
+                if (gpu_va_ != 0ull && req.alignment && kSparseChunkBytes % req.alignment == 0 &&
+                    req.size >= size_bytes && req.size <= kMaxSparseChunks * kSparseChunkBytes &&
+                    req.size % req.alignment == 0 &&
+                    (sparse_ = new (std::nothrow) SparseState(req.alignment)) != nullptr) {
                     is_sparse_ = true;
                     sparse_mem_type_ = mem_type;
-                    sparse_total_bytes_ = static_cast<size_t>(
-                        (req.size + 65535ull) & ~65535ull);
-                    if (sparse_total_bytes_ < size_bytes) {
-                        sparse_total_bytes_ = (size_bytes + 65535u) & ~size_t{65535u};
-                    }
+                    sparse_total_bytes_ = static_cast<size_t>(req.size);
                     num_chunks_ = static_cast<uint32_t>(
                         (sparse_total_bytes_ + kSparseChunkBytes - 1u) >> kSparseChunkShift);
                     platform::MemoryAccount::AddPoolBytes(
@@ -196,6 +297,15 @@ void DeviceBumpBuffer::Shutdown() {
             pthread_mutex_lock(&sparse_mtx_);
             platform::MemoryAccount::AddPoolBytes(
                 platform::MemPool::SparseReserved, -static_cast<int64_t>(sparse_total_bytes_));
+            ReapCompletedChunksLocked(true);
+#ifndef MARIACHII_PUBLIC_BUILD
+            if (sparse_->submissions)
+                platform::Log("gpu_sparse: capacity=%zu MiB submissions=%u splits=%u alloc_fail=%u queue_errors=%u "
+                              "bind_us=%llu max_us=%llu", size_ >> 20, sparse_->submissions,
+                              sparse_->split_chunks, sparse_->allocation_failures, sparse_->queue_errors,
+                              static_cast<unsigned long long>(sparse_->bind_ns / 1000),
+                              static_cast<unsigned long long>(sparse_->longest_bind_ns / 1000));
+#endif
             if (buffer_) {
                 ctx_->DestroyBuffer(ctx_->device, buffer_, nullptr);
                 buffer_ = VK_NULL_HANDLE;
@@ -204,30 +314,14 @@ void DeviceBumpBuffer::Shutdown() {
                 chunk_resident_[c].store(0u, std::memory_order_relaxed);
                 chunk_last_frame_[c].store(0ull, std::memory_order_relaxed);
                 chunk_last_touch_ms_[c].store(0ull, std::memory_order_relaxed);
-                if (chunk_mem_[c] != VK_NULL_HANDLE) {
-                    const size_t csz = ChunkBytes(c);
-                    ctx_->FreeMemory(ctx_->device, chunk_mem_[c], nullptr);
-                    chunk_mem_[c] = VK_NULL_HANDLE;
+                if (sparse_->active[c]) {
+                    sparse_->Release(*ctx_, sparse_->active[c]);
                     platform::MemoryAccount::AddPoolBytes(
-                        platform::MemPool::GpuSparseChunks, -static_cast<int64_t>(csz));
+                        platform::MemPool::GpuSparseChunks, -static_cast<int64_t>(ChunkBytes(c)));
                 }
             }
-            if (deferred_free_pending_ && sparse_unbind_fence_ != VK_NULL_HANDLE) {
-                ctx_->WaitFence(sparse_unbind_fence_);
-                for (uint32_t i = 0; i < deferred_free_cnt_; ++i) {
-                    if (deferred_free_mem_[i] != VK_NULL_HANDLE) {
-                        ctx_->FreeMemory(ctx_->device, deferred_free_mem_[i], nullptr);
-                        deferred_free_mem_[i] = VK_NULL_HANDLE;
-                    }
-                }
-                if (deferred_free_bytes_ > 0u) {
-                    platform::MemoryAccount::AddPoolBytes(
-                        platform::MemPool::GpuSparseChunks, -static_cast<int64_t>(deferred_free_bytes_));
-                }
-                deferred_free_cnt_ = 0;
-                deferred_free_bytes_ = 0;
-                deferred_free_pending_ = false;
-            }
+            delete sparse_;
+            sparse_ = nullptr;
             bound_bytes_.store(0u, std::memory_order_relaxed);
             if (sparse_bind_fence_ != VK_NULL_HANDLE) {
                 ctx_->DestroyFence(ctx_->device, sparse_bind_fence_, nullptr);
@@ -296,15 +390,19 @@ bool DeviceBumpBuffer::EnsureSparseRangeCommitted(size_t offset, size_t size) {
     }
 
     pthread_mutex_lock(&sparse_mtx_);
-    VkSparseMemoryBind binds[kMaxSparseChunks]{};
-    uint32_t bind_indices[kMaxSparseChunks]{};
-    uint32_t bind_cnt = 0u;
-    size_t newly_bound_bytes = 0u;
+    ReapCompletedChunksLocked(false);
+    auto& pages = *sparse_;
+    uint32_t chunk_count = 0;
+    uint32_t bind_cnt = 0;
+    size_t newly_bound_bytes = 0;
     bool ok = true;
-
     VkMemoryAllocateFlagsInfo flags_info{};
     flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
     flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.pNext = &flags_info;
+    ai.memoryTypeIndex = sparse_mem_type_;
 
     for (uint32_t c = c_first; c <= c_last; ++c) {
         if (chunk_resident_[c].load(std::memory_order_relaxed) != 0u) {
@@ -312,50 +410,39 @@ bool DeviceBumpBuffer::EnsureSparseRangeCommitted(size_t offset, size_t size) {
             chunk_last_touch_ms_[c].store(now_ms, std::memory_order_relaxed);
             continue;
         }
+        const bool fresh = !pages.active[c];
+        pages.fresh[chunk_count] = fresh;
+        pages.indices[chunk_count++] = static_cast<uint16_t>(c);
         const size_t csz = ChunkBytes(c);
-        if (csz == 0u) {
-            ok = false;
-            break;
-        }
-        VkMemoryAllocateInfo ai{};
-        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        ai.pNext = &flags_info;
-        ai.allocationSize = csz;
-        ai.memoryTypeIndex = sparse_mem_type_;
-        VkDeviceMemory mem = VK_NULL_HANDLE;
-        if (ctx_->AllocateMemory(ctx_->device, &ai, nullptr, &mem) != VK_SUCCESS ||
-            mem == VK_NULL_HANDLE) {
-            static std::atomic<uint32_t> s_bind_fail_logs{0};
-            if (s_bind_fail_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-                platform::Log("bump_buf: sparse chunk[%u/%u] vkAllocateMemory(%zu) failed",
-                              c, num_chunks_, csz);
+        if (!csz || !(fresh ? pages.Allocate(*ctx_, c, csz, ai, bind_cnt)
+                            : pages.Repair(c, csz, bind_cnt))) {
+            if (++pages.allocation_failures <= 8u) {
+                platform::Log("bump_buf: sparse chunk[%u/%u] failed bytes=%zu serial=%llu "
+                              "resident=%zu pending=%zu splits=%u",
+                              c, num_chunks_, csz, static_cast<unsigned long long>(cf),
+                              CommittedBytes(), pages.pending_bytes, pages.split_chunks);
             }
             ok = false;
             break;
         }
-        chunk_mem_[c] = mem;
-        VkSparseMemoryBind& b = binds[bind_cnt];
-        b.resourceOffset = static_cast<VkDeviceSize>(c) << kSparseChunkShift;
-        b.size = csz;
-        b.memory = mem;
-        b.memoryOffset = 0;
-        b.flags = 0;
-        bind_indices[bind_cnt] = c;
-        ++bind_cnt;
-        newly_bound_bytes += csz;
+        if (fresh) newly_bound_bytes += csz;
     }
 
-    if (bind_cnt > 0u) {
+    // Never bind part of a requested range. A retry sees the old resident set.
+    if (ok && bind_cnt) {
         VkSparseBufferMemoryBindInfo buf_bind{};
         buf_bind.buffer = buffer_;
         buf_bind.bindCount = bind_cnt;
-        buf_bind.pBinds = binds;
+        buf_bind.pBinds = pages.binds;
 
         VkBindSparseInfo bsi{};
         bsi.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
         bsi.bufferBindCount = 1u;
         bsi.pBufferBinds = &buf_bind;
 
+#ifndef MARIACHII_PUBLIC_BUILD
+        const auto bind_start = platform::NowNs();
+#endif
         ctx_->LockQueue();
         ctx_->ResetFence(sparse_bind_fence_);
         const VkResult bres =
@@ -366,25 +453,33 @@ bool DeviceBumpBuffer::EnsureSparseRangeCommitted(size_t offset, size_t size) {
         }
         ctx_->UnlockQueue();
 
+#ifndef MARIACHII_PUBLIC_BUILD
+        const auto elapsed = platform::NowNs() - bind_start;
+        pages.bind_ns += elapsed;
+        pages.longest_bind_ns = std::max(pages.longest_bind_ns, elapsed);
+        ++pages.submissions;
+        if (bres != VK_SUCCESS) ++pages.queue_errors;
+#endif
+        // The CPU-bind driver changes mappings in order. After an error the
+        // prefix may refer to these handles. Keep them charged but hidden
+        // until a full rebind, a fenced trim or destruction of the buffer.
+        bound_bytes_.fetch_add(newly_bound_bytes, std::memory_order_relaxed);
+        platform::MemoryAccount::AddPoolBytes(
+            platform::MemPool::GpuSparseChunks, static_cast<int64_t>(newly_bound_bytes));
         if (bres == VK_SUCCESS) {
-            bound_bytes_.fetch_add(newly_bound_bytes, std::memory_order_relaxed);
-            platform::MemoryAccount::AddPoolBytes(
-                platform::MemPool::GpuSparseChunks, static_cast<int64_t>(newly_bound_bytes));
-            for (uint32_t i = 0; i < bind_cnt; ++i) {
-                const uint32_t c = bind_indices[i];
+            for (uint32_t i = 0; i < chunk_count; ++i) {
+                const uint32_t c = pages.indices[i];
+                if (pages.fresh[i] && pages.nodes[pages.active[c]].next) ++pages.split_chunks;
                 chunk_last_frame_[c].store(cf, std::memory_order_relaxed);
                 chunk_last_touch_ms_[c].store(now_ms, std::memory_order_relaxed);
                 chunk_resident_[c].store(1u, std::memory_order_release);
             }
         } else {
             ok = false;
-            for (uint32_t i = 0; i < bind_cnt; ++i) {
-                const uint32_t c = bind_indices[i];
-                if (chunk_mem_[c] != VK_NULL_HANDLE) {
-                    ctx_->FreeMemory(ctx_->device, chunk_mem_[c], nullptr);
-                    chunk_mem_[c] = VK_NULL_HANDLE;
-                }
-            }
+        }
+    } else if (!ok) {
+        for (uint32_t i = 0; i < chunk_count; ++i) {
+            if (pages.fresh[i]) pages.Release(*ctx_, pages.active[pages.indices[i]]);
         }
     }
 
@@ -392,48 +487,59 @@ bool DeviceBumpBuffer::EnsureSparseRangeCommitted(size_t offset, size_t size) {
     return ok;
 }
 
-size_t DeviceBumpBuffer::TrimIdleChunks(uint64_t completed_frame, uint64_t idle_timeout_ms,
+size_t DeviceBumpBuffer::ReapCompletedChunksLocked(bool wait) {
+    auto& pages = *sparse_;
+    if (!pages.pending_count) return 0;
+    if (wait) {
+        ctx_->WaitFence(sparse_unbind_fence_);
+    } else {
+        const VkResult st = ctx_->GetFenceStatus(ctx_->device, sparse_unbind_fence_);
+        if (st == VK_NOT_READY) return 0;
+        if (st != VK_SUCCESS) VkContext::StopOnGpuError("GetFenceStatus(sparse_unbind)", st);
+    }
+    for (uint32_t i = 0; i < pages.pending_count; ++i)
+        pages.Release(*ctx_, pages.pending[i]);
+    const size_t bytes = pages.pending_bytes;
+    bound_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
+    platform::MemoryAccount::AddPoolBytes(platform::MemPool::GpuSparseChunks, -static_cast<int64_t>(bytes));
+    pages.pending_count = 0;
+    pages.pending_bytes = 0;
+    deferred_free_pending_.store(false, std::memory_order_release);
+    return bytes;
+}
+
+size_t DeviceBumpBuffer::ReapCompletedChunks() {
+    if (!is_sparse_ || !deferred_free_pending_.load(std::memory_order_acquire)) return 0;
+    pthread_mutex_lock(&sparse_mtx_);
+    const size_t freed = ReapCompletedChunksLocked(false);
+    pthread_mutex_unlock(&sparse_mtx_);
+    return freed;
+}
+
+size_t DeviceBumpBuffer::TrimIdleChunks(uint64_t completed_submit, uint64_t idle_timeout_ms,
                                         uint32_t min_reclaim_chunk,
                                         CanReclaimChunkFn can_reclaim, void* user) {
     if (!is_sparse_ || !ctx_ || !ctx_->device || num_chunks_ <= min_reclaim_chunk) return 0u;
     const uint64_t now_ms = platform::StallWatchdog::CoarseNowMs();
-
+    const uint64_t current = cur_frame_.load(std::memory_order_relaxed);
     pthread_mutex_lock(&sparse_mtx_);
-    // Non-blocking reap of previously submitted async sparse unbinds (zero vkWaitForFences stall!).
-    size_t freed_now = 0u;
-    if (deferred_free_pending_) {
-        const VkResult st = ctx_->GetFenceStatus(ctx_->device, sparse_unbind_fence_);
-        if (st == VK_NOT_READY) {
-            pthread_mutex_unlock(&sparse_mtx_);
-            return 0u;
-        }
-        if (st != VK_SUCCESS) VkContext::StopOnGpuError("GetFenceStatus(sparse_unbind)", st);
-        for (uint32_t i = 0; i < deferred_free_cnt_; ++i) {
-            if (deferred_free_mem_[i] != VK_NULL_HANDLE) {
-                ctx_->FreeMemory(ctx_->device, deferred_free_mem_[i], nullptr);
-                deferred_free_mem_[i] = VK_NULL_HANDLE;
-            }
-        }
-        freed_now = deferred_free_bytes_;
-        bound_bytes_.fetch_sub(freed_now, std::memory_order_relaxed);
-        platform::MemoryAccount::AddPoolBytes(
-            platform::MemPool::GpuSparseChunks, -static_cast<int64_t>(freed_now));
-        deferred_free_cnt_ = 0u;
-        deferred_free_bytes_ = 0u;
-        deferred_free_pending_ = false;
+    const size_t freed_now = ReapCompletedChunksLocked(false);
+    auto& pages = *sparse_;
+    if (pages.pending_count) {
+        pthread_mutex_unlock(&sparse_mtx_);
+        return freed_now;
     }
-
-    VkSparseMemoryBind unbinds[kMaxSparseChunks]{};
-    VkDeviceMemory to_free[kMaxSparseChunks]{};
+    auto& unbinds = pages.binds;
     uint32_t unbind_cnt = 0u;
     size_t reclaimed_bytes = 0u;
 
     for (uint32_t c = min_reclaim_chunk; c < num_chunks_; ++c) {
-        if (chunk_resident_[c].load(std::memory_order_relaxed) == 0u) continue;
+        if (!pages.active[c]) continue;
         const uint64_t lf = chunk_last_frame_[c].load(std::memory_order_relaxed);
         const uint64_t lt = chunk_last_touch_ms_[c].load(std::memory_order_relaxed);
-        if (completed_frame < lf + 3ull) continue;
-        if (lt != 0ull && now_ms < lt + idle_timeout_ms) continue;
+        if (completed_submit != UINT64_MAX &&
+            (lf > completed_submit || current < lf || current - lf < 3u)) continue;
+        if (lt != 0ull && (now_ms < lt || now_ms - lt < idle_timeout_ms)) continue;
         const size_t coff = static_cast<size_t>(c) << kSparseChunkShift;
         const size_t csz = ChunkBytes(c);
         if (can_reclaim != nullptr && !can_reclaim(coff, csz, user)) continue;
@@ -445,8 +551,7 @@ size_t DeviceBumpBuffer::TrimIdleChunks(uint64_t completed_frame, uint64_t idle_
         b.memory = VK_NULL_HANDLE;
         b.memoryOffset = 0;
         b.flags = 0;
-        to_free[unbind_cnt] = chunk_mem_[c];
-        chunk_mem_[c] = VK_NULL_HANDLE;
+        pages.indices[unbind_cnt] = static_cast<uint16_t>(c);
         ++unbind_cnt;
         reclaimed_bytes += csz;
     }
@@ -469,21 +574,22 @@ size_t DeviceBumpBuffer::TrimIdleChunks(uint64_t completed_frame, uint64_t idle_
         ctx_->UnlockQueue();
 
         if (bres != VK_SUCCESS) {
-            // No unbind was queued. Restore ownership before exposing the chunks.
-            for (uint32_t i = 0; i < unbind_cnt; ++i) {
-                const size_t c = unbinds[i].resourceOffset >> kSparseChunkShift;
-                chunk_mem_[c] = to_free[i];
-                chunk_resident_[c].store(1u, std::memory_order_release);
-            }
+#ifndef MARIACHII_PUBLIC_BUILD
+            ++pages.queue_errors;
+#endif
+            // Retain the handles. Some bytes may already point at the
+            // driver's zero page. Require a full rebind before reuse.
             pthread_mutex_unlock(&sparse_mtx_);
             return freed_now;
         }
         for (uint32_t i = 0; i < unbind_cnt; ++i) {
-            deferred_free_mem_[i] = to_free[i];
+            const size_t c = pages.indices[i];
+            pages.pending[i] = pages.active[c];
+            pages.active[c] = 0;
         }
-        deferred_free_cnt_ = unbind_cnt;
-        deferred_free_bytes_ = reclaimed_bytes;
-        deferred_free_pending_ = true;
+        pages.pending_count = unbind_cnt;
+        pages.pending_bytes = reclaimed_bytes;
+        deferred_free_pending_.store(true, std::memory_order_release);
     }
 
     pthread_mutex_unlock(&sparse_mtx_);
@@ -509,9 +615,13 @@ void DeviceBumpBuffer::LogOverflow(size_t aligned, size_t size, size_t cap, bool
 }
 
 void DeviceBumpBuffer::FlushWritten() {
-    const bool any_written =
-        slots_[0].offset.load(std::memory_order_relaxed) > 0 ||
-        slots_[1].offset.load(std::memory_order_relaxed) > 0;
+    bool any_written = false;
+    for (uint32_t i = 0; i < kMaxSlots; ++i) {
+        if (slots_[i].offset.load(std::memory_order_relaxed) > 0) {
+            any_written = true;
+            break;
+        }
+    }
     if (!is_sparse_ && !coherent_ && any_written && ctx_ && memory_) {
         VkMappedMemoryRange range{};
         range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
@@ -531,6 +641,66 @@ void DeviceBumpBuffer::FlushAll() {
         range.size = VK_WHOLE_SIZE;
         ctx_->FlushMappedMemoryRanges(ctx_->device, 1, &range);
     }
+}
+
+void DeviceBumpBuffer::FlushCpuRange(size_t offset, size_t bytes) {
+    if (bytes == 0u || offset >= size_) return;
+    const size_t clamped = (bytes > size_ - offset) ? (size_ - offset) : bytes;
+#ifndef MARIACHII_HOST_BUILD
+    if (mapped_ != nullptr) {
+        const uintptr_t start = reinterpret_cast<uintptr_t>(mapped_ + offset) & ~uintptr_t{63u};
+        const uintptr_t end = reinterpret_cast<uintptr_t>(mapped_ + offset + clamped);
+        for (uintptr_t p = start; p < end; p += 64u) {
+            _mm_clflushopt(reinterpret_cast<const void*>(p));
+        }
+        _mm_mfence();
+    }
+#else
+    if (!is_sparse_ && !coherent_ && ctx_ && memory_ && ctx_->FlushMappedMemoryRanges != nullptr) {
+        const VkDeviceSize align = (ctx_->props.limits.nonCoherentAtomSize > 0ull)
+                                       ? ctx_->props.limits.nonCoherentAtomSize
+                                       : 64ull;
+        const VkDeviceSize off_a = (static_cast<VkDeviceSize>(offset) / align) * align;
+        const VkDeviceSize end_raw = static_cast<VkDeviceSize>(offset + clamped);
+        const VkDeviceSize end_a = ((end_raw + align - 1ull) / align) * align;
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        range.memory = memory_;
+        range.offset = off_a;
+        range.size = (end_a >= size_) ? VK_WHOLE_SIZE : (end_a - off_a);
+        ctx_->FlushMappedMemoryRanges(ctx_->device, 1, &range);
+    }
+#endif
+}
+
+void DeviceBumpBuffer::InvalidateCpuRange(size_t offset, size_t bytes) {
+    if (bytes == 0u || offset >= size_) return;
+    const size_t clamped = (bytes > size_ - offset) ? (size_ - offset) : bytes;
+#ifndef MARIACHII_HOST_BUILD
+    if (mapped_ != nullptr) {
+        const uintptr_t start = reinterpret_cast<uintptr_t>(mapped_ + offset) & ~uintptr_t{63u};
+        const uintptr_t end = reinterpret_cast<uintptr_t>(mapped_ + offset + clamped);
+        for (uintptr_t p = start; p < end; p += 64u) {
+            _mm_clflushopt(reinterpret_cast<const void*>(p));
+        }
+        _mm_mfence();
+    }
+#else
+    if (!is_sparse_ && !coherent_ && ctx_ && memory_ && ctx_->InvalidateMappedMemoryRanges != nullptr) {
+        const VkDeviceSize align = (ctx_->props.limits.nonCoherentAtomSize > 0ull)
+                                       ? ctx_->props.limits.nonCoherentAtomSize
+                                       : 64ull;
+        const VkDeviceSize off_a = (static_cast<VkDeviceSize>(offset) / align) * align;
+        const VkDeviceSize end_raw = static_cast<VkDeviceSize>(offset + clamped);
+        const VkDeviceSize end_a = ((end_raw + align - 1ull) / align) * align;
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        range.memory = memory_;
+        range.offset = off_a;
+        range.size = (end_a >= size_) ? VK_WHOLE_SIZE : (end_a - off_a);
+        ctx_->InvalidateMappedMemoryRanges(ctx_->device, 1, &range);
+    }
+#endif
 }
 
 } // namespace mariachii::gpu

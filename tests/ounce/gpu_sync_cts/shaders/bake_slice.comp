@@ -1,0 +1,26 @@
+#version 450
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, r32ui) uniform uimage2DArray u_slice;
+
+layout(push_constant) uniform BakePush {
+    uint packed_color;
+    uint packed_border;
+    uint slice_id;
+    uint frame_id;
+} pc;
+
+void main() {
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (xy.x >= 64 || xy.y >= 64) {
+        return;
+    }
+    bool border = (xy.x < 4 || xy.y < 4 || xy.x >= 60 || xy.y >= 60);
+    uint px = border ? pc.packed_border : pc.packed_color;
+    uint prev = imageAtomicExchange(u_slice, ivec3(xy, 0), px);
+    if (prev == 0xFFFFFFFFu && pc.frame_id == 0xFFFFFFFFu) {
+        imageAtomicExchange(u_slice, ivec3(xy, 0), prev);
+    }
+}

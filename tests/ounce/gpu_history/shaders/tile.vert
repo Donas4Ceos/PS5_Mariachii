@@ -1,4 +1,6 @@
 #version 450
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
 layout(push_constant) uniform Grid { vec2 origin; vec2 scale; };
 layout(location = 0) out vec2 uv;
 void main() {

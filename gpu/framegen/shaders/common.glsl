@@ -1,7 +1,7 @@
 // PS5_FrameGen - what every generation method's shader binds (fg_vulkan.cpp
 // makes this layout). A method uses the bindings it needs.
 //
-// Copyright (C) 2026 Mihawk
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 layout(local_size_x = 8, local_size_y = 8) in;

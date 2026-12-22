@@ -4,7 +4,7 @@
 // by the mask's sigmoid: out = warp(f0) m + warp(f1) (1 - m), except where the frames agree. The flow is in the
 // working size's pixels, after the last block's own scale.
 //
-// Copyright (C) 2026 Mihawk
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-or-later
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D frame0;

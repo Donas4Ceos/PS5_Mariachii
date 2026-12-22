@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "gpu/mframe.h"
@@ -478,17 +481,18 @@ inline bool CheckGeneratedTargets(gpu::ParallelRecorder& recorder) {
     recorder.BeginFrameSlot(0);
     std::vector<gpu::ImageHistoryRecord> source;
     constexpr uint64_t now = 24576;
-    auto add = [&](uint32_t slot, uint32_t width, uint32_t height, uint64_t last) {
+    auto add = [&](uint32_t slot, uint32_t width, uint32_t height, uint64_t last,
+                   VkFormat fmt = VK_FORMAT_R8G8_UNORM, uint64_t va_override = 0) {
         H h{};
         h.kind = H::Color;
         h.slot = slot;
         h.frame = now - 1;
         h.last_render_frame = h.last_used_frame = last;
         h.flags = H::Rendered;
-        h.gpu_va = 0x8000000ull + slot * 0x100000ull;
+        h.gpu_va = va_override ? va_override : (0x8000000ull + slot * 0x100000ull);
         h.width = width;
         h.height = height;
-        h.format = VK_FORMAT_R8G8_UNORM;
+        h.format = fmt;
         h.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         h.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
         return ForEachImageHistoryChunk(h, [&](const H& part, size_t bytes) {
@@ -496,12 +500,16 @@ inline bool CheckGeneratedTargets(gpu::ParallelRecorder& recorder) {
             return true;
         });
     };
+    constexpr uint64_t kAtlasVa = 0x18000000ull;
     if (!add(1, 320, 240, 17) || !add(2, 512, 512, now - 600) || !add(3, 512, 512, now - 601) ||
-        !add(4, 4096, 50, 17) || !recorder.RestoreImageHistory(source)) return false;
+        !add(4, 4096, 50, 17) || !add(5, 4096, 11264, 17, VK_FORMAT_R8_UNORM, kAtlasVa) ||
+        !recorder.RestoreImageHistory(source)) return false;
     auto verify = [&](uint32_t expected) {
         uint32_t mask = 0;
         return recorder.CaptureImageHistory([](void* cookie, const H& h, const uint8_t* data, size_t bytes) {
-            if (h.slot > 4 || h.kind != H::Color || bytes != size_t{h.width} * h.height * 2) return false;
+            const size_t bpp = (h.format == VK_FORMAT_R8_UNORM) ? 1u : 2u;
+            const size_t rows = h.rows ? h.rows : h.height;
+            if (h.slot > 5 || h.kind != H::Color || bytes != size_t{h.width} * rows * bpp) return false;
             *static_cast<uint32_t*>(cookie) |= 1u << h.slot;
             return std::all_of(data, data + bytes, [&](uint8_t v) { return v == h.slot; });
         }, &mask) && mask == expected;
@@ -509,20 +517,23 @@ inline bool CheckGeneratedTargets(gpu::ParallelRecorder& recorder) {
     std::vector<gpu::PassBatch> passes;
     std::vector<gpu::DrawResources> resources;
     recorder.ResolveDrawTextures(&guest, passes, {}, resources, translate, nullptr);
-    if (!verify((1u << 1) | (1u << 2) | (1u << 4))) return false;
+    if (!verify((1u << 1) | (1u << 2) | (1u << 4) | (1u << 5))) return false;
     recorder.PurgeForSceneTransition(&guest, translate, nullptr);
-    if (!verify((1u << 1) | (1u << 4))) return false;
+    if (!verify((1u << 1) | (1u << 4) | (1u << 5))) return false;
     const uint64_t va = source[0].header.gpu_va;
     const std::pair<uint64_t, uint64_t> adjacent{va + source[0].data.size(), 4096};
     const std::pair<uint64_t, uint64_t> remap{va + 65536, 65536};
     const uint64_t strip_va = 0x8000000ull + 4ull * 0x100000ull;
     const std::pair<uint64_t, uint64_t> strip_unmap{strip_va, 4096};
+    const std::pair<uint64_t, uint64_t> atlas_unmap{kAtlasVa, 4096};
     recorder.InvalidateTextureRanges(&adjacent, 1, true);
     recorder.InvalidateTextureRanges(&remap, 1);
-    if (!verify((1u << 1) | (1u << 4))) return false;
+    if (!verify((1u << 1) | (1u << 4) | (1u << 5))) return false;
     recorder.InvalidateTextureRanges(&remap, 1, true);
-    if (!verify(1u << 4)) return false;
+    if (!verify((1u << 4) | (1u << 5))) return false;
     recorder.InvalidateTextureRanges(&strip_unmap, 1, true);
+    if (!verify(1u << 5)) return false;
+    recorder.InvalidateTextureRanges(&atlas_unmap, 1, true);
     return verify(0);
 }
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Adapted from PS5_Lichii/ps5/tools/build-ffmpeg.sh (2026-12-19).
 # Keep editable sources, build products and installs in Mariachii's own directory.

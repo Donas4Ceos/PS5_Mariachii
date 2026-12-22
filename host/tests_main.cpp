@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Native Linux Host Unit & Shader Validation Harness for PS5_Mariachii.
 // Tests:
 //   1. GmmuTable lock-free 2 MiB bucket index vs linear scan (overlap, remap, big-map, multi-thread)
@@ -31,6 +34,7 @@
 #include "gpu/image_registry.h"
 #include "gpu/pending_views.h"
 #include "gpu/parallel_recorder_internal.h"
+#include "video/nx2_vdec.h"
 #include "gpu/sync_classifier.h"
 #include "gpu/tegra_regs.h"
 #include "gpu/tegra_swizzle.h"
@@ -39,22 +43,32 @@
 #include "loader/control_titles.h"
 #include "loader/npdm.h"
 #include "loader/nup_archive.h"
+#include "loader/zstd_seek.h"
 #include "loader/display_images.h"
 #include "loader/virtual_romfs.h"
 #include "platform/memory_account.h"
 #include "platform/shader_reserve.h"
+#include "shader/geometry_link.h"
 #include "shader/lichii_sass_bridge.h"
 #include "shader/pending_records.h"
 #include "shader/spirv_prewarm.h"
 #include "shader/spirv_builder.h"
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#include "shader_recompiler/environment.h"
 #include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
+#include "shader_recompiler/frontend/ir/modifiers.h"
+#include "shader_recompiler/frontend/ir/program.h"
+#include "shader_recompiler/host_translate_info.h"
+#include "shader_recompiler/ir_opt/passes.h"
+#include "shader_recompiler/object_pool.h"
+#include <sirit/sirit.h>
 #pragma GCC diagnostic pop
 #include "ui/config.h"
 #include "video/nx2_vdec.h"
 #include "platform/ps5/log.h"
 
+#include <fcntl.h>
 #include <spirv-tools/libspirv.hpp>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -495,6 +509,171 @@ void TestMframeRoundTrip() {
           out.vertex_slices.size() == 1 && out.vertex_slices.front().data == vertices, "streamed vertices differ");
     in.request = 8;
     CHECK(!gpu::CaptureMframeChunks(in, &chunks, 4096) && chunks.empty(), "cancelled stream continued");
+
+    // Tessellation metadata round-trip (optional kHasTessInfo block) & non-tess cleanliness.
+    {
+        gpu::DrawFrameArenas tess_arenas;
+        tess_arenas.Reserve();
+        gpu::DrawTessInfo* ti = tess_arenas.AllocTess();
+        *ti = gpu::DrawTessInfo{};
+        ti->tcs_gpu_va = kVbCpu + 0x2000ull;
+        ti->tes_gpu_va = kVbCpu + 0x3000ull;
+        ti->tess_params = (3u << 8) | (2u << 4) | 1u; // Triangles, FracEven, TrianglesCCW
+        ti->patch_vertices = 3u;
+        ti->cb_guest_mask[0] = (1u << 1);
+        ti->cb_valid_mask[0] = (1u << 1);
+        ti->cb_guest_va[0][1] = kVbCpu + 0x4000ull;
+        ti->cb_host_va[0][1] = 0x50001000ull;
+        ti->cb_size[0][1] = 512u;
+        ti->cb_guest_mask[1] = (1u << 2);
+        ti->cb_valid_mask[1] = (1u << 2);
+        ti->cb_guest_va[1][2] = kVbCpu + 0x5000ull;
+        ti->cb_host_va[1][2] = 0x50002000ull;
+        ti->cb_size[1][2] = 256u;
+        dres[2].tess = ti;
+
+        gpu::MframeCaptureInput tin = in;
+        tin.send_chunk = nullptr;
+        tin.chunk_user = nullptr;
+        tin.vertex_slices.clear();
+        std::vector<uint8_t> tblob;
+        gpu::MframeData tout;
+        CHECK(gpu::CaptureMframeToBuffer(tin, &tblob) && !tblob.empty(), "tess mframe capture failed");
+        CHECK(gpu::LoadMframeFromBuffer(tblob.data(), tblob.size(), &tout), "tess mframe load failed");
+        CHECK(tout.draw_res.size() == 3u && tout.draw_res[0].tess == nullptr &&
+                  tout.draw_res[1].tess == nullptr && tout.draw_res[2].tess != nullptr,
+              "tess mframe DrawTessInfo attachment mismatch");
+        if (tout.draw_res.size() == 3u && tout.draw_res[2].tess != nullptr) {
+            const auto& rt = *tout.draw_res[2].tess;
+            CHECK(rt.tcs_gpu_va == ti->tcs_gpu_va && rt.tes_gpu_va == ti->tes_gpu_va &&
+                      rt.tess_params == ti->tess_params && rt.patch_vertices == ti->patch_vertices &&
+                      rt.cb_guest_mask[0] == ti->cb_guest_mask[0] &&
+                      rt.cb_valid_mask[0] == ti->cb_valid_mask[0] &&
+                      rt.cb_guest_va[0][1] == ti->cb_guest_va[0][1] &&
+                      rt.cb_host_va[0][1] == ti->cb_host_va[0][1] &&
+                      rt.cb_size[0][1] == ti->cb_size[0][1] &&
+                      rt.cb_guest_mask[1] == ti->cb_guest_mask[1] &&
+                      rt.cb_valid_mask[1] == ti->cb_valid_mask[1] &&
+                      rt.cb_guest_va[1][2] == ti->cb_guest_va[1][2] &&
+                      rt.cb_host_va[1][2] == ti->cb_host_va[1][2] &&
+                      rt.cb_size[1][2] == ti->cb_size[1][2],
+                  "tess mframe DrawTessInfo fields corrupted");
+        }
+        dres[2].tess = nullptr;
+    }
+
+    // Intra-frame TIC/TSC snapshot round-trip (optional kHasTicTscSnaps block).
+    {
+        gpu::MframeTicTscSnapshots snaps;
+        snaps.tic_snaps.push_back({}); // slot 0 unused
+        snaps.tic_snaps.push_back({0x710000ull, 0u, 2u});
+        snaps.tic_bytes.assign(64u, 0x5Au);
+        snaps.draw_tic_snap = {1u, 0u, 1u};
+        snaps.comp_tic_snap = {1u};
+        snaps.tsc_snaps.push_back({});
+        snaps.tsc_snaps.push_back({0x720000ull, 0u, 1u});
+        snaps.tsc_bytes.assign(32u, 0xA5u);
+        snaps.draw_tsc_snap = {0u, 1u, 1u};
+        snaps.comp_tsc_snap = {0u};
+
+        gpu::MframeCaptureInput sin = in;
+        sin.send_chunk = nullptr;
+        sin.chunk_user = nullptr;
+        sin.vertex_slices.clear();
+        sin.tic_tsc_snaps = &snaps;
+        std::vector<uint8_t> sblob;
+        gpu::MframeData sout;
+        CHECK(gpu::CaptureMframeToBuffer(sin, &sblob) && !sblob.empty(), "tic/tsc mframe capture failed");
+        CHECK(gpu::LoadMframeFromBuffer(sblob.data(), sblob.size(), &sout), "tic/tsc mframe load failed");
+        CHECK(!sout.tic_tsc_snaps.Empty(), "tic/tsc mframe snapshots missing");
+        CHECK(sout.tic_tsc_snaps.tic_bytes == snaps.tic_bytes &&
+                  sout.tic_tsc_snaps.tsc_bytes == snaps.tsc_bytes &&
+                  sout.tic_tsc_snaps.draw_tic_snap == snaps.draw_tic_snap &&
+                  sout.tic_tsc_snaps.comp_tic_snap == snaps.comp_tic_snap &&
+                  sout.tic_tsc_snaps.draw_tsc_snap == snaps.draw_tsc_snap &&
+                  sout.tic_tsc_snaps.comp_tsc_snap == snaps.comp_tsc_snap &&
+                  sout.tic_tsc_snaps.tic_snaps.size() == 2u &&
+                  sout.tic_tsc_snaps.tic_snaps[1].pool_va == 0x710000ull &&
+                  sout.tic_tsc_snaps.tic_snaps[1].entry_count == 2u &&
+                  sout.tic_tsc_snaps.tsc_snaps.size() == 2u &&
+                  sout.tic_tsc_snaps.tsc_snaps[1].pool_va == 0x720000ull,
+              "tic/tsc mframe round-trip mismatch");
+        CHECK(out.tic_tsc_snaps.Empty(), "legacy mframe unexpectedly had tic/tsc snaps");
+    }
+}
+
+void TestGeometryPackPreservesPatchVariables() {
+    std::printf("[TEST] geometry::Pack preserves OpDecorate Patch variables...\n");
+    auto encode = [](spv::Op op, uint32_t words) -> uint32_t {
+        return (words << 16) | static_cast<uint32_t>(op);
+    };
+    // Build a synthetic SPIR-V module with per-vertex AND per-patch (OpDecorate Patch)
+    // Input/Output variables so we verify Patch-decorated locations are NEVER remapped.
+    std::vector<uint32_t> spv = {
+        spv::MagicNumber, 0x00010500u, 0u, 20u, 0u,
+    };
+    auto push_loc = [&](uint32_t id, uint32_t loc) -> size_t {
+        spv.push_back(encode(spv::Op::OpDecorate, 4u));
+        spv.push_back(id);
+        spv.push_back(static_cast<uint32_t>(spv::Decoration::Location));
+        const size_t pos = spv.size();
+        spv.push_back(loc);
+        return pos;
+    };
+    auto push_patch = [&](uint32_t id) {
+        spv.push_back(encode(spv::Op::OpDecorate, 3u));
+        spv.push_back(id);
+        spv.push_back(static_cast<uint32_t>(spv::Decoration::Patch));
+    };
+    auto push_var = [&](uint32_t type_id, uint32_t id, spv::StorageClass sc) {
+        spv.push_back(encode(spv::Op::OpVariable, 4u));
+        spv.push_back(type_id);
+        spv.push_back(id);
+        spv.push_back(static_cast<uint32_t>(sc));
+    };
+
+    const size_t pv_in_a = push_loc(10u, 5u);
+    const size_t pv_in_b = push_loc(11u, 10u);
+    push_patch(12u); // Patch BEFORE Location
+    const size_t pp_in_a = push_loc(12u, 2u);
+    const size_t pp_in_b = push_loc(13u, 5u);
+    push_patch(13u); // Patch AFTER Location
+
+    const size_t pv_out_a = push_loc(14u, 3u);
+    const size_t pv_out_b = push_loc(15u, 9u);
+    push_patch(16u);
+    const size_t pp_out_a = push_loc(16u, 3u);
+
+    push_var(2u, 10u, spv::StorageClass::Input);
+    push_var(2u, 11u, spv::StorageClass::Input);
+    push_var(2u, 12u, spv::StorageClass::Input);
+    push_var(2u, 13u, spv::StorageClass::Input);
+    push_var(3u, 14u, spv::StorageClass::Output);
+    push_var(3u, 15u, spv::StorageClass::Output);
+    push_var(3u, 16u, spv::StorageClass::Output);
+    // Terminate header declarations with OpFunction.
+    spv.push_back(encode(spv::Op::OpFunction, 5u));
+    spv.push_back(1u);
+    spv.push_back(19u);
+    spv.push_back(0u);
+    spv.push_back(4u);
+
+    Shader::VaryingState in_state{}, out_state{};
+    for (uint32_t g : {2u, 5u, 10u}) in_state.Set(Shader::IR::Attribute::Generic0X + g * 4u, true);
+    for (uint32_t g : {1u, 3u, 9u}) out_state.Set(Shader::IR::Attribute::Generic0X + g * 4u, true);
+
+    shader::geometry::Pack(spv, &in_state, &out_state);
+
+    // Per-vertex inputs/outputs must pack tightly (generic 2->0, 5->1, 10->2; generic 1->0, 3->1, 9->2).
+    CHECK(spv[pv_in_a] == 1u, "expected per-vertex input loc 5 -> 1, got %u", spv[pv_in_a]);
+    CHECK(spv[pv_in_b] == 2u, "expected per-vertex input loc 10 -> 2, got %u", spv[pv_in_b]);
+    CHECK(spv[pv_out_a] == 1u, "expected per-vertex output loc 3 -> 1, got %u", spv[pv_out_a]);
+    CHECK(spv[pv_out_b] == 2u, "expected per-vertex output loc 9 -> 2, got %u", spv[pv_out_b]);
+    // Per-patch inputs/outputs must remain completely untouched regardless of decoration order.
+    CHECK(spv[pp_in_a] == 2u, "expected per-patch input loc 2 preserved, got %u", spv[pp_in_a]);
+    CHECK(spv[pp_in_b] == 5u, "expected per-patch input loc 5 preserved, got %u", spv[pp_in_b]);
+    CHECK(spv[pp_out_a] == 3u, "expected per-patch output loc 3 preserved, got %u", spv[pp_out_a]);
+    std::printf("  PASS\n");
 }
 
 void TestTegraSwizzle() {
@@ -580,7 +759,182 @@ void TestTegraSwizzle() {
             }
         }
     }
-    std::printf("  PASS (%u block-linear + subrect + aligned cases)\n", cases + 1u);
+    // 3D block_depth non-clobbering GOB-column transfer tests:
+    // Slice-by-slice upload into 32x32x32 bd=16 (bpp=4) and 64x64x64 bd=16 (bpp=1),
+    // plus non-power-of-two 21x32x21 bd=16, partial subrect RMW, and 2D bd=1 parity.
+    {
+        struct VolSpec { uint32_t w, h, d, bpp, bh, bd; };
+        const VolSpec vols[] = {
+            {32u, 32u, 32u, 4u, 1u, 16u}, // 3D LUT RGBA8 bd=16
+            {64u, 64u, 64u, 1u, 1u, 16u}, // 3D blue-noise R8 bd=16
+            {21u, 32u, 21u, 4u, 1u, 16u}, // NPOT 3D volume bd=16
+            {32u, 16u,  8u, 2u, 1u,  8u}, // 3D half-depth volume bd=8
+            {32u, 32u,  4u, 4u, 2u,  1u}, // 2D array bd=1 compatibility
+        };
+        constexpr size_t kGuardBytes = 4096u;
+        for (int maxwell = 0; maxwell < 2; ++maxwell) {
+            for (const auto& v : vols) {
+                const size_t vol_sz = gpu::BlockLinearSize3D(v.w, v.h, v.d, v.bpp, v.bh, v.bd);
+                const uint32_t row_bytes = v.w * v.bpp;
+                const size_t slice_sz = static_cast<size_t>(row_bytes) * v.h;
+                const uint32_t gobs_x = (row_bytes + 63u) / 64u;
+                const uint32_t blocks_y = (v.h + v.bh * 8u - 1u) / (v.bh * 8u);
+                const size_t xy_col_bytes = static_cast<size_t>(v.bh) * 512u;
+
+                // Allocate with leading/trailing guard sentinels to catch any OOB write.
+                std::vector<uint8_t> backing(kGuardBytes + vol_sz + kGuardBytes, 0xA5u);
+                uint8_t* vol = backing.data() + kGuardBytes;
+                std::memset(vol, 0x5Au, vol_sz);
+                std::vector<uint8_t> expected_all(slice_sz * v.d, 0u);
+
+                struct SpyIo {
+                    uint8_t* base;
+                    size_t vol_sz;
+                    size_t xy_col_bytes;
+                    uint32_t gobs_x;
+                    uint32_t blocks_y;
+                    uint32_t w, h, bpp, bh, bd, cur_z;
+                    bool oob;
+                    bool wrong_col;
+                    uint32_t writes;
+                    static void Read(size_t off, uint8_t* dst, size_t bytes, void* user) {
+                        auto* s = static_cast<SpyIo*>(user);
+                        if (bytes != s->xy_col_bytes || off + bytes > s->vol_sz) {
+                            s->oob = true;
+                            std::memset(dst, 0, bytes);
+                            return;
+                        }
+                        std::memcpy(dst, s->base + off, bytes);
+                    }
+                    static void Write(size_t off, const uint8_t* src, size_t bytes, void* user) {
+                        auto* s = static_cast<SpyIo*>(user);
+                        if (bytes != s->xy_col_bytes || off + bytes > s->vol_sz) {
+                            s->oob = true;
+                            return;
+                        }
+                        bool match = false;
+                        for (uint32_t by = 0; by < s->blocks_y && !match; ++by) {
+                            for (uint32_t gx = 0; gx < s->gobs_x && !match; ++gx) {
+                                if (gpu::BlockLinearColumnOffset3D(s->w, s->h, s->bpp, s->bh, s->bd, gx, by, s->cur_z) == off) {
+                                    match = true;
+                                }
+                            }
+                        }
+                        if (!match) s->wrong_col = true;
+                        std::memcpy(s->base + off, src, bytes);
+                        ++s->writes;
+                    }
+                };
+
+                // Upload slices out of order (even then odd) to catch any cross-slice clobbering.
+                for (uint32_t pass = 0; pass < 2u; ++pass) {
+                    for (uint32_t z = pass; z < v.d; z += 2u) {
+                        uint8_t* src_slice = expected_all.data() + static_cast<size_t>(z) * slice_sz;
+                        for (size_t i = 0; i < slice_sz; ++i) {
+                            src_slice[i] = static_cast<uint8_t>((i * 53u + z * 97u + v.w * 7u + maxwell * 13u + 1u) & 0xFFu);
+                        }
+                        SpyIo spy{vol, vol_sz, xy_col_bytes, gobs_x, blocks_y, v.w, v.h, v.bpp, v.bh, v.bd, z, false, false, 0u};
+                        size_t min_off = 0, max_end = 0;
+                        gpu::SwizzleSubrect3DCols(v.w, v.h, v.d, v.bpp, 0u, 0u, z, v.w, v.h,
+                                                  v.bh, v.bd, src_slice, slice_sz, row_bytes,
+                                                  SpyIo::Read, SpyIo::Write, &spy, maxwell != 0,
+                                                  &min_off, &max_end);
+                        CHECK(!spy.oob && !spy.wrong_col,
+                              "3D SwizzleSubrect3DCols touched OOB/foreign slice for %ux%ux%u bd=%u z=%u",
+                              v.w, v.h, v.d, v.bd, z);
+                        CHECK(spy.writes == gobs_x * blocks_y && max_end <= vol_sz && min_off < max_end,
+                              "3D SwizzleSubrect3DCols col write count mismatch for %ux%ux%u bd=%u z=%u (%u != %u)",
+                              v.w, v.h, v.d, v.bd, z, spy.writes, gobs_x * blocks_y);
+                        ++cases;
+                    }
+                }
+
+                // Verify guard sentinels untouched.
+                bool guard_ok = true;
+                for (size_t i = 0; i < kGuardBytes; ++i) {
+                    if (backing[i] != 0xA5u || backing[kGuardBytes + vol_sz + i] != 0xA5u) {
+                        guard_ok = false;
+                        break;
+                    }
+                }
+                CHECK(guard_ok, "3D SwizzleSubrect3DCols corrupted guard bytes for %ux%ux%u bd=%u",
+                      v.w, v.h, v.d, v.bd);
+
+                // Verify EVERY slice round-trips cleanly via UnswizzleSubrect3D.
+                for (uint32_t z = 0; z < v.d; ++z) {
+                    std::vector<uint8_t> got_slice(slice_sz, 0xCCu);
+                    gpu::UnswizzleSubrect3D(got_slice.data(), got_slice.size(), vol, vol_sz,
+                                            v.bpp, v.w, v.h, v.d, 0u, 0u, z, v.w, v.h,
+                                            v.bh, v.bd, row_bytes, maxwell != 0);
+                    const uint8_t* want_slice = expected_all.data() + static_cast<size_t>(z) * slice_sz;
+                    CHECK(std::memcmp(got_slice.data(), want_slice, slice_sz) == 0,
+                          "3D slice round-trip mismatch %ux%ux%u bpp=%u bh=%u bd=%u z=%u max=%d",
+                          v.w, v.h, v.d, v.bpp, v.bh, v.bd, z, maxwell);
+                }
+
+                // Verify exact parity with TextureCache's DeswizzleVolumeTiles.
+                gpu::TegraMipLevelInfo lvl{};
+                lvl.width = v.w;
+                lvl.height = v.h;
+                lvl.depth = v.d;
+                lvl.blocks_w = v.w;
+                lvl.blocks_h = v.h;
+                lvl.bh_gobs = v.bh;
+                lvl.bd_gobs = v.bd;
+                lvl.gobs_x = gobs_x;
+                lvl.src_offset = 0u;
+                lvl.src_bytes = vol_sz;
+                const uint32_t total_blks = static_cast<uint32_t>(vol_sz / (xy_col_bytes * v.bd));
+                std::vector<uint8_t> full_deswz(slice_sz * v.d, 0xDDu);
+                gpu::DeswizzleVolumeTiles(full_deswz.data(), vol, lvl, v.bpp, 0u, total_blks, maxwell != 0);
+                CHECK(full_deswz == expected_all,
+                      "3D DeswizzleVolumeTiles parity failed %ux%ux%u bpp=%u bh=%u bd=%u max=%d",
+                      v.w, v.h, v.d, v.bpp, v.bh, v.bd, maxwell);
+
+                // Verify partial subrect RMW on a middle slice preserves sibling bytes & slices.
+                const uint32_t mid_z = v.d / 2u;
+                const uint32_t px = 3u, py = 2u, pw = std::min(7u, v.w - px), ph = std::min(6u, v.h - py);
+                const uint32_t ppitch = pw * v.bpp;
+                std::vector<uint8_t> patch3d(static_cast<size_t>(ppitch) * ph);
+                for (size_t i = 0; i < patch3d.size(); ++i) {
+                    patch3d[i] = static_cast<uint8_t>((i * 41u + 0x7Eu) & 0xFFu);
+                }
+                gpu::SwizzleSubrect3D(vol, vol_sz, patch3d.data(), patch3d.size(),
+                                      v.bpp, v.w, v.h, v.d, px, py, mid_z, pw, ph,
+                                      v.bh, v.bd, ppitch, maxwell != 0);
+                for (uint32_t ry = 0; ry < ph; ++ry) {
+                    std::memcpy(expected_all.data() + static_cast<size_t>(mid_z) * slice_sz +
+                                    static_cast<size_t>(py + ry) * row_bytes + static_cast<size_t>(px) * v.bpp,
+                                patch3d.data() + static_cast<size_t>(ry) * ppitch, ppitch);
+                }
+                std::vector<uint8_t> after_rmw(slice_sz * v.d, 0xEEu);
+                gpu::DeswizzleVolumeTiles(after_rmw.data(), vol, lvl, v.bpp, 0u, total_blks, maxwell != 0);
+                CHECK(after_rmw == expected_all,
+                      "3D partial subrect RMW clobbered sibling bytes %ux%ux%u bpp=%u bd=%u max=%d",
+                      v.w, v.h, v.d, v.bpp, v.bd, maxwell);
+
+                // Verify OOB dst_z == v.d performs zero writes.
+                SpyIo oob_spy{vol, vol_sz, xy_col_bytes, gobs_x, blocks_y, v.w, v.h, v.bpp, v.bh, v.bd, v.d, false, false, 0u};
+                gpu::SwizzleSubrect3DCols(v.w, v.h, v.d, v.bpp, 0u, 0u, v.d, v.w, v.h,
+                                          v.bh, v.bd, patch3d.data(), patch3d.size(), ppitch,
+                                          SpyIo::Read, SpyIo::Write, &oob_spy, maxwell != 0);
+                CHECK(oob_spy.writes == 0u && !oob_spy.oob,
+                      "3D SwizzleSubrect3DCols wrote OOB when dst_z == depth");
+            }
+        }
+        // Verify 2D bd=1 compatibility with BlockLinearSize.
+        CHECK(gpu::BlockLinearSize3D(128u, 64u, 1u, 4u, 8u, 1u) == gpu::BlockLinearSize(128u, 64u, 4u, 8u),
+              "BlockLinearSize3D 2D bd=1 mismatch");
+        std::vector<uint8_t> lin2d(128u * 64u * 4u), swz2d_a(gpu::BlockLinearSize(128u, 64u, 4u, 8u), 0u),
+            swz2d_b(swz2d_a.size(), 0u);
+        for (size_t i = 0; i < lin2d.size(); ++i) lin2d[i] = static_cast<uint8_t>((i * 29u + 3u) & 0xFFu);
+        gpu::SwizzleSubrect(swz2d_a.data(), swz2d_a.size(), lin2d.data(), lin2d.size(),
+                            4u, 128u, 64u, 0u, 0u, 128u, 64u, 8u, 128u * 4u, false);
+        gpu::SwizzleSubrect3D(swz2d_b.data(), swz2d_b.size(), lin2d.data(), lin2d.size(),
+                              4u, 128u, 64u, 1u, 0u, 0u, 0u, 128u, 64u, 8u, 1u, 128u * 4u, false);
+        CHECK(swz2d_a == swz2d_b, "SwizzleSubrect3D 2D bd=1 mismatch vs SwizzleSubrect");
+    }
+    std::printf("  PASS (%u block-linear + subrect + aligned + 3D cases)\n", cases + 1u);
 }
 
 void TestSpirvBuilderValidation() {
@@ -1010,6 +1364,454 @@ void TestNupArchiveAndRomFs() {
     vromfs.Unmount();
     nup.Close();
     ::unlink(tmp_path);
+
+    // Sub-test 5b: NUP kCodecLz4Block (codec=2, "LZ4B" seekable blocks: compressed + raw + tail)
+    {
+        char lz4_path[96];
+        std::snprintf(lz4_path, sizeof(lz4_path), "/tmp/mariachii_%ld_lz4b.nup", static_cast<long>(getpid()));
+        constexpr uint32_t kShift = 12u; // 4096 B blocks
+        constexpr uint32_t kBlk = 1u << kShift;
+        // 3 blocks: blk0 (4096 B, LZ4 compressed with RLE match), blk1 (4096 B, raw stored), blk2 (777 B, LZ4 compressed)
+        std::vector<uint8_t> plain(kBlk * 2u + 777u);
+        // Block 0: zstd magic + repeating pattern (compresses cleanly with overlapping match)
+        plain[0] = 0x28u; plain[1] = 0xB5u; plain[2] = 0x2Fu; plain[3] = 0xFDu;
+        for (size_t i = 4; i < kBlk; ++i) plain[i] = static_cast<uint8_t>('A' + (i & 3u));
+        // Block 1: raw incompressible pattern (stored raw, comp_len == raw_len)
+        for (size_t i = 0; i < kBlk; ++i) plain[kBlk + i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+        // Block 2: repeating 1-byte RLE + literal tail
+        for (size_t i = 0; i < 777u; ++i) plain[kBlk * 2u + i] = static_cast<uint8_t>(i < 10u ? (0x30u + i) : 0x7Au);
+
+        auto push_lz4_len = [](std::vector<uint8_t>& out, size_t extra) {
+            while (extra >= 255u) { out.push_back(255u); extra -= 255u; }
+            out.push_back(static_cast<uint8_t>(extra));
+        };
+        // Encode Block 0: 8 literals (zstd magic + "ABCD"), then match off=4 len=4088 (overlapping repeat!)
+        std::vector<uint8_t> b0;
+        b0.push_back((8u << 4) | 15u);
+        b0.insert(b0.end(), plain.begin(), plain.begin() + 8);
+        b0.push_back(4u); b0.push_back(0u); // offset = 4
+        push_lz4_len(b0, (kBlk - 8u) - 4u - 15u);
+
+        // Encode Block 1: raw (comp_len == kBlk)
+        std::vector<uint8_t> b1(plain.begin() + kBlk, plain.begin() + kBlk * 2u);
+
+        // Encode Block 2: 11 literals (10 header bytes + 1x 'z'), then match off=1 len=766 (1-byte RLE!)
+        std::vector<uint8_t> b2;
+        b2.push_back((11u << 4) | 15u);
+        b2.insert(b2.end(), plain.begin() + kBlk * 2u, plain.begin() + kBlk * 2u + 11u);
+        b2.push_back(1u); b2.push_back(0u); // offset = 1
+        push_lz4_len(b2, (777u - 11u) - 4u - 15u);
+
+        std::vector<uint8_t> lz4b;
+        const uint32_t bcnt = 3u, z = 0u;
+        const uint64_t o0 = 16ull + 4ull * 8ull;
+        const uint64_t o1 = o0 + b0.size();
+        const uint64_t o2 = o1 + b1.size();
+        const uint64_t o3 = o2 + b2.size();
+        lz4b.resize(static_cast<size_t>(o0), 0);
+        std::memcpy(lz4b.data() + 0, "LZ4B", 4);
+        std::memcpy(lz4b.data() + 4, &kShift, 4);
+        std::memcpy(lz4b.data() + 8, &bcnt, 4);
+        std::memcpy(lz4b.data() + 12, &z, 4);
+        const uint64_t offs[4] = {o0, o1, o2, o3};
+        std::memcpy(lz4b.data() + 16, offs, sizeof(offs));
+        lz4b.insert(lz4b.end(), b0.begin(), b0.end());
+        lz4b.insert(lz4b.end(), b1.begin(), b1.end());
+        lz4b.insert(lz4b.end(), b2.begin(), b2.end());
+
+        std::string lpool;
+        auto ladd = [&](const char* s) -> std::pair<uint32_t, uint32_t> {
+            const uint32_t o = static_cast<uint32_t>(lpool.size());
+            const uint32_t l = static_cast<uint32_t>(std::strlen(s));
+            lpool.append(s, l);
+            return {o, l};
+        };
+        const auto ls_root = ladd(""), ls_exe = ladd("exefs"), ls_rom = ladd("romfs");
+        const auto ls_main = ladd("main"), ls_npdm = ladd("main.npdm"), ls_dat = ladd("asset.bin");
+        const uint32_t lkids[] = {1, 2, 3, 4, 5}; // dir_count = 3 -> files are 3,4,5
+        const uint64_t lneed = 0x30 + 0x40 + 3 * 0x18 + 3 * 0x50;
+        const uint64_t lpoff = lneed + sizeof(lkids);
+        const uint64_t ltocs = lpoff + lpool.size();
+        const uint64_t lblob = align16(0x80 + ltocs);
+        const uint64_t le0 = lblob;
+        const uint64_t le1 = align16(le0 + f_main.size());
+        const uint64_t le2 = align16(le1 + npdm.size());
+        const uint64_t ltot = align16(le2 + lz4b.size());
+
+        std::vector<uint8_t> limg(static_cast<size_t>(ltot), 0);
+        std::memcpy(limg.data() + 0x00, "NUP\x01", 4);
+        std::memcpy(limg.data() + 0x04, &hsz, 2);
+        std::memcpy(limg.data() + 0x06, &hver, 2);
+        std::memcpy(limg.data() + 0x08, &toc_off, 8);
+        std::memcpy(limg.data() + 0x10, &ltocs, 8);
+        std::memcpy(limg.data() + 0x38, &lblob, 8);
+        std::memcpy(limg.data() + 0x40, &ltot, 8);
+        std::memcpy(limg.data() + 0x48, &pcnt, 4);
+        uint8_t* lt = limg.data() + 0x80;
+        const uint64_t ldc = 3, lfc = 3, lps = lpool.size();
+        std::memcpy(lt + 0x00, &tmagic, 4);
+        std::memcpy(lt + 0x04, &pcnt, 4);
+        std::memcpy(lt + 0x08, &ldc, 8);
+        std::memcpy(lt + 0x10, &lfc, 8);
+        std::memcpy(lt + 0x18, &lpoff, 8);
+        std::memcpy(lt + 0x20, &lps, 8);
+        size_t lp = 0x30;
+        std::memcpy(lt + lp + 0x00, &tid, 8);
+        std::memcpy(lt + lp + 0x08, &rdir, 4);
+        std::memcpy(lt + lp + 0x0C, &edir, 4);
+        std::memcpy(lt + lp + 0x10, &rfdir, 4);
+        lt[lp + 0x18] = loader::NupArchive::kPkgBase;
+        lp += 0x40;
+        auto lput_dir = [&](std::pair<uint32_t, uint32_t> nm, uint32_t fc, uint32_t cc) {
+            std::memcpy(lt + lp + 0x00, &nm.first, 4);
+            std::memcpy(lt + lp + 0x04, &nm.second, 4);
+            std::memcpy(lt + lp + 0x08, &fc, 4);
+            std::memcpy(lt + lp + 0x0C, &cc, 4);
+            lp += 0x18;
+        };
+        lput_dir(ls_root, 0, 2);
+        lput_dir(ls_exe, 2, 2);
+        lput_dir(ls_rom, 4, 1);
+        auto lput_file = [&](std::pair<uint32_t, uint32_t> nm, uint64_t sz, uint64_t eo, uint64_t esz, uint8_t codec) {
+            std::memcpy(lt + lp + 0x00, &nm.first, 4);
+            std::memcpy(lt + lp + 0x04, &nm.second, 4);
+            std::memcpy(lt + lp + 0x08, &sz, 8);
+            std::memcpy(lt + lp + 0x10, &eo, 8);
+            std::memcpy(lt + lp + 0x18, &esz, 8);
+            lt[lp + 0x40] = codec;
+            lp += 0x50;
+        };
+        lput_file(ls_main, f_main.size(), le0, f_main.size(), loader::NupArchive::kCodecRaw);
+        lput_file(ls_npdm, npdm.size(), le1, npdm.size(), loader::NupArchive::kCodecRaw);
+        lput_file(ls_dat, plain.size(), le2, lz4b.size(), loader::NupArchive::kCodecLz4Block);
+        std::memcpy(lt + lp, lkids, sizeof(lkids));
+        std::memcpy(lt + lpoff, lpool.data(), lpool.size());
+        std::memcpy(limg.data() + le0, f_main.data(), f_main.size());
+        std::memcpy(limg.data() + le1, npdm.data(), npdm.size());
+        std::memcpy(limg.data() + le2, lz4b.data(), lz4b.size());
+
+        FILE* lfp = std::fopen(lz4_path, "wb");
+        CHECK(lfp != nullptr, "fopen synth LZ4B NUP failed");
+        if (lfp) { std::fwrite(limg.data(), 1, limg.size(), lfp); std::fclose(lfp); }
+
+        loader::NupArchive lnup;
+        CHECK(lnup.Open(lz4_path), "NupArchive::Open(LZ4B) failed");
+        const uint32_t dat_idx = lnup.FindChildFile(lnup.Selected().base_romfs_dir, "asset.bin");
+        CHECK(dat_idx != UINT32_MAX, "FindChildFile(asset.bin) failed");
+        CHECK(lnup.HasZstdMagic(dat_idx) == 1, "HasZstdMagic(LZ4B) failed");
+        std::vector<uint8_t> got_all;
+        CHECK(lnup.ReadFileAll(dat_idx, got_all) && got_all == plain, "ReadFileAll(LZ4B) mismatch");
+        // Cross-block random range spanning end of blk0 + all of raw blk1 + start of blk2
+        std::vector<uint8_t> span(kBlk + 500u, 0);
+        const uint64_t span_off = kBlk - 200u;
+        CHECK(lnup.ReadFileRange(dat_idx, span_off, span.data(), span.size()) == span.size() &&
+                  std::memcmp(span.data(), plain.data() + span_off, span.size()) == 0,
+              "ReadFileRange(LZ4B cross-block) mismatch");
+        loader::VirtualRomFs lrom;
+        CHECK(lrom.MountNup(&lnup), "VirtualRomFs::MountNup(LZ4B) failed");
+        std::vector<uint8_t> vspan(span.size(), 0);
+        CHECK(lrom.Read(0x200 + span_off, vspan.data(), vspan.size()) == vspan.size() && vspan == span,
+              "VirtualRomFs::Read(LZ4B cross-block) mismatch");
+        lrom.Unmount();
+        lnup.Close();
+        ::unlink(lz4_path);
+    }
+
+    // Sub-test 5c: Pipelined buffered large-zstd spill (>24 MiB, window > 16 MiB fallback, non-2MiB-multiple tail) + cache reuse
+    {
+        const size_t big_sz = (25u * 1024u * 1024u) + 12345u;
+        std::vector<uint8_t> big_plain(big_sz);
+        // Highly compressible patterned blocks so ZSTD_compress finishes in ~5 ms while preserving unique bytes per block
+        for (size_t i = 0; i < big_sz; ++i) {
+            big_plain[i] = static_cast<uint8_t>(((i >> 12) * 37u + (i & 0x3Fu)) & 0xFFu);
+        }
+        std::vector<uint8_t> big_zstd(ZSTD_compressBound(big_sz));
+        ZSTD_CCtx* cctx = ZSTD_createCCtx();
+        CHECK(cctx != nullptr, "ZSTD_createCCtx(5c) failed");
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 1);
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_windowLog, 25); // 32 MiB window > kMaxIndexableWindow (16 MiB) -> exercises .bin spill
+        const size_t big_csz = ZSTD_compress2(cctx, big_zstd.data(), big_zstd.size(), big_plain.data(), big_sz);
+        ZSTD_freeCCtx(cctx);
+        CHECK(!ZSTD_isError(big_csz), "ZSTD_compress2(5c) failed");
+        big_zstd.resize(big_csz);
+
+        const char* sp_nup_path = "/tmp/mariachii_test_spill_pipe.nup";
+        const char* sp_dir = "/tmp/mariachii_test_spill_pipe_cache";
+        std::string spool;
+        auto sadd = [&](const char* s) -> std::pair<uint32_t, uint32_t> {
+            const uint32_t off = static_cast<uint32_t>(spool.size());
+            const uint32_t len = static_cast<uint32_t>(std::strlen(s));
+            spool.append(s, len);
+            return {off, len};
+        };
+        const auto s_empty = sadd("");
+        const auto s_exe = sadd("exefs");
+        const auto s_rom = sadd("romfs");
+        const auto s_main = sadd("main");
+        const auto s_npdm = sadd("main.npdm");
+        const auto s_big = sadd("big_archive.bin");
+
+        const uint32_t skids[5] = {1u, 2u, 3u, 4u, 5u};
+        const uint64_t spoff = 0x30u + 0x40u + 3u * 0x18u + 3u * 0x50u + sizeof(skids);
+        const uint64_t stsz = spoff + spool.size();
+        const uint64_t sboff = (0x80u + stsz + 15ull) & ~15ull;
+        const uint64_t se0 = sboff;
+        const uint64_t se1 = (se0 + f_main.size() + 15ull) & ~15ull;
+        const uint64_t se2 = (se1 + npdm.size() + 15ull) & ~15ull;
+        const uint64_t sfsz = se2 + big_zstd.size();
+
+        std::vector<uint8_t> simg(static_cast<size_t>(sfsz), 0);
+        std::memcpy(simg.data(), "NUP\x01", 4);
+        const uint16_t shsz = 0x80u, shver = 1u;
+        const uint64_t stoc = 0x80u;
+        const uint32_t spkg = 1u;
+        std::memcpy(simg.data() + 0x04, &shsz, 2);
+        std::memcpy(simg.data() + 0x06, &shver, 2);
+        std::memcpy(simg.data() + 0x08, &stoc, 8);
+        std::memcpy(simg.data() + 0x10, &stsz, 8);
+        std::memcpy(simg.data() + 0x38, &sboff, 8);
+        std::memcpy(simg.data() + 0x40, &sfsz, 8);
+        std::memcpy(simg.data() + 0x48, &spkg, 4);
+
+        uint8_t* st = simg.data() + stoc;
+        const uint32_t stmag = 0x01434F54u;
+        const uint64_t sdirc = 3u, sfilec = 3u, spsz = spool.size();
+        std::memcpy(st + 0x00, &stmag, 4);
+        std::memcpy(st + 0x04, &spkg, 4);
+        std::memcpy(st + 0x08, &sdirc, 8);
+        std::memcpy(st + 0x10, &sfilec, 8);
+        std::memcpy(st + 0x18, &spoff, 8);
+        std::memcpy(st + 0x20, &spsz, 8);
+        size_t sp = 0x30u;
+        const uint64_t stid = 0x0400555500001000ull;
+        const uint32_t sroot = 0u, sexe = 1u, srom = 2u, sver = 0u;
+        std::memcpy(st + sp + 0x00, &stid, 8);
+        std::memcpy(st + sp + 0x08, &sroot, 4);
+        std::memcpy(st + sp + 0x0C, &sexe, 4);
+        std::memcpy(st + sp + 0x10, &srom, 4);
+        std::memcpy(st + sp + 0x14, &sver, 4);
+        st[sp + 0x18] = loader::NupArchive::kPkgBase;
+        sp += 0x40u;
+        auto sput_dir = [&](std::pair<uint32_t, uint32_t> nm, uint32_t fc, uint32_t cc) {
+            std::memcpy(st + sp + 0x00, &nm.first, 4);
+            std::memcpy(st + sp + 0x04, &nm.second, 4);
+            std::memcpy(st + sp + 0x08, &fc, 4);
+            std::memcpy(st + sp + 0x0C, &cc, 4);
+            sp += 0x18u;
+        };
+        sput_dir(s_empty, 0, 2);
+        sput_dir(s_exe, 2, 2);
+        sput_dir(s_rom, 4, 1);
+        auto sput_file = [&](std::pair<uint32_t, uint32_t> nm, uint64_t sz, uint64_t eo, uint64_t esz, uint8_t codec) {
+            std::memcpy(st + sp + 0x00, &nm.first, 4);
+            std::memcpy(st + sp + 0x04, &nm.second, 4);
+            std::memcpy(st + sp + 0x08, &sz, 8);
+            std::memcpy(st + sp + 0x10, &eo, 8);
+            std::memcpy(st + sp + 0x18, &esz, 8);
+            st[sp + 0x40] = codec;
+            sp += 0x50u;
+        };
+        sput_file(s_main, f_main.size(), se0, f_main.size(), loader::NupArchive::kCodecRaw);
+        sput_file(s_npdm, npdm.size(), se1, npdm.size(), loader::NupArchive::kCodecRaw);
+        sput_file(s_big, big_sz, se2, big_zstd.size(), loader::NupArchive::kCodecZstd);
+        std::memcpy(st + sp, skids, sizeof(skids));
+        std::memcpy(st + spoff, spool.data(), spool.size());
+        std::memcpy(simg.data() + se0, f_main.data(), f_main.size());
+        std::memcpy(simg.data() + se1, npdm.data(), npdm.size());
+        std::memcpy(simg.data() + se2, big_zstd.data(), big_zstd.size());
+
+        FILE* sfp = std::fopen(sp_nup_path, "wb");
+        CHECK(sfp != nullptr, "fopen synth spill NUP failed");
+        if (sfp) { std::fwrite(simg.data(), 1, simg.size(), sfp); std::fclose(sfp); }
+
+        char expected_spill[256]{};
+        std::snprintf(expected_spill, sizeof(expected_spill), "%s/nup_%016llX_2_%llu.bin",
+                      sp_dir, static_cast<unsigned long long>(stid), static_cast<unsigned long long>(big_sz));
+        ::unlink(expected_spill);
+
+        loader::NupArchive snup;
+        CHECK(snup.Open(sp_nup_path, sp_dir), "NupArchive::Open(5c) failed");
+        const uint32_t big_idx = snup.FindChildFile(snup.Selected().base_romfs_dir, "big_archive.bin");
+        CHECK(big_idx != UINT32_MAX, "FindChildFile(big_archive.bin) failed");
+        // Read past 1 MiB prefix threshold to trigger pipelined spill + verify bytes across 2 MiB boundary + EOF tail
+        std::vector<uint8_t> mid(4096u, 0);
+        const uint64_t mid_off = (6u * 1024u * 1024u) - 1024u;
+        CHECK(snup.ReadFileRange(big_idx, mid_off, mid.data(), mid.size()) == mid.size() &&
+                  std::memcmp(mid.data(), big_plain.data() + mid_off, mid.size()) == 0,
+              "ReadFileRange(5c mid across 2MiB) mismatch");
+        std::vector<uint8_t> tail(20000u, 0);
+        const uint64_t tail_off = big_sz - tail.size();
+        CHECK(snup.ReadFileRange(big_idx, tail_off, tail.data(), tail.size()) == tail.size() &&
+                  std::memcmp(tail.data(), big_plain.data() + tail_off, tail.size()) == 0,
+              "ReadFileRange(5c tail) mismatch");
+        int raw_fd = -1;
+        uint64_t raw_off = 0;
+        CHECK(snup.LookupRawFileBacking(big_idx, tail_off, tail.size(), &raw_fd, &raw_off) &&
+                  raw_fd >= 0 && raw_off == tail_off,
+              "LookupRawFileBacking(5c spill) failed");
+        const auto first_mount = snup.BackingGeneration();
+        CHECK(first_mount != 0, "missing archive generation");
+        snup.Close();
+        CHECK(!snup.BackingGeneration(), "stale generation on close");
+
+        // Reopen and verify instant reuse of cached spill file
+        CHECK(snup.Open(sp_nup_path, sp_dir), "NupArchive::Open(5c reuse) failed");
+        CHECK(snup.BackingGeneration() != 0 && snup.BackingGeneration() != first_mount,
+              "source fd generation reused");
+        std::fill(tail.begin(), tail.end(), 0);
+        CHECK(snup.ReadFileRange(big_idx, tail_off, tail.data(), tail.size()) == tail.size() &&
+                  std::memcmp(tail.data(), big_plain.data() + tail_off, tail.size()) == 0,
+              "ReadFileRange(5c cached reuse) mismatch");
+        snup.Close();
+        ::unlink(expected_spill);
+        ::rmdir(sp_dir);
+        ::unlink(sp_nup_path);
+    }
+
+    // Sub-test 5d: ZstdSeekIndex (.zidx) bit-exact random-access seeking (single-frame + multi-frame + 4-thread stress)
+    {
+        const size_t raw_sz = (36u * 1024u * 1024u) + 7777u;
+        std::vector<uint8_t> plain(raw_sz);
+        // Mix of repetitive patterns, back-references up to 2 MiB, RLE runs, and pseudo-random blocks
+        // so compressed, raw, RLE, treeless, repeat-FSE, and rep[0..2] codepaths are ALL exercised!
+        uint64_t rng = 0x9E3779B97F4A7C15ull;
+        auto next_u32 = [&]() -> uint32_t {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            return static_cast<uint32_t>((rng * 2685821657736338717ull) >> 32);
+        };
+        for (size_t off = 0; off < raw_sz; ) {
+            const size_t blk = std::min<size_t>(65536u, raw_sz - off);
+            const uint32_t mode = static_cast<uint32_t>((off >> 16) % 5u);
+            if (mode == 0u) {
+                // RLE-friendly constant run
+                std::memset(plain.data() + off, static_cast<int>((off >> 16) & 0xFFu), blk);
+            } else if (mode == 1u) {
+                // Structured periodic pattern (Huffman + FSE)
+                for (size_t j = 0; j < blk; ++j) {
+                    plain[off + j] = static_cast<uint8_t>(((j * 13u + (off >> 12)) ^ (j >> 3)) & 0x7Fu);
+                }
+            } else if (mode == 2u && off >= 1500000u) {
+                // Long back-reference (~1.4 MiB back) inside 2 MiB zstd window!
+                std::memcpy(plain.data() + off, plain.data() + (off - 1400000u), blk);
+                plain[off + 17] ^= 0x5Au;
+            } else if (mode == 3u) {
+                // Incompressible pseudo-random bytes (triggers raw blocks!)
+                for (size_t j = 0; j < blk; ++j) {
+                    plain[off + j] = static_cast<uint8_t>(next_u32() & 0xFFu);
+                }
+            } else {
+                // Mixed short-match + literal distribution
+                for (size_t j = 0; j < blk; ++j) {
+                    plain[off + j] = static_cast<uint8_t>((j < 64u) ? (next_u32() & 0xFFu)
+                                                                    : plain[off + j - 37u] + static_cast<uint8_t>((j & 7u) == 0u));
+                }
+            }
+            off += blk;
+        }
+
+        // Compress as a single frame with windowLog=21 (2 MiB, matching real NUP zstd streams) + checksum!
+        ZSTD_CCtx* cctx = ZSTD_createCCtx();
+        CHECK(cctx != nullptr, "ZSTD_createCCtx(5d) failed");
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 3);
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_windowLog, 21);
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 1);
+        std::vector<uint8_t> comp(ZSTD_compressBound(raw_sz));
+        const size_t csz = ZSTD_compress2(cctx, comp.data(), comp.size(), plain.data(), raw_sz);
+        ZSTD_freeCCtx(cctx);
+        CHECK(!ZSTD_isError(csz), "ZSTD_compress2(5d) failed");
+        comp.resize(csz);
+
+        const char* comp_path = "/tmp/mariachii_test_zidx_src.bin";
+        const char* zidx_path = "/tmp/mariachii_test_zidx.zidx";
+        ::unlink(zidx_path);
+        {
+            FILE* fp = std::fopen(comp_path, "wb");
+            CHECK(fp != nullptr, "fopen zidx src failed");
+            if (fp) {
+                const uint8_t pad[32]{};
+                std::fwrite(pad, 1, sizeof(pad), fp); // test non-zero extent_offset (32 B)!
+                std::fwrite(comp.data(), 1, comp.size(), fp);
+                std::fclose(fp);
+            }
+        }
+        const int src_fd = ::open(comp_path, O_RDONLY);
+        CHECK(src_fd >= 0, "open zidx src failed");
+
+        uint64_t probed_win = 0;
+        CHECK(loader::ZstdSeekIndex::ProbeIndexable(src_fd, 32ull, comp.size(), raw_sz, &probed_win) &&
+                  probed_win == (2ull << 20),
+              "ZstdSeekIndex::ProbeIndexable failed (win=%llu)", static_cast<unsigned long long>(probed_win));
+
+        std::atomic<uint64_t> prog{0};
+        loader::ZstdSeekIndex zidx;
+        CHECK(zidx.BuildAndOpen(zidx_path, "synth_36m.bin", src_fd, 32ull, comp.size(), raw_sz,
+                                &prog, 4ull << 20),
+              "ZstdSeekIndex::BuildAndOpen failed");
+        CHECK(prog.load() == raw_sz && zidx.CheckpointCount() >= 8u,
+              "ZstdSeekIndex checkpoint/progress mismatch (prog=%llu cps=%zu)",
+              static_cast<unsigned long long>(prog.load()), zidx.CheckpointCount());
+
+        // Verify 60 random seeks (forward, backward, cross-checkpoint, window-hit, EOF tail) bit-for-bit!
+        std::vector<uint8_t> got;
+        for (int iter = 0; iter < 60; ++iter) {
+            const uint64_t off = (iter == 0) ? 0ull
+                               : (iter == 1) ? (raw_sz - 12345u)
+                               : (iter == 2) ? ((16ull << 20) - 512u) // straddles checkpoint boundary
+                               : (static_cast<uint64_t>(next_u32()) % (raw_sz - 65536u));
+            const size_t len = (iter == 1) ? 12345u
+                             : (iter == 2) ? 300000u
+                             : (1024u + (next_u32() % 131072u));
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(len, raw_sz - off));
+            got.assign(want, 0);
+            const size_t n = zidx.ReadRange(off, got.data(), want);
+            CHECK(n == want && std::memcmp(got.data(), plain.data() + off, want) == 0,
+                  "ZstdSeekIndex ReadRange mismatch iter=%d off=%llu len=%zu",
+                  iter, static_cast<unsigned long long>(off), want);
+        }
+
+        // Verify 4-thread concurrent random seeks + instant reopen reuse from disk!
+        zidx.Close();
+        CHECK(zidx.OpenExisting(zidx_path, src_fd, 32ull, comp.size(), raw_sz),
+              "ZstdSeekIndex::OpenExisting reuse failed");
+        struct ThrCtx {
+            const loader::ZstdSeekIndex* zidx;
+            const std::vector<uint8_t>* plain;
+            uint64_t seed;
+            std::atomic<bool>* ok;
+        };
+        std::atomic<bool> mt_ok{true};
+        ThrCtx tctx[4];
+        pthread_t tids[4]{};
+        auto thr_fn = [](void* arg) -> void* {
+            auto* c = static_cast<ThrCtx*>(arg);
+            uint64_t s = c->seed;
+            std::vector<uint8_t> buf(65536u);
+            for (int k = 0; k < 20; ++k) {
+                s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+                const uint64_t r = s * 2685821657736338717ull;
+                const uint64_t off = r % (c->plain->size() - 65536u);
+                const size_t len = 4096u + static_cast<size_t>((r >> 32) % 60000u);
+                if (c->zidx->ReadRange(off, buf.data(), len) != len ||
+                    std::memcmp(buf.data(), c->plain->data() + off, len) != 0) {
+                    c->ok->store(false, std::memory_order_release);
+                    break;
+                }
+            }
+            return nullptr;
+        };
+        for (int i = 0; i < 4; ++i) {
+            tctx[i] = {&zidx, &plain, 0x10001ull * static_cast<uint64_t>(i + 1), &mt_ok};
+            pthread_create(&tids[i], nullptr, thr_fn, &tctx[i]);
+        }
+        for (int i = 0; i < 4; ++i) pthread_join(tids[i], nullptr);
+        CHECK(mt_ok.load(), "ZstdSeekIndex 4-thread concurrent ReadRange mismatch");
+
+        zidx.Close();
+        ::close(src_fd);
+        ::unlink(zidx_path);
+        ::unlink(comp_path);
+        std::printf("  PASS (ZstdSeekIndex .zidx single-frame + random + 4-thread bit-exact OK)\n");
+    }
 }
 
 void TestPhase2ShaderRecompilerPorts() {
@@ -1127,6 +1929,102 @@ void TestPhase2ShaderRecompilerPorts() {
             if (out.ok) {
                 std::string serr;
                 CHECK(ValidateSpirv(out.spirv, &serr), "SM86 Phase 2 SPIR-V invalid: %s", serr.c_str());
+            }
+            // Verify SM86 WARPSYNC (0x948/0x348), BSYNC (0x941), and BREAK (0x942) barrier lowering:
+            // - WARPSYNC emits BAR.SYNC 0 in single-warp compute mode without explicit BAR.SYNC, no-op otherwise.
+            // - BSYNC emits BAR.SYNC 0 in single-warp compute mode when shared memory is accessed and no explicit
+            //   BAR.SYNC is present; no-op in non-compute, multi-warp, or explicit-BAR.SYNC shaders.
+            // - BREAK remains a no-op even in single-warp compute mode with shared memory.
+            {
+                constexpr Instruction kWarpsyncImm{{0x00007948u, 0xffffffffu, 0x03800000u, 0x000fe200u}};
+                constexpr Instruction kWarpsyncReg{{0x00007348u, 0x00000000u, 0x00000000u, 0x000fe200u}};
+                constexpr Instruction kBsyncB0{{0x00007941u, 0x00000000u, 0x03800000u, 0x000fea00u}};
+                constexpr Instruction kBreakB0{{0x00007942u, 0x00000000u, 0x03800000u, 0x000fe200u}};
+                constexpr Instruction kBarSyncAmpere{{0x00007b1du, 0x00000000u, 0x00000000u, 0x000fe200u}};
+                constexpr Instruction kStsRz{{0xff007388u, 0x000000ffu, 0x00000800u, 0x000fe200u}};
+                constexpr Instruction kLdsR3{{0xff037984u, 0x00000000u, 0x00000800u, 0x000e2200u}};
+                constexpr uint64_t kBarSync0 = 0xf0a8000000000000ull | (1ull << 43) | (1ull << 44) | (7ull << 39);
+                constexpr uint64_t kMembarCta = 0xef98000000000000ull;
+                const auto count_bars = [&](const Shader::Ampere::LoweredProgram& p) {
+                    size_t n = 0;
+                    for (uint64_t ins : p.instructions) {
+                        if ((ins & ~(0xfull << 16)) == kBarSync0) ++n;
+                    }
+                    return n;
+                };
+                const auto count_membars = [&](const Shader::Ampere::LoweredProgram& p) {
+                    size_t n = 0;
+                    for (uint64_t ins : p.instructions) {
+                        if ((ins & ~(0xfull << 16)) == kMembarCta) ++n;
+                    }
+                    return n;
+                };
+                Shader::Ampere::LoweringOptions gfx_opts{};
+                Shader::Ampere::LoweringOptions cs_mw_opts{};
+                cs_mw_opts.compute = true;
+                Shader::Ampere::LoweringOptions cs_sw_opts{};
+                cs_sw_opts.compute = true;
+                cs_sw_opts.single_warp = true;
+
+                const auto w_gfx = LowerToMaxwell(std::array{kWarpsyncImm, kWarpsyncReg, kExit}, gfx_opts);
+                const auto w_mw = LowerToMaxwell(std::array{kWarpsyncImm, kWarpsyncReg, kExit}, cs_mw_opts);
+                const auto w_cs = LowerToMaxwell(std::array{kWarpsyncImm, kWarpsyncReg, kExit}, cs_sw_opts);
+                CHECK(static_cast<bool>(w_gfx) && count_bars(w_gfx) == 0u && count_membars(w_gfx) == 0u,
+                      "WARPSYNC must be no-op outside compute");
+                CHECK(static_cast<bool>(w_mw) && count_bars(w_mw) == 0u && count_membars(w_mw) == 0u,
+                      "WARPSYNC must not emit barriers in multi-warp compute");
+                CHECK(static_cast<bool>(w_cs) && count_bars(w_cs) == 0u && count_membars(w_cs) == 2u,
+                      "WARPSYNC must emit MEMBAR.CTA (never BAR.SYNC 0) in single-warp compute");
+
+                const auto b_nosmem = LowerToMaxwell(std::array{kBsyncB0, kExit}, cs_sw_opts);
+                const auto b_smem_gfx = LowerToMaxwell(std::array{kStsRz, kBsyncB0, kLdsR3, kExit}, gfx_opts);
+                const auto b_smem_mw = LowerToMaxwell(std::array{kStsRz, kBsyncB0, kLdsR3, kExit}, cs_mw_opts);
+                const auto b_smem_bar = LowerToMaxwell(std::array{kStsRz, kBsyncB0, kBarSyncAmpere, kLdsR3, kExit}, cs_sw_opts);
+                const auto b_smem_cs = LowerToMaxwell(std::array{kStsRz, kBsyncB0, kBreakB0, kLdsR3, kExit}, cs_sw_opts);
+                CHECK(static_cast<bool>(b_nosmem) && count_bars(b_nosmem) == 0u && count_membars(b_nosmem) == 0u,
+                      "BSYNC without smem must remain no-op");
+                CHECK(static_cast<bool>(b_smem_gfx) && count_bars(b_smem_gfx) == 0u && count_membars(b_smem_gfx) == 0u,
+                      "BSYNC outside compute must remain no-op");
+                CHECK(static_cast<bool>(b_smem_mw) && count_bars(b_smem_mw) == 0u && count_membars(b_smem_mw) == 0u,
+                      "BSYNC in multi-warp compute must remain no-op");
+                CHECK(static_cast<bool>(b_smem_bar) && count_bars(b_smem_bar) == 1u && count_membars(b_smem_bar) == 0u,
+                      "BSYNC must not emit extra barrier when explicit BAR.SYNC exists");
+                CHECK(static_cast<bool>(b_smem_cs) && count_bars(b_smem_cs) == 0u && count_membars(b_smem_cs) == 1u,
+                      "BSYNC with smem in single-warp compute must emit 1 MEMBAR.CTA (never BAR.SYNC 0)");
+
+                // Compile a single-warp compute shader using STS -> BSYNC -> LDS -> WARPSYNC -> EXIT and verify
+                // spirv-val accepts it, OpMemoryBarrier (opcode 225) is present, and OpControlBarrier (224) is absent.
+                const Instruction bar_prog[] = {
+                    kStsRz,
+                    kBsyncB0,
+                    kLdsR3,
+                    kWarpsyncImm,
+                    kExit,
+                };
+                constexpr uint64_t kBarCsVa = 0x10010000ull;
+                std::memcpy(fm + kBarCsVa, bar_prog, sizeof(bar_prog));
+                env.workgroup_size[0] = 8u;
+                env.workgroup_size[1] = 4u;
+                env.workgroup_size[2] = 1u;
+                const auto bar_out = shader::CompileSwitch2ComputeToSpirv(fm, kBarCsVa, kBarCsVa, &env);
+                CHECK(bar_out.ok, "SM86 WARPSYNC/BSYNC compute SPIR-V compile failed: %s", bar_out.error);
+                if (bar_out.ok) {
+                    std::string serr;
+                    CHECK(ValidateSpirv(bar_out.spirv, &serr), "SM86 WARPSYNC/BSYNC SPIR-V invalid: %s", serr.c_str());
+                    size_t ctrl_barriers = 0;
+                    size_t mem_barriers = 0;
+                    for (size_t i = 5; i < bar_out.spirv.size();) {
+                        const uint32_t wc = bar_out.spirv[i] >> 16;
+                        const uint32_t op = bar_out.spirv[i] & 0xFFFFu;
+                        if (wc == 0u || i + wc > bar_out.spirv.size()) break;
+                        if (op == 224u /* OpControlBarrier */) ++ctrl_barriers;
+                        if (op == 225u /* OpMemoryBarrier */) ++mem_barriers;
+                        i += wc;
+                    }
+                    CHECK(ctrl_barriers == 0u && mem_barriers >= 2u,
+                          "Expected 0 OpControlBarrier and >= 2 OpMemoryBarrier for BSYNC+WARPSYNC, got ctrl=%zu mem=%zu",
+                          ctrl_barriers, mem_barriers);
+                }
             }
             munmap(fm_raw, kArenaSz);
         }
@@ -1434,7 +2332,111 @@ void TestPhase2NupVdecAndNativeOrder() {
         vdec.Shutdown();
     }
 
-    std::printf("  PASS (NPDM S2 ACID, 3-layer Switch 2 Edition NUP, VDEC held-release re-anchor OK)\n");
+    // 4. Nx2VideoEngine held-packet queue (burst >= 24, non-retrying client preserves VP9 inter-frames,
+    //    retrying client deduplicates cleanly, Flush() clears held packet).
+    {
+        video::Nx2VideoEngine vdec;
+        vdec.Init(
+            [](uint32_t id, video::VdecImageTarget* out, void*) -> bool {
+                out->image_id = id;
+                out->width = 64u;
+                out->height = 64u;
+                out->pitch = 64u;
+                out->size = 64u * 64u;
+                return true;
+            },
+            nullptr, nullptr, nullptr);
+        // Submit before Start() so WorkerLoop only decodes up to kMaxDecodedAhead (3) and queues inputs.
+        vdec.Configure("video/vp9", 64u, 64u, 200u);
+        uint64_t sid = 0u;
+        uint8_t pkt[4] = {0x82u, 0x49u, 0x83u, 0x00u};
+        // Fill past kMaxQueuedInputs (WorkerLoop can pull up to kMaxDecodedAhead = 3 into decoded_).
+        size_t accepted = 0u;
+        size_t refused_at = 0u;
+        for (size_t i = 0; i < 40u; ++i) {
+            pkt[3] = static_cast<uint8_t>(i);
+            if (vdec.SubmitInput(pkt, sizeof(pkt), static_cast<uint64_t>(i) * 1000ull, false, &sid)) {
+                ++accepted;
+            } else {
+                refused_at = i;
+                break;
+            }
+        }
+        CHECK(accepted >= video::Nx2VideoEngine::kMaxQueuedInputs,
+              "vdec must accept at least %zu burst packets (accepted=%zu)",
+              video::Nx2VideoEngine::kMaxQueuedInputs, accepted);
+        CHECK(refused_at > 0u, "vdec must eventually report ResultDecoderBusy when queue fills");
+
+        // Non-retrying client ignores busy and submits two more distinct packets, then EOS.
+        pkt[3] = static_cast<uint8_t>(refused_at + 1u);
+        CHECK(!vdec.SubmitInput(pkt, sizeof(pkt), static_cast<uint64_t>(refused_at + 1u) * 1000ull, false, &sid),
+              "non-retrying packet +1 still sees busy");
+        pkt[3] = static_cast<uint8_t>(refused_at + 2u);
+        CHECK(!vdec.SubmitInput(pkt, sizeof(pkt), static_cast<uint64_t>(refused_at + 2u) * 1000ull, false, &sid),
+              "non-retrying packet +2 still sees busy");
+        const size_t total_frames = refused_at + 3u;
+        CHECK(vdec.SubmitInput(nullptr, 0u, static_cast<uint64_t>(total_frames) * 1000ull, true, &sid),
+              "EOS must always be accepted and flush held_input_ ahead of EOS");
+
+        vdec.Start();
+        std::vector<uint64_t> got_pts;
+        bool saw_eos = false;
+        for (size_t i = 0; i < total_frames + 4u && !saw_eos; ++i) {
+            vdec.RegisterOrReleaseBuffer(1u, i > 0u, static_cast<uint64_t>(i + 1u));
+            video::VdecOutputInfo o{};
+            for (int t = 0; t < 200 && !vdec.GetOutputInfo(&o, static_cast<uint64_t>(i + 1u)); ++t) {
+                usleep(1000);
+            }
+            CHECK(o.image == 1u, "vdec non-retrying output %zu missing", i);
+            got_pts.push_back(o.pts_us);
+            if (o.end) saw_eos = true;
+        }
+        CHECK(saw_eos && got_pts.size() == total_frames,
+              "vdec non-retrying client lost frames: got=%zu want=%zu eos=%u",
+              got_pts.size(), total_frames, saw_eos ? 1u : 0u);
+        for (size_t i = 0; i < total_frames; ++i) {
+            CHECK(got_pts[i] == static_cast<uint64_t>(i) * 1000ull,
+                  "vdec non-retrying pts[%zu]=%llu want=%llu", i,
+                  static_cast<unsigned long long>(got_pts[i]),
+                  static_cast<unsigned long long>(static_cast<uint64_t>(i) * 1000ull));
+        }
+
+        // Retrying client: retry the identical refused packet multiple times, then Flush() discards held packet.
+        vdec.Configure("video/vp9", 64u, 64u, 300u);
+        size_t r_idx = 0u;
+        for (size_t i = 0; i < 64u; ++i) {
+            pkt[3] = static_cast<uint8_t>(i);
+            if (!vdec.SubmitInput(pkt, sizeof(pkt), static_cast<uint64_t>(i) * 1000ull, false, &sid)) {
+                // Allow worker thread to finish pre-decoding up to kMaxDecodedAhead so inputs_ stays saturated.
+                usleep(2000);
+                if (!vdec.SubmitInput(pkt, sizeof(pkt), static_cast<uint64_t>(i) * 1000ull, false, &sid)) {
+                    r_idx = i;
+                    break;
+                }
+            }
+        }
+        CHECK(r_idx >= video::Nx2VideoEngine::kMaxQueuedInputs, "retry test reached full queue");
+        // Retrying exact same packet twice must deduplicate (held_input_ replaced, not pushed to inputs_).
+        pkt[3] = static_cast<uint8_t>(r_idx);
+        CHECK(!vdec.SubmitInput(pkt, sizeof(pkt), static_cast<uint64_t>(r_idx) * 1000ull, false, &sid),
+              "retry #1 still busy");
+        CHECK(!vdec.SubmitInput(pkt, sizeof(pkt), static_cast<uint64_t>(r_idx) * 1000ull, false, &sid),
+              "retry #2 still busy");
+        // Flush() must clear inputs_ AND held_input_ so pre-flush held packet never leaks out.
+        vdec.Flush();
+        pkt[3] = 0xAAu;
+        CHECK(vdec.SubmitInput(pkt, sizeof(pkt), 777000ull, false, &sid), "post-flush submit 777000");
+        vdec.Start();
+        vdec.RegisterOrReleaseBuffer(2u, false, 1u);
+        video::VdecOutputInfo post_fl{};
+        for (int t = 0; t < 200 && !vdec.GetOutputInfo(&post_fl, 1u); ++t) usleep(1000);
+        CHECK(post_fl.image == 2u && post_fl.pts_us == 777000ull,
+              "post-flush must emit 777000, not stale held_input_ (got pts=%llu)",
+              static_cast<unsigned long long>(post_fl.pts_us));
+        vdec.Shutdown();
+    }
+
+    std::printf("  PASS (NPDM S2 ACID, 3-layer Switch 2 Edition NUP, VDEC held-release & held-input OK)\n");
 }
 
 uint32_t RunA64JitTests(); // a64_jit_tests.cpp
@@ -1604,6 +2606,80 @@ void TestImageRegistryAndGob() {
         q.exclude_depth_va = 0x40000000ull;
         CHECK(!reg.Find(q).matched, "exclude_depth_va did not exclude active depth surface");
     }
+    // Unrendered/stale RT aliasing an active Depth surface at the same VA must resolve to Depth;
+    // a rendered RT at the same frame wins for color TICs while a depth TIC (0x29..0x3E) prefers Depth.
+    {
+        CHECK(!tegra::IsDepthStencilTicFormat(0x09u), "R32 color TIC must not match depth-stencil");
+        CHECK(!tegra::IsDepthStencilTicFormat(0x28u), "0x28 below depth-stencil TIC range");
+        CHECK(tegra::IsDepthStencilTicFormat(0x29u), "Z24S8 must match depth-stencil TIC");
+        CHECK(tegra::IsDepthStencilTicFormat(0x2Fu), "Z32 must match depth-stencil TIC");
+        CHECK(tegra::IsDepthStencilTicFormat(0x30u), "Z32_X24S8 must match depth-stencil TIC");
+        CHECK(tegra::IsDepthStencilTicFormat(0x3Au), "Z16 must match depth-stencil TIC");
+        CHECK(tegra::IsDepthStencilTicFormat(0x3Eu), "0x3E top of depth-stencil TIC range");
+        CHECK(!tegra::IsDepthStencilTicFormat(0x3Fu), "0x3F above depth-stencil TIC range");
+
+        ImageRegistry dreg;
+        dreg.Clear();
+        dreg.Reserve(4);
+        dreg.AddRt(404u, 0x80000000ull, 1920u, 1080u, VK_FORMAT_R32_SFLOAT, false, 100ull,
+                   false, false, false, false, /*last_render_frame=*/0ull);
+        dreg.AddDepth(12u, 0x80000000ull, 1920u, 1080u, 1u, 1u, 0ull, nullptr,
+                      VK_FORMAT_D32_SFLOAT_S8_UINT, 100ull, false);
+        dreg.Finalize();
+        SurfaceQuery q{};
+        q.gpu_va = 0x80000000ull; q.width = 1920u; q.height = 1080u; q.tex_type = 1u;
+        q.tic_fmt = 0x2Fu; q.want_vk_fmt = VK_FORMAT_R32_SFLOAT;
+        const SurfaceMatch m0 = dreg.Find(q);
+        CHECK(m0.matched && m0.kind == SurfaceKind::Depth && m0.slot == 12u,
+              "unrendered RT shadowed active Depth slot at same VA");
+
+        ImageRegistry dreg2;
+        dreg2.Clear();
+        dreg2.Reserve(4);
+        dreg2.AddRt(405u, 0x80000000ull, 1920u, 1080u, VK_FORMAT_R32_SFLOAT, false, 100ull,
+                    false, false, false, false, /*last_render_frame=*/100ull);
+        dreg2.AddDepth(13u, 0x80000000ull, 1920u, 1080u, 1u, 1u, 0ull, nullptr,
+                       VK_FORMAT_D32_SFLOAT_S8_UINT, 100ull, false);
+        dreg2.Finalize();
+        // Depth TIC (Z32=0x2F) with live same-frame Depth must resolve to Depth even if a color RT aliased the VA.
+        const SurfaceMatch m1_depth = dreg2.Find(q);
+        CHECK(m1_depth.matched && m1_depth.kind == SurfaceKind::Depth && m1_depth.slot == 13u,
+              "depth-stencil TIC should prefer same-frame live Depth over aliased color RT");
+        // Color TIC (R32=0x09) with same-frame rendered RT must resolve to Rt.
+        SurfaceQuery q_col = q;
+        q_col.tic_fmt = 0x09u;
+        const SurfaceMatch m1_col = dreg2.Find(q_col);
+        CHECK(m1_col.matched && m1_col.kind == SurfaceKind::Rt && m1_col.slot == 405u,
+              "same-frame rendered RT should take priority over Depth slot for color TIC");
+        // Older Depth (< RT render frame) must still lose to newer rendered RT even on depth TIC.
+        ImageRegistry dreg_old;
+        dreg_old.Clear();
+        dreg_old.Reserve(4);
+        dreg_old.AddRt(406u, 0x80000000ull, 1920u, 1080u, VK_FORMAT_R32_SFLOAT, false, 101ull,
+                       false, false, false, false, /*last_render_frame=*/101ull);
+        dreg_old.AddDepth(14u, 0x80000000ull, 1920u, 1080u, 1u, 1u, 0ull, nullptr,
+                          VK_FORMAT_D32_SFLOAT_S8_UINT, 100ull, false);
+        dreg_old.Finalize();
+        const SurfaceMatch m_old = dreg_old.Find(q);
+        CHECK(m_old.matched && m_old.kind == SurfaceKind::Rt && m_old.slot == 406u,
+              "newer rendered RT must beat stale older-frame Depth");
+
+        // DRS GOB-padded depth recency: newer unpadded 854x480 Depth must beat stale exact-dim 864x480 Depth.
+        ImageRegistry dreg_drs;
+        dreg_drs.Clear();
+        dreg_drs.Reserve(4);
+        dreg_drs.AddDepth(20u, 0x814C80D000ull, 864u, 480u, 1u, 1u, 0ull, nullptr,
+                          VK_FORMAT_D32_SFLOAT, /*last_used_frame=*/99ull, false);
+        dreg_drs.AddDepth(21u, 0x814C80D000ull, 854u, 480u, 1u, 1u, 0ull, nullptr,
+                          VK_FORMAT_D32_SFLOAT, /*last_used_frame=*/100ull, false);
+        dreg_drs.Finalize();
+        SurfaceQuery q_drs{};
+        q_drs.gpu_va = 0x814C80D000ull; q_drs.width = 864u; q_drs.height = 480u; q_drs.tex_type = 1u;
+        q_drs.tic_fmt = 0x2Fu; q_drs.want_vk_fmt = VK_FORMAT_D32_SFLOAT;
+        const SurfaceMatch m_drs = dreg_drs.Find(q_drs);
+        CHECK(m_drs.matched && m_drs.kind == SurfaceKind::Depth && m_drs.slot == 21u,
+              "newer GOB-compatible DRS depth (854x480) must beat stale padded slot (864x480)");
+    }
     // Cube, CubeArray, VolMip, and skip_vol
     {
         SurfaceQuery q{};
@@ -1723,6 +2799,26 @@ void TestImageRegistryAndGob() {
               "2D compute TIC falsely matched cubemap vol_pool_ slot");
         CHECK(ImageRegistry::VolSlotMatchesComputeTic(3u, 128u, 128u, 1u, 5u, 128u, 128u, 6u),
               "2D-array compute TIC failed to match cubemap vol_pool_ slot");
+        // Format-aware compute aliasing: same-dim 2D/3D vol_pool_ slot with incompatible format
+        // (e.g. stale 960x540 R8_UNORM sky mask vs live 960x540 R16_SFLOAT depth) must be rejected.
+        CHECK(!ImageRegistry::VolSlotMatchesComputeTic(1u, 960u, 540u, 1u, 1u, 960u, 540u, 1u,
+                                                       VK_FORMAT_R8_UNORM, VK_FORMAT_R16_SFLOAT, 0x1bu, false),
+              "2D compute TIC R16_SFLOAT falsely matched stale R8_UNORM vol_pool_ slot");
+        CHECK(!ImageRegistry::VolSlotMatchesComputeTic(1u, 960u, 540u, 1u, 1u, 960u, 540u, 1u,
+                                                       VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SFLOAT, 0x1bu, false),
+              "2D compute TIC R16_SFLOAT falsely matched R16_UNORM vol_pool_ slot");
+        CHECK(!ImageRegistry::VolSlotMatchesComputeTic(2u, 64u, 36u, 48u, 2u, 64u, 36u, 48u,
+                                                       VK_FORMAT_R8G8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, 0x05u, false),
+              "3D compute TIC RGBA16F falsely matched R8G8_UNORM vol_pool_ slot");
+        CHECK(ImageRegistry::VolSlotMatchesComputeTic(1u, 960u, 540u, 1u, 1u, 960u, 540u, 1u,
+                                                      VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_SFLOAT, 0x1bu, false),
+              "2D compute TIC failed to match exact R16_SFLOAT vol_pool_ slot");
+        CHECK(ImageRegistry::VolSlotMatchesComputeTic(1u, 960u, 540u, 1u, 1u, 960u, 540u, 1u,
+                                                      VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM, 0x08u, false),
+              "2D compute TIC UNORM failed to match compatible sRGB vol_pool_ slot");
+        CHECK(ImageRegistry::VolSlotMatchesComputeTic(1u, 960u, 540u, 1u, 1u, 960u, 540u, 1u,
+                                                      VK_FORMAT_R8_UNORM, VK_FORMAT_UNDEFINED, 0u, false),
+              "2D compute TIC VK_FORMAT_UNDEFINED should remain compatible");
         ImageRegistry reg4;
         reg4.Clear();
         reg4.AddVol(32u, 0x8114487000ull, 32u, 24u, 64u, 1u, 1u, 2u, 0ull, 0ull,
@@ -1750,6 +2846,61 @@ void TestImageRegistryAndGob() {
               "1-bpp 384x333 RT failed to match 336x336 GOB-padded TIC");
         CHECK(GobPaddedDimScore(512u, 333u, 336u, 336u, 1u) >= 256u,
               "1-bpp 512x333 RT falsely matched 336x336 TIC beyond 64-px GOB width");
+
+        // Dual-mapped GMMU CPU-VA alias lookup (ImageRegistry::HasAnyCpuVa + FindByCpuVa)
+        // and TegraIntraGobOffset <-> DeswizzleBlockLinear bit-exact parity for 256x3 RGBA32F (bh=1).
+        {
+            ImageRegistry reg_alias;
+            reg_alias.Clear();
+            reg_alias.AddRt(12u, 0x812ec8f000ull, 256u, 3u, VK_FORMAT_R32G32B32A32_SFLOAT, false, 1601ull,
+                            false, false, false, true, 1601ull, 0x1368c8a000ull);
+            reg_alias.Finalize();
+            CHECK(reg_alias.HasAnyCpuVa(), "ImageRegistry::HasAnyCpuVa should be true when cpu_va is set");
+            SurfaceQuery qa{};
+            qa.gpu_va = 0x1368c8a000ull;
+            qa.width = 256u; qa.height = 3u; qa.tex_type = 1u;
+            qa.want_vk_fmt = VK_FORMAT_R32G32B32A32_SFLOAT;
+            CHECK(!reg_alias.Find(qa).matched, "Direct GPU-VA lookup must miss 1:1 CPU alias");
+            const SurfaceMatch ma = reg_alias.FindByCpuVa(0x1368c8a000ull, qa);
+            CHECK(ma.matched && ma.kind == SurfaceKind::Rt && ma.slot == 12u,
+                  "FindByCpuVa failed to match dual-mapped 256x3 RGBA32F RT via CPU alias");
+
+            constexpr uint32_t kLutW = 256u, kLutH = 3u, kBpp = 16u, kBh = 1u;
+            const size_t bl_sz = BlockLinearSize(kLutW, kLutH, kBpp, kBh);
+            CHECK(bl_sz == 0x8000u, "256x3 RGBA32F bh=1 BlockLinearSize != 0x8000");
+            std::vector<uint8_t> src_lin(kLutW * kLutH * kBpp);
+            for (uint32_t y = 0; y < kLutH; ++y) {
+                for (uint32_t x = 0; x < kLutW; ++x) {
+                    const float px[4] = {
+                        static_cast<float>(x) / 255.0f,
+                        static_cast<float>(y + 1u) * 0.35f,
+                        0.833f - static_cast<float>(x) * 0.001f,
+                        0.506f,
+                    };
+                    std::memcpy(src_lin.data() + (static_cast<size_t>(y) * kLutW + x) * kBpp, px, kBpp);
+                }
+            }
+            for (const bool mw : {false, true}) {
+                std::vector<uint8_t> bl_mem(bl_sz, 0xA5u);
+                const uint32_t row_bytes = kLutW * kBpp;
+                const uint32_t gobs_x = (row_bytes + 63u) >> 6;
+                for (uint32_t y = 0u; y < kLutH; ++y) {
+                    const uint32_t gob_y = y >> 3;
+                    const uint32_t in_gob_y = y & 7u;
+                    const size_t rbase = static_cast<size_t>(gob_y) * gobs_x * 512u;
+                    const uint8_t* srow = src_lin.data() + static_cast<size_t>(y) * row_bytes;
+                    for (uint32_t x = 0u; x < row_bytes; x += 16u) {
+                        const size_t off = rbase + static_cast<size_t>(x >> 6) * 512u +
+                                           TegraIntraGobOffset(x & 63u, in_gob_y, mw);
+                        std::memcpy(bl_mem.data() + off, srow + x, 16u);
+                    }
+                }
+                std::vector<uint8_t> dec_lin(src_lin.size(), 0u);
+                DeswizzleBlockLinear(dec_lin.data(), bl_mem.data(), kLutW, kLutH, kBpp, kBh, mw);
+                CHECK(std::memcmp(dec_lin.data(), src_lin.data(), src_lin.size()) == 0,
+                      "TegraIntraGobOffset sector swizzle failed bit-exact DeswizzleBlockLinear round-trip");
+            }
+        }
         ImageRegistry reg5;
         reg5.Clear();
         reg5.AddRt(132u, 0x8112c60000ull, 384u, 333u, VK_FORMAT_R8_UINT, false, 100ull, false, false, false, true);
@@ -1760,6 +2911,85 @@ void TestImageRegistryAndGob() {
         const SurfaceMatch mr8 = reg5.Find(qr8);
         CHECK(mr8.matched && mr8.kind == SurfaceKind::Rt && mr8.slot == 132u,
               "336x336 R8_UINT TIC failed to match 384x333 GOB-padded RT");
+
+        // 4-bpp 2D VolSlot mutable format aliasing (R32_UINT <-> RGBA8_UNORM / BGRA8_UNORM / sRGB),
+        // rejecting compressed (VK_FORMAT_UNDEFINED + non-zero tic_fmt), 8-bpp, and non-mutable slots.
+        ImageRegistry reg_vmut;
+        reg_vmut.Clear();
+        reg_vmut.AddVol(3u, 0x7a5b5c00ull, 1920u, 1080u, 1u, 1u, 8u, 1u, 0ull, 0ull,
+                        VK_FORMAT_R32_UINT, 100ull, false, false, 0xFFu, nullptr, 0ull, true);
+        reg_vmut.AddVol(4u, 0x7b5b5c00ull, 1920u, 1080u, 1u, 1u, 8u, 1u, 0ull, 0ull,
+                        VK_FORMAT_R32_UINT, 100ull, false, false, 0xFFu, nullptr, 0ull, false);
+        reg_vmut.Finalize();
+        SurfaceQuery qva{};
+        qva.gpu_va = 0x7a5b5c00ull; qva.width = 1920u; qva.height = 1080u; qva.tex_type = 1u;
+        qva.tic_fmt = 0x08u; qva.want_vk_fmt = VK_FORMAT_R8G8B8A8_UNORM; qva.for_storage = false;
+        const SurfaceMatch mva = reg_vmut.Find(qva);
+        CHECK(mva.matched && mva.kind == SurfaceKind::Vol && mva.slot == 3u &&
+                  mva.view == SurfaceViewVariant::FormatAlias,
+              "4-bpp mutable R32_UINT VolSlot failed to alias RGBA8_UNORM");
+        qva.want_vk_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+        const SurfaceMatch mvb = reg_vmut.Find(qva);
+        CHECK(mvb.matched && mvb.kind == SurfaceKind::Vol && mvb.slot == 3u &&
+                  mvb.view == SurfaceViewVariant::FormatAlias,
+              "4-bpp mutable R32_UINT VolSlot failed to alias BGRA8_UNORM");
+        qva.want_vk_fmt = VK_FORMAT_R8G8B8A8_SRGB; qva.srgb = true;
+        const SurfaceMatch mvs = reg_vmut.Find(qva);
+        CHECK(mvs.matched && mvs.kind == SurfaceKind::Vol && mvs.slot == 3u &&
+                  mvs.view == SurfaceViewVariant::FormatAlias,
+              "4-bpp mutable R32_UINT VolSlot failed to alias RGBA8_SRGB");
+        qva.want_vk_fmt = VK_FORMAT_UNDEFINED; qva.tic_fmt = 0x27u; qva.srgb = false;
+        CHECK(!reg_vmut.Find(qva).matched,
+              "Compressed BC4 TIC (VK_FORMAT_UNDEFINED) falsely aliased 4-bpp VolSlot");
+        qva.want_vk_fmt = VK_FORMAT_R16G16B16A16_SFLOAT; qva.tic_fmt = 0x05u;
+        CHECK(!reg_vmut.Find(qva).matched,
+              "8-bpp RGBA16F TIC falsely aliased 4-bpp VolSlot");
+        qva.gpu_va = 0x7b5b5c00ull; qva.want_vk_fmt = VK_FORMAT_R8G8B8A8_UNORM; qva.tic_fmt = 0x08u;
+        CHECK(!reg_vmut.Find(qva).matched,
+              "Non-mutable R32_UINT VolSlot falsely aliased RGBA8_UNORM");
+        CHECK(ImageRegistry::VolSlotMatchesComputeTic(1u, 1920u, 1080u, 1u, 1u, 1920u, 1080u, 1u,
+                                                      VK_FORMAT_R32_UINT, VK_FORMAT_R8G8B8A8_UNORM, 0x08u, false, true),
+              "Compute TIC RGBA8_UNORM failed to alias mutable R32_UINT VolSlot");
+        CHECK(!ImageRegistry::VolSlotMatchesComputeTic(1u, 1920u, 1080u, 1u, 1u, 1920u, 1080u, 1u,
+                                                       VK_FORMAT_R32_UINT, VK_FORMAT_R8G8B8A8_UNORM, 0x08u, false, false),
+              "Compute TIC RGBA8_UNORM falsely aliased non-mutable R32_UINT VolSlot");
+        CHECK(!ImageRegistry::VolSlotMatchesComputeTic(1u, 1920u, 1080u, 1u, 1u, 1920u, 1080u, 1u,
+                                                       VK_FORMAT_R32_UINT, VK_FORMAT_R8G8B8A8_UNORM, 0x08u, true, true),
+              "Compute storage TIC RGBA8_UNORM falsely aliased R32_UINT VolSlot");
+        CHECK(!ImageRegistry::VolSlotMatchesComputeTic(1u, 1920u, 1080u, 1u, 1u, 1920u, 1080u, 1u,
+                                                       VK_FORMAT_R32_UINT, VK_FORMAT_R16G16B16A16_SFLOAT, 0x05u, false, true),
+              "Compute TIC RGBA16F falsely aliased mutable 4-bpp R32_UINT VolSlot");
+
+        // MSAA physical-to-logical RT matching (e.g. 4x MSAA 3840x2160 TIC resolving 1920x1088 logical RT)
+        // must match the live RT slot without falsely matching unrelated 3x dimensions.
+        ImageRegistry reg6;
+        reg6.Clear();
+        reg6.AddRt(3u, 0x5481b000ull, 1920u, 1088u, VK_FORMAT_R8G8B8A8_UNORM,
+                   false, 100ull, false, false, false, true);
+        reg6.Finalize();
+        SurfaceQuery qmsaa{};
+        qmsaa.gpu_va = 0x5481b000ull; qmsaa.width = 3840u; qmsaa.height = 2160u; qmsaa.tex_type = 1u;
+        qmsaa.want_vk_fmt = VK_FORMAT_R8G8B8A8_UNORM; qmsaa.for_storage = false;
+        const SurfaceMatch mmsaa = reg6.Find(qmsaa);
+        CHECK(mmsaa.matched && mmsaa.kind == SurfaceKind::Rt && mmsaa.slot == 3u,
+              "4x MSAA physical 3840x2160 TIC failed to match 1920x1088 logical RT");
+        SurfaceQuery qbad{};
+        qbad.gpu_va = 0x5481b000ull; qbad.width = 5760u; qbad.height = 3240u; qbad.tex_type = 1u;
+        qbad.want_vk_fmt = VK_FORMAT_R8G8B8A8_UNORM; qbad.for_storage = false;
+        const SurfaceMatch mbad = reg6.Find(qbad);
+        CHECK(!mbad.matched, "Unrelated 3x physical TIC falsely matched 1920x1088 logical RT");
+        // GPU-baked BC4 (256x256, want_vk_fmt=UNDEFINED, tic_fmt=0x27) over a 64x64 R16G16B16A16_UINT
+        // RT must NEVER falsely match via 4x2 MSAA shift (must fall through to TryResolveGpuBakedBcTexture).
+        ImageRegistry reg7;
+        reg7.Clear();
+        reg7.AddRt(1260u, 0x123b966000ull, 64u, 64u, VK_FORMAT_R16G16B16A16_UINT,
+                   false, 100ull, false, false, false, true);
+        reg7.Finalize();
+        SurfaceQuery qbc4{};
+        qbc4.gpu_va = 0x123b966000ull; qbc4.width = 256u; qbc4.height = 256u; qbc4.tex_type = 1u;
+        qbc4.tic_fmt = 0x27u; qbc4.want_vk_fmt = VK_FORMAT_UNDEFINED; qbc4.for_storage = false;
+        const SurfaceMatch mbc4 = reg7.Find(qbc4);
+        CHECK(!mbc4.matched, "256x256 BC4 TIC falsely matched 64x64 R16G16B16A16_UINT RT via MSAA shift");
 
         // NACP SupportedLanguages offset 0x302C parsing + bounds safety
         std::vector<uint8_t> nacp(0x4000u, 0u);
@@ -1917,6 +3147,19 @@ void TestUnifiedMemoryAndGovernor() {
               "mip chain wasted a half-megabyte bin");
         CHECK(TextureCache::SlabClassForReq(17ull * 1024 * 1024, 65536u) == TextureCache::kSlabClasses,
               ">16M must bypass slabs");
+        for (uint64_t align = 1024; align <= (2u << 20); align *= 2u) {
+            for (uint64_t bytes = 1; bytes <= (16u << 20); bytes += 4093) {
+                const auto cls = TextureCache::SlabClassForReq(bytes, align);
+                const auto bin = TextureCache::SlabBlockBytes(cls);
+                const auto stride = TextureCache::ImageStride(cls, 1, bytes, align);
+                CHECK(stride >= bytes && stride <= bin && stride % align == 0,
+                      "single-image range too small, larger than class or misaligned");
+                CHECK(TextureCache::ImageStride(cls, 2, bytes, align) == bin, "multi-image stride changed");
+            }
+        }
+        const auto mip = TextureCache::SlabClassForReq(5594624u, 65536u);
+        CHECK(TextureCache::ImageStride(mip, 1, 5594624u, 65536u) == 86ull * 65536u,
+              "single image rounded to class boundary");
         // Tier-1 EffectiveSlabBytes: high DM headroom matches SlabTotalBytes; < 10 GiB uses 1x slabs for
         // >= 1.5 MiB classes (0 partial-slab tail waste) and <= 2 MiB slabs for <= 1 MiB classes.
         for (uint32_t c = 0; c < TextureCache::kSlabClasses; ++c) {
@@ -2357,6 +3600,146 @@ static void TestPackRtBlendAndTexelBufferTic() {
     CHECK(tbf.elems == 1024u && tbf.vk_fmt == VK_FORMAT_R32G32B32A32_SFLOAT && tbf.bpp == 16u &&
               tbf.byte_size == 16384u,
           "OneDBuffer RGBA32F decoded");
+
+    // 5. Sampled integer binding preserves native integer VkFormat (R32_UINT, R32G32B32A32_UINT, R16G16B16A16_UINT).
+    const TexelBufferInfo tb_int = DecodeTexelBufferTic(tic, 0u, false, true);
+    CHECK(tb_int.vk_fmt == VK_FORMAT_R32_UINT && tb_int.bpp == 4u &&
+              tb_int.elems == 1016320u && tb_int.byte_size == 4065280u,
+          "OneDBuffer sampled integer R32_UINT preserved");
+
+    uint32_t tic_u4[8]{};
+    tic_u4[0] = 0x01u | (4u << 7); // R32G32B32A32_UINT
+    tic_u4[1] = 0x2f2928e0u;
+    tic_u4[2] = 0x00000013u;
+    tic_u4[3] = 0u;
+    tic_u4[4] = 511u; // 512 elems
+    const TexelBufferInfo tbu4_f = DecodeTexelBufferTic(tic_u4, 0u, false, false);
+    const TexelBufferInfo tbu4_i = DecodeTexelBufferTic(tic_u4, 0u, false, true);
+    CHECK(tbu4_f.vk_fmt == VK_FORMAT_R32G32B32A32_SFLOAT && tbu4_f.bpp == 16u && tbu4_f.byte_size == 8192u,
+          "OneDBuffer sampled non-integer RGBA32_UINT remapped to RGBA32_SFLOAT");
+    CHECK(tbu4_i.vk_fmt == VK_FORMAT_R32G32B32A32_UINT && tbu4_i.bpp == 16u && tbu4_i.byte_size == 8192u,
+          "OneDBuffer sampled integer RGBA32_UINT preserved");
+
+    // 6. R16G16B16A16_UINT vs normalized R16G16B16A16_UNORM (8 bpp, exact elems & byte_size).
+    uint32_t tic_r16u[8]{};
+    tic_r16u[0] = 0x03u | (4u << 7); // R16G16B16A16_UINT
+    tic_r16u[1] = 0x40001008u;
+    tic_r16u[2] = 0x00000012u; // hdr_ver = 0
+    tic_r16u[3] = 1u;          // high16 = 1 -> 65536 + 100 = 65636 elems
+    tic_r16u[4] = 99u;
+    const TexelBufferInfo tb_r16u_i = DecodeTexelBufferTic(tic_r16u, 0u, false, true);
+    const TexelBufferInfo tb_r16u_f = DecodeTexelBufferTic(tic_r16u, 0u, false, false);
+    CHECK(tb_r16u_i.vk_fmt == VK_FORMAT_R16G16B16A16_UINT && tb_r16u_i.bpp == 8u &&
+              tb_r16u_i.elems == 65636u && tb_r16u_i.byte_size == 65636u * 8u,
+          "OneDBuffer R16G16B16A16_UINT integer binding decoded");
+    CHECK(tb_r16u_f.vk_fmt == VK_FORMAT_R16G16B16A16_UINT && tb_r16u_f.bpp == 8u &&
+              tb_r16u_f.byte_size == 65636u * 8u,
+          "OneDBuffer R16G16B16A16_UINT preserved (non-32b int format)");
+
+    uint32_t tic_r16n[8]{};
+    tic_r16n[0] = 0x03u | (2u << 7); // R16G16B16A16_UNORM (normalized)
+    tic_r16n[1] = 0x40001008u;
+    tic_r16n[2] = (2u << 21) | 0x00000012u; // hdr_ver != 0: ignores tic[3]
+    tic_r16n[3] = 0x55AAu;
+    tic_r16n[4] = 255u; // 256 elems
+    const TexelBufferInfo tb_r16n = DecodeTexelBufferTic(tic_r16n, 0u, false, false);
+    CHECK(tb_r16n.vk_fmt == VK_FORMAT_R16G16B16A16_UNORM && tb_r16n.bpp == 8u &&
+              tb_r16n.elems == 256u && tb_r16n.byte_size == 2048u,
+          "Non-OneDBuffer R16G16B16A16_UNORM uses 16-bit width");
+    std::printf("  PASS\n");
+}
+
+void TestTextureBufferTrackCachedAndIsInteger() {
+    std::printf("[TEST] TextureBufferDescriptor::is_integer & TrackCached(BitwiseOr32)...\n");
+    using namespace Shader;
+
+    class MockEnv final : public Environment {
+    public:
+        u64 ReadInstruction(u32) override { return 0; }
+        u32 ReadCbufValue(u32 index, u32 offset) override {
+            if (index != 0u) return 0u;
+            switch (offset) {
+            case 0x20u: return 0x10u;       // integer TBUF TIC index
+            case 0x24u: return 3u << 20;    // TSC index
+            case 0x30u: return 0x11u;       // normalized/float TBUF TIC index
+            case 0x34u: return 3u << 20;    // TSC index
+            default: return 0u;
+            }
+        }
+        TextureType ReadTextureType(u32) override { return TextureType::Buffer; }
+        TexturePixelFormat ReadTexturePixelFormat(u32 raw_handle) override {
+            return (raw_handle & 0xFFFFFu) == 0x10u ? TexturePixelFormat::R32_UINT
+                                                    : TexturePixelFormat::A8B8G8R8_UNORM;
+        }
+        bool IsTexturePixelFormatInteger(u32 raw_handle) override {
+            return (raw_handle & 0xFFFFFu) == 0x10u;
+        }
+        u32 ReadViewportTransformState() override { return 0; }
+        u32 TextureBoundBuffer() const override { return 0; }
+        u32 LocalMemorySize() const override { return 0; }
+        u32 SharedMemorySize() const override { return 0; }
+        std::array<u32, 3> WorkgroupSize() const override { return {1, 1, 1}; }
+        bool HasHLEMacroState() const override { return false; }
+        std::optional<ReplaceConstant> GetReplaceConstBuffer(u32, u32) override { return std::nullopt; }
+        void Dump(u64, u64) override {}
+    };
+
+    ObjectPool<IR::Inst> inst_pool{64};
+    ObjectPool<IR::Block> block_pool{8};
+    IR::Block* block = block_pool.Create(inst_pool);
+
+    auto append_tbuf_fetch = [&](u32 off_lo, u32 off_hi) -> IR::Inst* {
+        block->AppendNewInst(IR::Opcode::GetCbufU32, {IR::Value{0u}, IR::Value{off_lo}});
+        IR::Inst* c_lo = &block->Instructions().back();
+        block->AppendNewInst(IR::Opcode::GetCbufU32, {IR::Value{0u}, IR::Value{off_hi}});
+        IR::Inst* c_hi = &block->Instructions().back();
+        block->AppendNewInst(IR::Opcode::BitwiseOr32, {IR::Value{c_lo}, IR::Value{c_hi}});
+        IR::Inst* handle = &block->Instructions().back();
+        IR::TextureInstInfo info{};
+        info.type.Assign(TextureType::Buffer);
+        block->AppendNewInst(IR::Opcode::BindlessImageFetch,
+                             {IR::Value{handle}, IR::Value{0u}, IR::Value{0u}, IR::Value{0u}, IR::Value{0u}});
+        IR::Inst* fetch = &block->Instructions().back();
+        fetch->SetFlags(info);
+        return fetch;
+    };
+
+    IR::Inst* fetch_int = append_tbuf_fetch(0x20u, 0x24u);
+    IR::Inst* fetch_flt = append_tbuf_fetch(0x30u, 0x34u);
+    // Reuse combined handle (cb0[0x20] | cb0[0x24]) to verify TrackCached + descriptor dedup.
+    IR::Inst* fetch_int_dup = append_tbuf_fetch(0x20u, 0x24u);
+
+    IR::Program program{};
+    program.stage = Stage::Compute;
+    program.blocks.push_back(block);
+    program.post_order_blocks.push_back(block);
+
+    HostTranslateInfo host_info{};
+    host_info.ApplyDescriptorLimitPolicy();
+    MockEnv env;
+    Optimization::TexturePass(env, program, host_info);
+
+    const auto& tbufs = program.info.texture_buffer_descriptors;
+    CHECK(tbufs.size() == 2u, "expected 2 deduplicated texture buffer descriptors, got %zu", tbufs.size());
+    if (tbufs.size() == 2u) {
+        CHECK(tbufs[0].has_secondary && tbufs[0].cbuf_index == 0u && tbufs[0].cbuf_offset == 0x20u &&
+                  tbufs[0].secondary_cbuf_index == 0u && tbufs[0].secondary_cbuf_offset == 0x24u &&
+                  tbufs[0].is_integer,
+              "combined BitwiseOr32 integer TBUF descriptor fields mismatch");
+        CHECK(tbufs[1].has_secondary && tbufs[1].cbuf_index == 0u && tbufs[1].cbuf_offset == 0x30u &&
+                  tbufs[1].secondary_cbuf_index == 0u && tbufs[1].secondary_cbuf_offset == 0x34u &&
+                  !tbufs[1].is_integer,
+              "combined BitwiseOr32 non-integer TBUF descriptor fields mismatch");
+    }
+    CHECK(fetch_int->Flags<IR::TextureInstInfo>().is_integer == 1u &&
+              fetch_int->Flags<IR::TextureInstInfo>().descriptor_index == 0u,
+          "integer ImageFetch flag or descriptor_index mismatch");
+    CHECK(fetch_flt->Flags<IR::TextureInstInfo>().is_integer == 0u &&
+              fetch_flt->Flags<IR::TextureInstInfo>().descriptor_index == 1u,
+          "float ImageFetch flag or descriptor_index mismatch");
+    CHECK(fetch_int_dup->Flags<IR::TextureInstInfo>().is_integer == 1u &&
+              fetch_int_dup->Flags<IR::TextureInstInfo>().descriptor_index == 0u,
+          "dedup integer ImageFetch flag or descriptor_index mismatch");
     std::printf("  PASS\n");
 }
 
@@ -3711,10 +5094,177 @@ void TestTruthfulSyncClassifier() {
           "Expected DeferDma for InputsConsumed with own-channel kProdDmaReadback (defer=%u verdict=%u)",
           r5.defer ? 1u : 0u, static_cast<unsigned>(r5.verdict));
 
+    // 6. Completion with kProdOccQuery:
+    //   - sync_mode == 0 (conservative baseline) defers via DeferOccQuery.
+    //   - sync_mode >= 1 on presented frames (!slot_has_dma_rb) releases asynchronously via
+    //     ReleaseNoCpuReadback so Frame N+1 CPU overlaps Frame N GPU while prev_slot drains occ_readback_buf_.
+    //   - sync_mode >= 1 on mid-frame flushes (slot_has_dma_rb == true) defers via DeferDma.
+    for (uint32_t sm : {0u, 1u, 2u}) {
+        gpu::CrossPageSemaphoreOrder occ_ord;
+        gpu::SemClassifyInput in_occ{};
+        in_occ.cpu_va = 0x20004040ull;
+        in_occ.point = gpu::ReleasePoint::Completion;
+        in_occ.producer_mask = static_cast<uint8_t>(gpu::kProdOccQuery | gpu::kProdGpuSsboWrite);
+        in_occ.slot_has_dma_rb = false;
+        in_occ.slot_has_any_ssbo_rb = false;
+        in_occ.slot_has_cpu_ssbo_rb = false;
+        in_occ.snapshot_ready = true;
+        in_occ.sync_mode = sm;
+        const auto ro = gpu::ClassifySemaphore(in_occ, occ_ord);
+        if (sm == 0u) {
+            CHECK(ro.defer && ro.verdict == gpu::SyncVerdict::DeferOccQuery,
+                  "Expected DeferOccQuery for Completion+kProdOccQuery in sync_mode=0 (defer=%u verdict=%u)",
+                  ro.defer ? 1u : 0u, static_cast<unsigned>(ro.verdict));
+        } else {
+            CHECK(!ro.defer && ro.verdict == gpu::SyncVerdict::ReleaseNoCpuReadback,
+                  "Expected ReleaseNoCpuReadback for presented Completion+kProdOccQuery in sync_mode=%u (defer=%u verdict=%u)",
+                  sm, ro.defer ? 1u : 0u, static_cast<unsigned>(ro.verdict));
+        }
+
+        // Mid-frame flush (slot_has_dma_rb=true) with kProdOccQuery still defers via DeferDma!
+        gpu::CrossPageSemaphoreOrder occ_flush_ord;
+        gpu::SemClassifyInput in_occ_flush = in_occ;
+        in_occ_flush.slot_has_dma_rb = true;
+        const auto rf = gpu::ClassifySemaphore(in_occ_flush, occ_flush_ord);
+        CHECK(rf.defer && rf.verdict == gpu::SyncVerdict::DeferDma,
+              "Expected DeferDma for flushed Completion+kProdOccQuery in sync_mode=%u", sm);
+
+        // Disjoint InputsConsumed on the same channel still releases cleanly at Snapshot.
+        gpu::SemClassifyInput in_occ_ic = in_occ;
+        in_occ_ic.cpu_va = 0x20004140ull;
+        in_occ_ic.point = gpu::ReleasePoint::InputsConsumed;
+        in_occ_ic.sync_mode = 1u;
+        const auto ric = gpu::ClassifySemaphore(in_occ_ic, occ_ord);
+        CHECK(!ric.defer && ric.verdict == gpu::SyncVerdict::ReleaseInputConsumed,
+              "Expected ReleaseInputConsumed for disjoint InputsConsumed+kProdOccQuery");
+    }
+
+    std::printf("  PASS\n");
+}
+
+void TestSiritLocalAddressAndDeferredPhi() {
+    std::printf("[Test] Sirit Stream::LocalAddress + OpBranchConditional/OpPhi patching...\n");
+    Sirit::Module mod{0x00010500u};
+    mod.AddCapability(spv::Capability::Shader);
+    mod.SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
+
+    const Sirit::Id void_ty = mod.TypeVoid();
+    const Sirit::Id fn_ty = mod.TypeFunction(void_ty);
+    const Sirit::Id bool_ty = mod.TypeBool();
+    const Sirit::Id u32_ty = mod.TypeUInt(32);
+    const Sirit::Id cond = mod.ConstantTrue(bool_ty);
+    const Sirit::Id val0 = mod.Constant(u32_ty, uint32_t{11});
+    const Sirit::Id val1 = mod.Constant(u32_ty, uint32_t{22});
+
+    const Sirit::Id entry_fn = mod.OpFunction(void_ty, spv::FunctionControlMask::MaskNone, fn_ty);
+    const Sirit::Id entry_lbl = mod.OpLabel();
+    const Sirit::Id then_lbl = mod.OpLabel();
+    const Sirit::Id merge_lbl = mod.OpLabel();
+
+    mod.AddLabel(entry_lbl);
+    mod.OpSelectionMerge(merge_lbl, spv::SelectionControlMask::MaskNone);
+    // Regression: OpBranchConditional with (0, 0) weights previously over-reserved 6 words while
+    // writing 4, leaving words.size() == insert_index + 2 and misrecording DeferredOpPhi.
+    mod.OpBranchConditional(cond, then_lbl, merge_lbl);
+
+    mod.AddLabel(then_lbl);
+    mod.OpBranch(merge_lbl);
+
+    mod.AddLabel(merge_lbl);
+    const Sirit::Id parents[2] = {entry_lbl, then_lbl};
+    const Sirit::Id phi = mod.DeferredOpPhi(u32_ty, parents);
+    (void)phi;
+    mod.OpReturn();
+    mod.OpFunctionEnd();
+    mod.AddEntryPoint(spv::ExecutionModel::GLCompute, entry_fn, "main");
+    mod.AddExecutionMode(entry_fn, spv::ExecutionMode::LocalSize, 1u, 1u, 1u);
+
+    size_t calls = 0;
+    const Sirit::Id vals[2] = {val0, val1};
+    mod.PatchDeferredPhi([&](size_t arg, Sirit::Id parent) -> std::pair<Sirit::Id, Sirit::Id> {
+        CHECK(arg < 2, "Sirit PatchDeferredPhi out-of-bounds arg=%zu (LocalAddress desync)", arg);
+        ++calls;
+        return {vals[arg < 2 ? arg : 0], parent};
+    });
+    CHECK(calls == 2, "Sirit PatchDeferredPhi invoked %zu times (expected 2)", calls);
+
+    const std::vector<uint32_t> spv = mod.Assemble();
+    std::string spv_err;
+    CHECK(ValidateSpirv(spv, &spv_err), "Sirit DeferredOpPhi SPIR-V invalid: %s", spv_err.c_str());
+    std::printf("  PASS\n");
+}
+
+static void TestMegaBuild5PkgB() {
+    std::printf("[Test] Partial CB/SSBO overlap collection & vdec sticky post-EOS drain...\n");
+    {
+        struct TestRange {
+            uint64_t gva = 0;
+            uint64_t end = 0;
+            uint64_t hva = 0;
+            uint32_t entry_idx = 0;
+            uint64_t prefix_max_end = 0;
+            bool xfb_only = false;
+        };
+        // Synthetic ranges mimicking a cbuf [0x2000, 0x2400) partially overlapping a GPU-written
+        // slice [0x2240, 0x2370), a second overlapping slice [0x2300, 0x2500), an xfb_only slice
+        // that must be ignored, and disjoint neighbors.
+        std::vector<TestRange> ranges{
+            TestRange{0x1000ull, 0x1200ull, 0x50000ull, 0u, 0ull, false},
+            TestRange{0x2100ull, 0x2200ull, 0x53000ull, 3u, 0ull, true},
+            TestRange{0x2240ull, 0x2370ull, 0x51000ull, 1u, 0ull, false},
+            TestRange{0x2300ull, 0x2500ull, 0x52000ull, 2u, 0ull, false},
+            TestRange{0x3000ull, 0x3400ull, 0x54000ull, 4u, 0ull, false},
+        };
+        uint64_t max_e = 0ull;
+        for (auto& r : ranges) {
+            if (r.end > max_e) max_e = r.end;
+            r.prefix_max_end = max_e;
+        }
+        const uint64_t min_g = ranges.front().gva;
+        std::vector<const TestRange*> ovl;
+        gpu::ParallelRecorder::CollectOverlappingSortedRanges(ranges, min_g, max_e, 0x2000ull, 0x400u, ovl);
+        CHECK(ovl.size() == 2u && ovl[0]->entry_idx == 1u && ovl[1]->entry_idx == 2u,
+              "partial cbuf/SSBO overlap returned unexpected entries (cnt=%zu)", ovl.size());
+        gpu::ParallelRecorder::CollectOverlappingSortedRanges(ranges, min_g, max_e, 0x2000ull, 0u, ovl);
+        CHECK(ovl.empty(), "zero-byte cbuf must return no overlaps");
+        gpu::ParallelRecorder::CollectOverlappingSortedRanges(ranges, min_g, max_e, 0x1500ull, 0x400u, ovl);
+        CHECK(ovl.empty(), "disjoint cbuf must return no overlaps");
+        gpu::ParallelRecorder::CollectOverlappingSortedRanges(ranges, min_g, max_e, 0x2240ull, 0x80u, ovl);
+        CHECK(ovl.size() == 1u && ovl[0]->entry_idx == 1u,
+              "single-slice overlap lookup failed (cnt=%zu)", ovl.size());
+        gpu::ParallelRecorder::CollectOverlappingSortedRanges(ranges, min_g, max_e, 0x2240ull, 0x100u, ovl);
+        CHECK(ovl.size() == 2u && ovl[0]->entry_idx == 1u && ovl[1]->entry_idx == 2u,
+              "straddling two-slice lookup failed (cnt=%zu)", ovl.size());
+    }
+    {
+        struct ProgState { uint32_t last_sp = 0; uint32_t calls = 0; } pst{};
+        video::Nx2VideoEngine eng;
+        eng.Init(nullptr, nullptr,
+                 [](uint32_t sp, bool, void* u) {
+                     auto* p = static_cast<ProgState*>(u);
+                     p->last_sp = sp;
+                     ++p->calls;
+                 },
+                 &pst);
+        // Arm sticky waiter before EOS and verify RegisterOrReleaseBuffer + post-EOS drain.
+        eng.ResetSession(10u);
+        eng.NotifySyncptWaiter();
+        CHECK(eng.TestSyncptWaiterPending(), "NotifySyncptWaiter must set sticky flag");
+        const uint32_t sp1 = eng.RegisterOrReleaseBuffer(1u, true);
+        CHECK(sp1 == 11u && eng.TestSyncptWaiterPending(), "waiter remains pending while syncpt < handed");
+        eng.Flush();
+        CHECK(!eng.TestSyncptWaiterPending(), "Flush must clear sticky waiter flag");
+        eng.Stop();
+        const std::string dbg = eng.FormatDebugState();
+        CHECK(dbg.find("wp=0") != std::string::npos && dbg.find("sp=") != std::string::npos,
+              "FormatDebugState missing expected fields: %s", dbg.c_str());
+    }
     std::printf("  PASS\n");
 }
 
 int main(int argc, char** argv) {
+    TestMegaBuild5PkgB();
+    TestSiritLocalAddressAndDeferredPhi();
     TestTruthfulSyncClassifier();
     TestAdaptiveFrameGen();
     TestFrameStatsCollector();
@@ -3726,6 +5276,7 @@ int main(int argc, char** argv) {
     TestMeshBudget();
     TestBatch07Invariants();
     TestPackRtBlendAndTexelBufferTic();
+    TestTextureBufferTrackCachedAndIsInteger();
     TestBareComputeSsbosAndDescriptorArrays();
     TestPhase3MemoryInvariants();
     TestGmmuTable();
@@ -3746,11 +5297,44 @@ int main(int argc, char** argv) {
             CHECK(expected == actual, "word diff n=%u bit=%u", n, bit);
         }
     }
+    // Verify SsboReadWatcher tracks compact linear-RT watched ranges (ssbo_idx == UINT32_MAX)
+    // across age 0 (same-frame), age 1 (prev-frame), and age >= 2 (async ring) cleanly.
+    {
+        gpu::SsboReadWatcher watcher;
+        const uint64_t lin_gva = 0x137f177f80ull;
+        const uint64_t lin_cpu = 0x20100000ull;
+        gpu::SsboReadWatcher::WatchedRange wr{lin_cpu, lin_cpu + 128ull, lin_gva, UINT32_MAX, 100u, 0u, 0u};
+        watcher.Publish(&wr, 1u, false, 100u);
+        bool sf_recent = true;
+        CHECK(watcher.GetTierAndRecent(lin_gva, 100u, 60u, &sf_recent) == 0u && !sf_recent,
+              "unobserved linear RT must not trigger same-frame stall");
+        // Age 2 read -> async ring only (no same-frame stall)
+        watcher.Publish(&wr, 1u, false, 102u);
+        watcher.OnGuestRead(lin_cpu + 16ull);
+        CHECK(watcher.GetTierAndRecent(lin_gva, 102u, 60u, &sf_recent) == gpu::SsboReadWatcher::kTierAsyncRing &&
+                  !sf_recent,
+              "age>=2 linear RT read must classify as kTierAsyncRing");
+        // Age 1 read -> prev-frame tier (no same-frame stall)
+        wr.write_frame = 102u;
+        watcher.Publish(&wr, 1u, false, 103u);
+        watcher.OnGuestRead(lin_cpu + 64ull);
+        CHECK((watcher.GetTierAndRecent(lin_gva, 103u, 60u, &sf_recent) & gpu::SsboReadWatcher::kTierPrevFrame) != 0u &&
+                  !sf_recent,
+              "age==1 linear RT read must classify as kTierPrevFrame");
+        // Age 0 read -> same-frame strict stall
+        wr.write_frame = 104u;
+        watcher.Publish(&wr, 1u, false, 104u);
+        watcher.OnGuestRead(lin_cpu + 8ull);
+        CHECK((watcher.GetTierAndRecent(lin_gva, 104u, 60u, &sf_recent) & gpu::SsboReadWatcher::kTierSameFrame) != 0u &&
+                  sf_recent,
+              "age==0 linear RT read must classify as kTierSameFrame");
+    }
     TestTegraSwizzle();
     TestImageRegistryAndGob();
     TestFreeListAllocatorTopDown();
     TestUnifiedMemoryAndGovernor();
     TestMframeRoundTrip();
+    TestGeometryPackPreservesPatchVariables();
     TestSpirvBuilderValidation();
     TestNupArchiveAndRomFs();
     TestPhase2ShaderRecompilerPorts();

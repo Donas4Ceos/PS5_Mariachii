@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "cpu/a64_jit.h"
 #include "cpu/x64_emitter.h"
 #include "kernel/deadline_sched.h"
@@ -3187,6 +3190,32 @@ void EmitNarrow(X64Emitter& e, uint32_t rd, uint32_t rn, unsigned size, bool hig
     }
 }
 
+// Inline SQXTUN/SQXTUN2 (signed -> unsigned saturate) and SQXTN/SQXTN2 (signed -> signed saturate)
+// for 8H->8B/16B (size=0) and 4S->4H/8H (size=1). Matches MariachiiSimdNarrowWiden (no FPSR.QC).
+void EmitSatNarrow(X64Emitter& e, uint32_t rd, uint32_t rn, uint32_t size,
+                   bool is_unsigned_dst, bool high) {
+    EmitLoadV128(e, XMM0, rn);
+    e.Pxor(XMM1, XMM1);
+    if (is_unsigned_dst) {
+        if (size == 0u) e.Packuswb(XMM0, XMM1);
+        else e.Packusdw(XMM0, XMM1);
+    } else {
+        if (size == 0u) e.Packsswb(XMM0, XMM1);
+        else e.Packssdw(XMM0, XMM1);
+    }
+    if (high) {
+        if (rd < kNumPinnedV) {
+            e.Punpcklqdq(PinnedV(rd), XMM0);
+        } else {
+            EmitLoadV128(e, XMM1, rd);
+            e.Punpcklqdq(XMM1, XMM0);
+            EmitStoreV128(e, rd, XMM1);
+        }
+    } else {
+        EmitStoreV128(e, rd, XMM0);
+    }
+}
+
 // Each adjacent input pair occupies one output lane. Extend the halves
 // independently to avoid saturation or cross-lane carry.
 void EmitPairwiseLong(X64Emitter& e, uint32_t rd, uint32_t rn, uint32_t sz,
@@ -3361,6 +3390,7 @@ void A64Jit::Shutdown() {
     plan_.reset();
     plan_path_.clear();
     pending_patches_.clear();
+    shared_exits_ = {};
     leaves_.reset();
     std::memset(hot_pcs_, 0, sizeof(hot_pcs_));
     jit_mem_.Shutdown();
@@ -3714,6 +3744,10 @@ void A64Jit::WarmStaticRegions() {
             if (platform::NowNs() - begin > 45'000'000'000ull) break;
         }
         const uint64_t pc = plan_->Pc(cursor);
+        if (pc < kFlatTableBase || ((pc - kFlatTableBase) >> 2) >= flat_table_entries_) {
+            ++cursor;
+            continue;
+        }
         const size_t idx = (pc - kFlatTableBase) >> 2;
         if (compile_waiters_.load(std::memory_order_acquire) || pthread_mutex_trylock(&compile_mutex_)) {
             usleep(100);
@@ -3927,32 +3961,143 @@ void* A64Jit::MaybePromoteTier2(uint64_t guest_pc, uint32_t core_id) {
 }
 
 HaltReason A64Jit::RunUntilHalt(CpuState& state) {
-    uint64_t prev_pc = state.pc;
+#ifndef MARIACHII_PUBLIC_BUILD
+    uint64_t prev_block_pc = 0ull;
+    uint64_t recent_pcs[4]{};
+    uint32_t recent_idx = 0u;
+#endif
     uint64_t reclaim_retry_pc = ~0ull;
     for (;;) {
-        if (state.pc == 0 || (state.pc & 3ull) != 0 || state.pc < 0x08000000ull || state.pc >= 0x40000000ull) {
-            platform::Log("a64_jit: BAD PC=0x%llx from prev_pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx core=%u",
+        if (state.pc == 0 || (state.pc & 3ull) != 0 || state.pc < 0x08000000ull || state.pc >= 0x100000000ull) {
+#ifndef MARIACHII_PUBLIC_BUILD
+            constexpr uint64_t kGuestCodeStart = 0x08000000ull;
+            constexpr uint64_t kGuestCodeEnd = 0x100000000ull;
+            const uint64_t pc_rol8 = (state.pc << 8u) | (state.pc >> 56u);
+            auto can_read_guest = [this](uint64_t gva, size_t len, uint64_t limit) -> bool {
+                if (fastmem_base_ == nullptr || len == 0u || gva >= limit || len > limit - gva) {
+                    return false;
+                }
+                uintptr_t cur = reinterpret_cast<uintptr_t>(fastmem_base_ + gva);
+                const uintptr_t end_req = cur + len;
+                if (end_req < cur) return false;
+                while (cur < end_req) {
+                    void* seg_start = nullptr;
+                    void* seg_end = nullptr;
+                    uint32_t prot = 0;
+                    if (sceKernelQueryMemoryProtection(reinterpret_cast<void*>(cur), &seg_start, &seg_end, &prot) != 0 ||
+                        (prot & PS5_KERNEL_PROT_CPU_READ) == 0u) {
+                        return false;
+                    }
+                    const uintptr_t se = reinterpret_cast<uintptr_t>(seg_end);
+                    if (se <= cur) return false;
+                    cur = se;
+                }
+                return true;
+            };
+            auto dump_insns = [&](const char* label, uint64_t center) {
+                if (center < kGuestCodeStart || center >= kGuestCodeEnd || (center & 3ull) != 0ull) {
+                    platform::Log("a64_jit: %s insns @0x%llx: <out-of-range/unaligned>",
+                                  label, static_cast<unsigned long long>(center));
+                    return;
+                }
+                // Dump 16 instruction words spanning [center - 32, center + 28] safely word-by-word.
+                char buf_lo[128]{};
+                char buf_hi[128]{};
+                int pos_lo = 0;
+                int pos_hi = 0;
+                for (uint32_t k = 0; k < 16u; ++k) {
+                    const uint64_t back = (k < 8u) ? static_cast<uint64_t>(8u - k) * 4ull : 0ull;
+                    const uint64_t fwd = (k >= 8u) ? static_cast<uint64_t>(k - 8u) * 4ull : 0ull;
+                    const bool valid_addr = (k < 8u) ? (center >= back) : (center <= UINT64_MAX - fwd);
+                    const uint64_t waddr = (k < 8u) ? (center - back) : (center + fwd);
+                    char* dst = (k < 8u) ? buf_lo : buf_hi;
+                    int& pos = (k < 8u) ? pos_lo : pos_hi;
+                    const size_t rem = (k < 8u) ? (sizeof(buf_lo) - static_cast<size_t>(pos))
+                                                : (sizeof(buf_hi) - static_cast<size_t>(pos));
+                    if (rem == 0u) continue;
+                    int n = 0;
+                    if (valid_addr && waddr >= kGuestCodeStart && can_read_guest(waddr, 4u, kGuestCodeEnd)) {
+                        uint32_t word = 0u;
+                        std::memcpy(&word, fastmem_base_ + waddr, sizeof(word));
+                        n = std::snprintf(dst + pos, rem, "%s%08x", (pos > 0) ? " " : "", word);
+                    } else {
+                        n = std::snprintf(dst + pos, rem, "%s????????", (pos > 0) ? " " : "");
+                    }
+                    if (n > 0) pos += (static_cast<size_t>(n) < rem) ? n : static_cast<int>(rem - 1u);
+                }
+                platform::Log("a64_jit: %s@0x%llx [-32..-4]:  %s",
+                              label, static_cast<unsigned long long>(center), buf_lo);
+                platform::Log("a64_jit: %s@0x%llx [+0..+28]:  %s",
+                              label, static_cast<unsigned long long>(center), buf_hi);
+            };
+            platform::Log("a64_jit: BAD PC=0x%llx (rol8=0x%llx) prev_block_pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx core=%u",
                           static_cast<unsigned long long>(state.pc),
-                          static_cast<unsigned long long>(prev_pc),
+                          static_cast<unsigned long long>(pc_rol8),
+                          static_cast<unsigned long long>(prev_block_pc),
                           static_cast<unsigned long long>(state.x[30]),
                           static_cast<unsigned long long>(state.sp),
                           static_cast<unsigned long long>(state.x[29]), state.core_id);
-            platform::Log("a64_jit: x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x8=0x%llx x9=0x%llx x16=0x%llx x17=0x%llx",
+            platform::Log("a64_jit: recent_pcs[old..new]: 0x%llx -> 0x%llx -> 0x%llx -> 0x%llx (entries=%u)",
+                          static_cast<unsigned long long>(recent_pcs[(recent_idx + 0u) & 3u]),
+                          static_cast<unsigned long long>(recent_pcs[(recent_idx + 1u) & 3u]),
+                          static_cast<unsigned long long>(recent_pcs[(recent_idx + 2u) & 3u]),
+                          static_cast<unsigned long long>(recent_pcs[(recent_idx + 3u) & 3u]),
+                          recent_idx);
+            platform::Log("a64_jit: x0..x5:   %016llx %016llx %016llx %016llx %016llx %016llx",
                           static_cast<unsigned long long>(state.x[0]),
                           static_cast<unsigned long long>(state.x[1]),
                           static_cast<unsigned long long>(state.x[2]),
                           static_cast<unsigned long long>(state.x[3]),
+                          static_cast<unsigned long long>(state.x[4]),
+                          static_cast<unsigned long long>(state.x[5]));
+            platform::Log("a64_jit: x6..x11:  %016llx %016llx %016llx %016llx %016llx %016llx",
+                          static_cast<unsigned long long>(state.x[6]),
+                          static_cast<unsigned long long>(state.x[7]),
                           static_cast<unsigned long long>(state.x[8]),
                           static_cast<unsigned long long>(state.x[9]),
+                          static_cast<unsigned long long>(state.x[10]),
+                          static_cast<unsigned long long>(state.x[11]));
+            platform::Log("a64_jit: x12..x17: %016llx %016llx %016llx %016llx %016llx %016llx",
+                          static_cast<unsigned long long>(state.x[12]),
+                          static_cast<unsigned long long>(state.x[13]),
+                          static_cast<unsigned long long>(state.x[14]),
+                          static_cast<unsigned long long>(state.x[15]),
                           static_cast<unsigned long long>(state.x[16]),
                           static_cast<unsigned long long>(state.x[17]));
-            if (prev_pc >= 0x08000000ull && prev_pc < 0x40000000ull) {
-                const auto* w = reinterpret_cast<const uint32_t*>(fastmem_base_ + prev_pc);
-                platform::Log("a64_jit: prev_pc insns: %08x %08x %08x %08x | %08x %08x %08x %08x",
-                              w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+            platform::Log("a64_jit: x19..x24: %016llx %016llx %016llx %016llx %016llx %016llx",
+                          static_cast<unsigned long long>(state.x[19]),
+                          static_cast<unsigned long long>(state.x[20]),
+                          static_cast<unsigned long long>(state.x[21]),
+                          static_cast<unsigned long long>(state.x[22]),
+                          static_cast<unsigned long long>(state.x[23]),
+                          static_cast<unsigned long long>(state.x[24]));
+            platform::Log("a64_jit: x25..x30: %016llx %016llx %016llx %016llx %016llx %016llx",
+                          static_cast<unsigned long long>(state.x[25]),
+                          static_cast<unsigned long long>(state.x[26]),
+                          static_cast<unsigned long long>(state.x[27]),
+                          static_cast<unsigned long long>(state.x[28]),
+                          static_cast<unsigned long long>(state.x[29]),
+                          static_cast<unsigned long long>(state.x[30]));
+            const uint32_t ridx = state.rsb_idx;
+            platform::Log("a64_jit: rsb[top..top-7] (idx=%u): %llx %llx %llx %llx | %llx %llx %llx %llx",
+                          ridx,
+                          static_cast<unsigned long long>(state.rsb_guest[(ridx - 1u) & 15u]),
+                          static_cast<unsigned long long>(state.rsb_guest[(ridx - 2u) & 15u]),
+                          static_cast<unsigned long long>(state.rsb_guest[(ridx - 3u) & 15u]),
+                          static_cast<unsigned long long>(state.rsb_guest[(ridx - 4u) & 15u]),
+                          static_cast<unsigned long long>(state.rsb_guest[(ridx - 5u) & 15u]),
+                          static_cast<unsigned long long>(state.rsb_guest[(ridx - 6u) & 15u]),
+                          static_cast<unsigned long long>(state.rsb_guest[(ridx - 7u) & 15u]),
+                          static_cast<unsigned long long>(state.rsb_guest[(ridx - 8u) & 15u]));
+            dump_insns("prev_block", prev_block_pc);
+            if (state.x[30] != prev_block_pc) {
+                dump_insns("lr", state.x[30]);
             }
             uint64_t fp = state.x[29];
             for (int f = 0; f < 16 && fp >= 0x10000000ull && fp < 0x2000000000ull && (fp & 7ull) == 0; ++f) {
+                if (!can_read_guest(fp, 16u, 0x2000000000ull)) {
+                    break;
+                }
                 uint64_t next_fp = 0, next_lr = 0;
                 std::memcpy(&next_fp, fastmem_base_ + fp, 8);
                 std::memcpy(&next_lr, fastmem_base_ + fp + 8, 8);
@@ -3961,6 +4106,7 @@ HaltReason A64Jit::RunUntilHalt(CpuState& state) {
                 if (next_fp <= fp || next_fp - fp > 0x100000ull) break;
                 fp = next_fp;
             }
+#endif
             state.halt_reason = static_cast<uint32_t>(state.pc == 0 ? HaltReason::Return : HaltReason::InvalidInsn);
             return static_cast<HaltReason>(state.halt_reason);
         }
@@ -3979,7 +4125,6 @@ HaltReason A64Jit::RunUntilHalt(CpuState& state) {
             for (uint32_t i = 0; i < CpuState::kIcacheEntries; ++i) state.icache[i] = {~0ull, 0ull};
             state.jit_epoch = cur_epoch;
         }
-        prev_pc = state.pc;
         void* code = nullptr;
         if (HOT_PARAM(jit_tier2_enable) != 0u || MARIACHII_HOT_HAS_ACTIVE(hot::HotSlot::JitTier2Emit)) {
             code = MaybePromoteTier2(state.pc, state.core_id);
@@ -3999,6 +4144,11 @@ HaltReason A64Jit::RunUntilHalt(CpuState& state) {
             state.halt_reason = static_cast<uint32_t>(HaltReason::InvalidInsn);
             return HaltReason::InvalidInsn;
         }
+#ifndef MARIACHII_PUBLIC_BUILD
+        prev_block_pc = state.pc;
+        recent_pcs[recent_idx & 3u] = state.pc;
+        ++recent_idx;
+#endif
         state.halt_reason = static_cast<uint32_t>(HaltReason::None);
         state.jit_flags = PackJitFlags(state.nzcv);
         trampoline_(&state, code);
@@ -4009,6 +4159,133 @@ HaltReason A64Jit::RunUntilHalt(CpuState& state) {
             continue;
         }
         if (reason != HaltReason::UncompiledBranch) {
+            if (reason == HaltReason::InvalidInsn) {
+#ifdef MARIACHII_PUBLIC_BUILD
+                platform::Log("a64_jit: unsupported guest instruction");
+#else
+                auto can_read_mapped = [this](uint64_t gva, size_t len, uint64_t limit) -> bool {
+                    if (fastmem_base_ == nullptr || len == 0u || gva >= limit || len > limit - gva) {
+                        return false;
+                    }
+                    uintptr_t cur = reinterpret_cast<uintptr_t>(fastmem_base_ + gva);
+                    const uintptr_t end_req = cur + len;
+                    if (end_req < cur) return false;
+                    while (cur < end_req) {
+                        void* seg_start = nullptr;
+                        void* seg_end = nullptr;
+                        uint32_t prot = 0;
+                        if (sceKernelQueryMemoryProtection(reinterpret_cast<void*>(cur), &seg_start, &seg_end, &prot) != 0 ||
+                            (prot & PS5_KERNEL_PROT_CPU_READ) == 0u) {
+                            return false;
+                        }
+                        const uintptr_t se = reinterpret_cast<uintptr_t>(seg_end);
+                        if (se <= cur) return false;
+                        cur = se;
+                    }
+                    return true;
+                };
+                uint32_t bad_insn = 0u;
+                const bool pc_mapped = ((state.pc & 3ull) == 0ull && can_read_mapped(state.pc, 4u, 0x4000000000ull));
+                if (pc_mapped) {
+                    std::memcpy(&bad_insn, fastmem_base_ + state.pc, sizeof(bad_insn));
+                }
+                auto probe_str = [&](uint64_t addr, char* out, size_t max_chars) -> size_t {
+                    size_t len = 0u;
+                    if (addr < 0x100000ull || addr >= 0x4000000000ull) {
+                        out[0] = '\0';
+                        return 0u;
+                    }
+                    const uint64_t max_probe = std::min<uint64_t>(max_chars, 0x4000000000ull - addr);
+                    for (uint64_t i = 0u; i < max_probe; ++i) {
+                        if ((i == 0u || ((addr + i) & 0xFFFull) == 0ull) &&
+                            !can_read_mapped(addr + i, 1u, 0x4000000000ull)) {
+                            break;
+                        }
+                        const unsigned char ch = static_cast<unsigned char>(fastmem_base_[addr + i]);
+                        if (ch == 0u) break;
+                        if (ch >= 0x20u && ch <= 0x7Eu) {
+                            out[len++] = (ch == '"') ? '\'' : static_cast<char>(ch);
+                        } else if (ch == '\n' || ch == '\r' || ch == '\t') {
+                            out[len++] = ' ';
+                        } else {
+                            if (i == 0u) len = 0u;
+                            break;
+                        }
+                    }
+                    out[len] = '\0';
+                    return len;
+                };
+                char x0_str[97]{};
+                char x1_str[97]{};
+                const uint64_t x0 = state.x[0];
+                const uint64_t x1 = state.x[1];
+                const size_t x0_len = probe_str(x0, x0_str, 96u);
+                const size_t x1_len = probe_str(x1, x1_str, 96u);
+                const bool x0_mapped = (x0 >= 0x100000ull && x0 <= 0x4000000000ull - 32ull &&
+                                        can_read_mapped(x0, 32u, 0x4000000000ull));
+                char x0_hex[96]{};
+                if (x0_mapped) {
+                    static constexpr char kHex[] = "0123456789abcdef";
+                    size_t p = 0u;
+                    for (uint32_t i = 0u; i < 32u && p + 3u < sizeof(x0_hex); ++i) {
+                        const uint8_t b = static_cast<uint8_t>(fastmem_base_[x0 + i]);
+                        x0_hex[p++] = kHex[b >> 4];
+                        x0_hex[p++] = kHex[b & 0xFu];
+                        if ((i & 3u) == 3u && i + 1u < 32u) x0_hex[p++] = ' ';
+                    }
+                    x0_hex[p] = '\0';
+                }
+                platform::Log("a64_jit: unhandled insn 0x%08x (pc_mapped=%u) at pc=0x%llx lr=0x%llx x0=0x%llx(mapped=%u) x1=0x%llx",
+                              bad_insn, pc_mapped ? 1u : 0u,
+                              static_cast<unsigned long long>(state.pc),
+                              static_cast<unsigned long long>(state.x[30]),
+                              static_cast<unsigned long long>(x0), x0_mapped ? 1u : 0u,
+                              static_cast<unsigned long long>(x1));
+                if (x0_mapped) {
+                    platform::Log("a64_jit:   x0[0..31]: %s", x0_hex);
+                }
+                if (x0_len >= 2u) {
+                    platform::Log("a64_jit:   x0_str=\"%s\"", x0_str);
+                }
+                if (x1_len >= 2u) {
+                    platform::Log("a64_jit:   x1_str=\"%s\"", x1_str);
+                }
+                // For UDF #imm16 traps (e.g. runtime assertions), dump up to 96 printable ASCII chars
+                // and 16 hex bytes at x0 even when fewer than 32 bytes are mapped or byte 0 is non-ASCII.
+                if (pc_mapped && (bad_insn & 0xffff0000u) == 0u &&
+                    x0 >= 0x100000ull && x0 < 0x4000000000ull &&
+                    can_read_mapped(x0, 1u, 0x4000000000ull)) {
+                    const uint64_t udf_max = std::min<uint64_t>(96u, 0x4000000000ull - x0);
+                    char udf_str[97]{};
+                    char udf_hex[52]{};
+                    static constexpr char kHex[] = "0123456789abcdef";
+                    size_t hp = 0u;
+                    size_t sp = 0u;
+                    for (uint64_t i = 0u; i < udf_max; ++i) {
+                        if (i > 0u && ((x0 + i) & 0xFFFull) == 0ull &&
+                            !can_read_mapped(x0 + i, 1u, 0x4000000000ull)) {
+                            break;
+                        }
+                        const unsigned char ch = static_cast<unsigned char>(fastmem_base_[x0 + i]);
+                        if (i < 16u && hp + 3u < sizeof(udf_hex)) {
+                            udf_hex[hp++] = kHex[ch >> 4];
+                            udf_hex[hp++] = kHex[ch & 0xFu];
+                            if ((i & 3u) == 3u && i + 1u < 16u) udf_hex[hp++] = ' ';
+                        }
+                        if (ch == 0u && sp > 0u) break;
+                        udf_str[sp++] = (ch >= 0x20u && ch <= 0x7Eu)
+                                            ? ((ch == '"') ? '\'' : static_cast<char>(ch))
+                                            : '.';
+                    }
+                    udf_hex[hp] = '\0';
+                    udf_str[sp] = '\0';
+                    if (hp > 0u) {
+                        platform::Log("a64_jit:   udf=0x%04x x0_hex16=%s x0_ascii=\"%s\"",
+                                      bad_insn & 0xFFFFu, udf_hex, udf_str);
+                    }
+                }
+#endif
+            }
             return reason;
         }
     }
@@ -4062,6 +4339,7 @@ size_t A64Jit::ReclaimColdCacheNow(int restore_prio) {
                 flat_table_hi_ = 0u;
             }
             pending_patches_.clear();
+            shared_exits_ = {};
             if (leaves_) std::memset(leaves_.get(), 0, kLeafCount * sizeof(Leaf));
             std::memset(hot_pcs_, 0, sizeof(hot_pcs_));
             freed = jit_mem_.ResetAndDecommitAfterFirstChunk(trampoline_end_offset_);
@@ -4214,6 +4492,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
     const auto* guest_code = reinterpret_cast<const uint32_t*>(fastmem_base_ + entry_pc);
 
     size_t count = 0;
+    size_t max_seen_fwd_target = 0;
     while (count < kMaxInsns) {
         const uint32_t insn = guest_code[count];
         // Stop before zero padding / UDF#0 between functions so we never scan across
@@ -4222,8 +4501,26 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             if (count == 0) ++count;
             break;
         }
+        const size_t cur_i = count;
         ++count;
-        if ((insn & 0xFFFFFC1Fu) == 0xD65F0000u || (insn & 0xFFFFFBFFu) == 0xD65F0BFFu) break; // RET / RETAA / RETAB
+        // Track forward conditional branch targets so intra-function if/else unconditional B
+        // merges compile into a single region without ever scanning past standalone tail B / NRO0 headers.
+        int64_t fwd_rel = 0;
+        if ((insn & 0xFF000010u) == 0x54000000u) { // B.cond
+            fwd_rel = SignExtend((insn >> 5) & 0x7FFFFu, 19);
+        } else if ((insn & 0x7E000000u) == 0x34000000u) { // CBZ / CBNZ
+            fwd_rel = SignExtend((insn >> 5) & 0x7FFFFu, 19);
+        } else if ((insn & 0x7E000000u) == 0x36000000u) { // TBZ / TBNZ
+            fwd_rel = SignExtend((insn >> 5) & 0x3FFFu, 14);
+        }
+        if (fwd_rel > 0) {
+            const size_t t = cur_i + static_cast<size_t>(fwd_rel);
+            if (t < kMaxInsns && t > max_seen_fwd_target) max_seen_fwd_target = t;
+        }
+        if ((insn & 0xFFFFFC1Fu) == 0xD65F0000u || (insn & 0xFFFFFBFFu) == 0xD65F0BFFu) {
+            if (count > max_seen_fwd_target) break; // RET / RETAA / RETAB
+            continue;
+        }
         if ((insn & 0xFFFFFC1Fu) == 0xD61F0000u || (insn & 0xFFFFFB1Fu) == 0xD61F081Fu ||
             (insn & 0xFFFFFB00u) == 0xD71F0800u) break; // BR / BRAAZ / BRABZ / BRAA / BRAB
         if ((insn & 0xFFE0001Fu) == 0xD4000001u) {
@@ -4238,9 +4535,14 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             break;
         }
         if ((insn & 0xFC000000u) == 0x14000000u) {
-            // Stop at unconditional B so forward jumps over embedded data/headers (like NRO0)
-            // never scan non-code bytes.
-            break;
+            // Only cross unconditional B when an earlier conditional branch in this function
+            // already jumps past it (if/else diamond), never on standalone tail B or NRO0 headers.
+            if (count > max_seen_fwd_target) break;
+            const int64_t b_rel = SignExtend(insn & 0x03FFFFFFu, 26);
+            if (b_rel > 0) {
+                const size_t bt = cur_i + static_cast<size_t>(b_rel);
+                if (bt < kMaxInsns && bt > max_seen_fwd_target) max_seen_fwd_target = bt;
+            }
         }
     }
 
@@ -4618,6 +4920,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
     };
 
     size_t idx = 0;
+    bool terminal = false;
     for (; idx < count; ++idx) {
         if (idx > 0 && e.Size() + 1024 + cold_stubs.size() * 160 > slice.capacity) {
             break;
@@ -4716,10 +5019,12 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 }
             }
             EmitExit(e, pc + 4, HaltReason::Svc, svc_num);
+            terminal = idx + 1 == count;
             continue;
         }
         if ((insn & 0xFFE0001Fu) == 0xD4200000u) {
             EmitExit(e, pc, HaltReason::Brk);
+            terminal = idx + 1 == count;
             continue;
         }
 
@@ -5025,11 +5330,13 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                         EmitFastChainExit(e, slice.rw, slice.rx, flat_table_,
                                           reinterpret_cast<uint64_t>(jit_mem_.RxBase()), kFlatTableBase, flat_table_entries_,
                                           pc + 4, &local_patches, &cold_stubs);
+                        terminal = true;
                     }
                     continue;
                 }
             }
             emit_branch_target(idx, rel, target_pc, is_bl);
+            terminal = idx + 1 == count;
             continue;
         }
 
@@ -5074,12 +5381,14 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                         EmitFastChainExit(e, slice.rw, slice.rx, flat_table_,
                                           reinterpret_cast<uint64_t>(jit_mem_.RxBase()), kFlatTableBase, flat_table_entries_,
                                           pc + 4, &local_patches, &cold_stubs);
+                        terminal = true;
                     }
                 } else {
                     EmitFastChainDynamicExit(e, flat_table_, reinterpret_cast<uint64_t>(jit_mem_.RxBase()),
                                              kFlatTableBase, flat_table_entries_, R10, &cold_stubs);
                 }
             } else if (is_ret) {
+                terminal = idx + 1 == count;
                 // 0-cycle Hardware Zen 2 RAS return: validate top frame [RSP+8] == X30, then RET 8!
                 e.CmpMem64(RSP, R14, kOffTrampolineRsp);
                 cold_stubs.push_back({ColdStub::RetMiss, e.JccRel32Placeholder(CC_AE), 0, false, 0});
@@ -5087,6 +5396,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 cold_stubs.push_back({ColdStub::RetMismatch, e.JccRel32Placeholder(CC_NE), 0, false, 0});
                 e.RetImm16(8);
             } else {
+                terminal = idx + 1 == count;
                 // 1-uop RIP-relative safepoint at indirect BR (per-core check + exit in cold tail).
                 emit_safepoint_reg();
                 EmitFastChainDynamicExit(e, flat_table_, reinterpret_cast<uint64_t>(jit_mem_.RxBase()),
@@ -8209,6 +8519,22 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 EmitStoreGprToV64ZeroHi(e, rd, RAX);
                 continue;
             }
+            if (is_cnt) { // CNT Vd.8B / Vd.16B (nibble popcount LUT via pshufb)
+                EmitLoadV128(e, XMM0, rn);
+                if (!is_q) e.MovqXmm(XMM0, XMM0); // zero upper 64 bits so upper popcounts stay 0
+                EmitLoadConst128(e, XMM1, XMM4, 0x0302020102010100ull, 0x0403030203020201ull);
+                EmitLoadConst128(e, XMM2, XMM4, 0x0F0F0F0F0F0F0F0Full, 0x0F0F0F0F0F0F0F0Full);
+                e.Movdqa(XMM3, XMM0);
+                e.Pand(XMM3, XMM2);   // low nibbles
+                e.Psrlw(XMM0, 4);
+                e.Pand(XMM0, XMM2);   // high nibbles
+                e.Movdqa(XMM4, XMM1);
+                e.Pshufb(XMM4, XMM3);
+                e.Pshufb(XMM1, XMM0);
+                e.Paddb(XMM4, XMM1);
+                EmitStoreV128(e, rd, XMM4);
+                continue;
+            }
             const uint64_t fn = is_cnt
                                     ? reinterpret_cast<uint64_t>(&MariachiiSimdCnt)
                                     : (is_rev_not
@@ -8440,11 +8766,13 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 EmitNarrow(e, rd, rn, sz, is_q, (16u << sz) - immhb, opc == 0x11u);
                 continue;
             }
-            // Native SSE2 fast-path for SHL (!is_u, opc=0x0A), USHR (is_u, opc=0x00), SSHR (!is_u, opc=0x00) on H/S/D
+            // Native SSE2 fast-path for SHL (!is_u, opc=0x0A), USHR (is_u, opc=0x00), SSHR (!is_u, opc=0x00) on H/S/D,
+            // plus 8-bit SHL/USHR, USRA/SSRA (opc=0x02, B/H/S), and URSHR/SRSHR (opc=0x04, B/H/S).
             int esize = 0;
             if (immh & 8u) esize = 8;
             else if (immh & 4u) esize = 4;
             else if (immh & 2u) esize = 2;
+            else if (immh & 1u) esize = 1;
             if ((!is_scalar || esize == 8) && esize >= 2 &&
                 ((opc == 0x0Au && !is_u) || (opc == 0x00u && (is_u || esize <= 4)))) {
                 const uint8_t lsh = static_cast<uint8_t>(immhb - static_cast<uint32_t>(esize * 8));
@@ -8463,6 +8791,94 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     else e.Psrad(XMM0, rsh);
                 }
                 EmitStoreV128(e, rd, XMM0);
+                if (!is_q) { EmitZeroVHi64(e, rd); }
+                continue;
+            }
+            if (!is_scalar && esize >= 1 && esize <= 4 &&
+                ((esize == 1 && ((opc == 0x0Au && !is_u) || (opc == 0x00u && is_u))) ||
+                 opc == 0x02u || opc == 0x04u)) {
+                const uint8_t lsh = static_cast<uint8_t>(immhb - static_cast<uint32_t>(esize * 8));
+                const uint8_t rsh = static_cast<uint8_t>(static_cast<uint32_t>(esize * 16) - immhb);
+                auto splat_byte = [&](Xmm dst, uint8_t b) {
+                    e.MovImm32(RAX, static_cast<uint32_t>(b) * 0x01010101u);
+                    e.MovGprToXmm(dst, RAX, false);
+                    e.Pshufd(dst, dst, 0);
+                };
+                auto emit_shr_vec = [&](Xmm dst, int esz, uint8_t sh, bool is_unsigned) {
+                    if (esz == 1) {
+                        if (is_unsigned) {
+                            if (sh >= 8u) e.Pxor(dst, dst);
+                            else {
+                                e.Psrlw(dst, sh);
+                                splat_byte(XMM3, static_cast<uint8_t>(0xFFu >> sh));
+                                e.Pand(dst, XMM3);
+                            }
+                        } else {
+                            // Arithmetic right shift of packed int8 via int16 shifts (clamps count >= 8 to 7).
+                            const uint8_t eff = (sh >= 8u) ? 7u : sh;
+                            e.Movdqa(XMM2, dst);
+                            e.Psllw(XMM2, 8);
+                            e.Psraw(XMM2, static_cast<uint8_t>(8u + eff));
+                            e.MovImm32(RAX, 0x00FF00FFu);
+                            e.MovGprToXmm(XMM3, RAX, false);
+                            e.Pshufd(XMM3, XMM3, 0);
+                            e.Pand(XMM2, XMM3);
+                            e.Psraw(dst, static_cast<uint8_t>(8u + eff));
+                            e.Psllw(dst, 8);
+                            e.Por(dst, XMM2);
+                        }
+                    } else if (esz == 2) {
+                        if (is_unsigned) {
+                            if (sh >= 16u) e.Pxor(dst, dst);
+                            else e.Psrlw(dst, sh);
+                        } else {
+                            e.Psraw(dst, sh);
+                        }
+                    } else {
+                        if (is_unsigned) {
+                            if (sh >= 32u) e.Pxor(dst, dst);
+                            else e.Psrld(dst, sh);
+                        } else {
+                            e.Psrad(dst, sh);
+                        }
+                    }
+                };
+                EmitLoadV128(e, XMM0, rn);
+                if (opc == 0x0Au) { // 8-bit SHL
+                    if (lsh > 0u) {
+                        e.Psllw(XMM0, lsh);
+                        splat_byte(XMM1, static_cast<uint8_t>(0xFFu << lsh));
+                        e.Pand(XMM0, XMM1);
+                    }
+                    EmitStoreV128(e, rd, XMM0);
+                } else if (opc == 0x00u) { // 8-bit USHR
+                    emit_shr_vec(XMM0, 1, rsh, true);
+                    EmitStoreV128(e, rd, XMM0);
+                } else if (opc == 0x02u) { // USRA / SSRA (B/H/S)
+                    emit_shr_vec(XMM0, esize, rsh, is_u);
+                    EmitLoadV128(e, XMM1, rd);
+                    if (esize == 1) e.Paddb(XMM1, XMM0);
+                    else if (esize == 2) e.Paddw(XMM1, XMM0);
+                    else e.Paddd(XMM1, XMM0);
+                    EmitStoreV128(e, rd, XMM1);
+                } else { // URSHR / SRSHR (B/H/S): (x >> rsh) + ((x >> (rsh - 1)) & 1) avoids all overflow!
+                    e.Movdqa(XMM1, XMM0);
+                    if (rsh > 1u) {
+                        if (esize == 1) e.Psrlw(XMM1, static_cast<uint8_t>(rsh - 1u));
+                        else if (esize == 2) e.Psrlw(XMM1, static_cast<uint8_t>(rsh - 1u));
+                        else e.Psrld(XMM1, static_cast<uint8_t>(rsh - 1u));
+                    }
+                    const uint32_t one_pat = (esize == 1) ? 0x01010101u : (esize == 2 ? 0x00010001u : 0x00000001u);
+                    e.MovImm32(RAX, one_pat);
+                    e.MovGprToXmm(XMM3, RAX, false);
+                    e.Pshufd(XMM3, XMM3, 0);
+                    e.Pand(XMM1, XMM3);
+                    emit_shr_vec(XMM0, esize, rsh, is_u);
+                    if (esize == 1) e.Paddb(XMM0, XMM1);
+                    else if (esize == 2) e.Paddw(XMM0, XMM1);
+                    else e.Paddd(XMM0, XMM1);
+                    EmitStoreV128(e, rd, XMM0);
+                }
                 if (!is_q) { EmitZeroVHi64(e, rd); }
                 continue;
             }
@@ -8489,7 +8905,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const bool is_tbx = ((insn >> 12) & 1u) != 0;
             const uint32_t rn = (insn >> 5) & 31u;
             const uint32_t rd = insn & 31u;
-            if ((len == 1u && !is_tbx) || HOT_PARAM(jit_vector_fast)) {
+            if (((len == 1u || len == 2u) && !is_tbx) || HOT_PARAM(jit_vector_fast)) {
                 EmitTableLookup(e, rd, rn, rm, len, is_tbx, is_q);
                 continue;
             }
@@ -8519,6 +8935,10 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 const uint32_t rd = insn & 31u;
                 if (opc == 0x12u && !is_u && size <= 2u) { // XTN / XTN2
                     EmitNarrow(e, rd, rn, size, is_q);
+                    continue;
+                }
+                if (((opc == 0x12u && is_u) || (opc == 0x14u && !is_u)) && size <= 1u) { // SQXTUN / SQXTN (8H/4S)
+                    EmitSatNarrow(e, rd, rn, size, is_u, is_q);
                     continue;
                 }
                 e.Push(RDI);
@@ -8785,6 +9205,96 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     }
                     continue;
                 }
+                if (!is_fp && !is_scalar && !u && (size == 1u || size == 2u) &&
+                    (opc == 0x8u || opc == 0x0u || opc == 0x4u)) { // Integer MUL / MLA / MLS by element (4H/8H/2S/4S)
+                    if (size == 1u) {
+                        const uint32_t rm = rm_low;
+                        const uint32_t eidx = (H << 2) | (L << 1) | M;
+                        EmitLoadV128(e, XMM1, rm);
+                        if (eidx < 4u) {
+                            e.Pshuflw(XMM1, XMM1, static_cast<uint8_t>(eidx * 0x55u));
+                            e.Pshufd(XMM1, XMM1, 0x00u);
+                        } else {
+                            e.Pshufhw(XMM1, XMM1, static_cast<uint8_t>((eidx - 4u) * 0x55u));
+                            e.Pshufd(XMM1, XMM1, 0xAAu);
+                        }
+                        EmitLoadV128(e, XMM0, rn);
+                        e.Pmullw(XMM0, XMM1);
+                        if (opc == 0x8u) {
+                            EmitStoreV128(e, rd, XMM0);
+                        } else {
+                            EmitLoadV128(e, XMM2, rd);
+                            if (opc == 0x0u) e.Paddw(XMM2, XMM0);
+                            else e.Psubw(XMM2, XMM0);
+                            EmitStoreV128(e, rd, XMM2);
+                        }
+                    } else {
+                        const uint32_t rm = (M << 4) | rm_low;
+                        const uint32_t eidx = (H << 1) | L;
+                        EmitLoadV128(e, XMM1, rm);
+                        e.Pshufd(XMM1, XMM1, static_cast<uint8_t>(eidx * 0x55u));
+                        EmitLoadV128(e, XMM0, rn);
+                        e.Pmulld(XMM0, XMM1);
+                        if (opc == 0x8u) {
+                            EmitStoreV128(e, rd, XMM0);
+                        } else {
+                            EmitLoadV128(e, XMM2, rd);
+                            if (opc == 0x0u) e.Paddd(XMM2, XMM0);
+                            else e.Psubd(XMM2, XMM0);
+                            EmitStoreV128(e, rd, XMM2);
+                        }
+                    }
+                    if (!q) EmitZeroVHi64(e, rd);
+                    continue;
+                }
+                if (!is_fp && !is_scalar && (size == 1u || size == 2u) &&
+                    (opc == 0xAu || opc == 0x2u || opc == 0x6u)) { // Widening SMULL/UMULL/SMLAL/UMLAL/SMLSL/UMLSL by element
+                    if (size == 1u) { // 4H -> 4S (Q=1 selects high 64 bits of Rn)
+                        const uint32_t rm = rm_low;
+                        const uint32_t eidx = (H << 2) | (L << 1) | M;
+                        EmitLoadV128(e, XMM0, rn);
+                        if (q) e.Pshufd(XMM0, XMM0, 0xEEu);
+                        if (u) e.Pmovzxwd(XMM0, XMM0);
+                        else e.Pmovsxwd(XMM0, XMM0);
+                        EmitLoadV128(e, XMM1, rm);
+                        if (eidx < 4u) {
+                            e.Pshuflw(XMM1, XMM1, static_cast<uint8_t>(eidx * 0x55u));
+                        } else {
+                            e.Pshufhw(XMM1, XMM1, static_cast<uint8_t>((eidx - 4u) * 0x55u));
+                            e.Pshufd(XMM1, XMM1, 0xAAu);
+                        }
+                        if (u) e.Pmovzxwd(XMM1, XMM1);
+                        else e.Pmovsxwd(XMM1, XMM1);
+                        e.Pmulld(XMM0, XMM1);
+                        if (opc == 0xAu) {
+                            EmitStoreV128(e, rd, XMM0);
+                        } else {
+                            EmitLoadV128(e, XMM2, rd);
+                            if (opc == 0x2u) e.Paddd(XMM2, XMM0);
+                            else e.Psubd(XMM2, XMM0);
+                            EmitStoreV128(e, rd, XMM2);
+                        }
+                    } else { // 2S -> 2D (Q=1 selects high 64 bits of Rn)
+                        const uint32_t rm = (M << 4) | rm_low;
+                        const uint32_t eidx = (H << 1) | L;
+                        EmitLoadV128(e, XMM0, rn);
+                        if (q) e.Pshufd(XMM0, XMM0, 0xEEu);
+                        e.Pshufd(XMM0, XMM0, 0x50u); // [a0, a0, a1, a1]
+                        EmitLoadV128(e, XMM1, rm);
+                        e.Pshufd(XMM1, XMM1, static_cast<uint8_t>(eidx * 0x55u));
+                        if (u) e.Pmuludq(XMM0, XMM1);
+                        else e.Pmuldq(XMM0, XMM1);
+                        if (opc == 0xAu) {
+                            EmitStoreV128(e, rd, XMM0);
+                        } else {
+                            EmitLoadV128(e, XMM2, rd);
+                            if (opc == 0x2u) e.Paddq(XMM2, XMM0);
+                            else e.Psubq(XMM2, XMM0);
+                            EmitStoreV128(e, rd, XMM2);
+                        }
+                    }
+                    continue;
+                }
                 e.Push(RDI);
                 e.Push(RSI);
                 e.Push(R11);
@@ -9044,6 +9554,47 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                         if (!is_q) EmitZeroVHi64(e, rd);
                         continue;
                     }
+                    if (opc == 0x1Fu && !is_u) { // vector FRECPS (!sz_hi) / FRSQRTS (sz_hi) 4S / 2S
+                        EmitLoadV128(e, XMM0, rn);
+                        EmitLoadV128(e, XMM1, rm);
+                        if (!is_q) {
+                            e.MovqXmm(XMM0, XMM0);
+                            e.MovqXmm(XMM1, XMM1);
+                        }
+                        if (!sz_hi) {
+                            e.MovImm32(RAX, 0x40000000u); // 2.0f
+                            e.MovGprToXmm(XMM2, RAX, false);
+                            e.Shufps(XMM2, XMM2, 0x00);
+                            e.Vfnmadd231ps(XMM2, XMM0, XMM1);
+                        } else {
+                            e.MovImm32(RAX, 0x40400000u); // 3.0f
+                            e.MovGprToXmm(XMM2, RAX, false);
+                            e.Shufps(XMM2, XMM2, 0x00);
+                            e.Vfnmadd231ps(XMM2, XMM0, XMM1);
+                            e.MovImm32(RAX, 0x3F000000u); // 0.5f
+                            e.MovGprToXmm(XMM3, RAX, false);
+                            e.Shufps(XMM3, XMM3, 0x00);
+                            e.Mulps(XMM2, XMM3);
+                        }
+                        e.Movdqa(XMM3, XMM2);
+                        e.Cmpps(XMM3, XMM2, 3); // UNORD (NaN lanes -> 0xFFFFFFFF)
+                        e.Movmskps(RAX, XMM3);
+                        e.Test(RAX, RAX, false);
+                        const size_t j_slow = e.JccRel32Placeholder(CC_NE);
+                        if (!is_q) e.MovqXmm(XMM2, XMM2);
+                        EmitStoreV128(e, rd, XMM2);
+                        const size_t j_done = e.JmpRel32Placeholder();
+                        e.PatchRel32(j_slow, e.Size());
+                        e.Push(RDI); e.Push(RSI); e.Push(R11);
+                        EmitStateArg(e); e.MovImm32(RSI, insn);
+                        e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimd3SameFp));
+                        EmitFlushPinnedV(e);
+                        e.CallReg(RAX);
+                        EmitReloadPinnedV(e);
+                        e.Pop(R11); e.Pop(RSI); e.Pop(RDI);
+                        e.PatchRel32(j_done, e.Size());
+                        continue;
+                    }
                     if (opc == 0x1Cu && (!is_u ? !sz_hi : true)) { // FCMEQ / FCMGE / FCMGT 4S / 2S
                         EmitLoadV128(e, XMM0, rn);
                         EmitLoadV128(e, XMM1, rm);
@@ -9236,6 +9787,50 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     }
                     EmitStoreV128(e, rd, XMM2);
                     handled = true;
+                } else if (opc == 0x02u && is_u && (sz == 0u || sz == 1u)) { // URHADD B/H
+                    EmitLoadV128(e, XMM0, rn);
+                    EmitLoadV128(e, XMM1, rm);
+                    if (sz == 0u) e.Pavgb(XMM0, XMM1);
+                    else e.Pavgw(XMM0, XMM1);
+                    EmitStoreV128(e, rd, XMM0);
+                    handled = true;
+                } else if ((opc == 0x01u || opc == 0x05u) && (sz == 0u || sz == 1u)) { // UQADD/SQADD/UQSUB/SQSUB B/H
+                    EmitLoadV128(e, XMM0, rn);
+                    EmitLoadV128(e, XMM1, rm);
+                    if (opc == 0x01u) {
+                        if (sz == 0u) { if (is_u) e.Paddusb(XMM0, XMM1); else e.Paddsb(XMM0, XMM1); }
+                        else { if (is_u) e.Paddusw(XMM0, XMM1); else e.Paddsw(XMM0, XMM1); }
+                    } else {
+                        if (sz == 0u) { if (is_u) e.Psubusb(XMM0, XMM1); else e.Psubsb(XMM0, XMM1); }
+                        else { if (is_u) e.Psubusw(XMM0, XMM1); else e.Psubsw(XMM0, XMM1); }
+                    }
+                    EmitStoreV128(e, rd, XMM0);
+                    handled = true;
+                } else if ((opc == 0x0Eu || opc == 0x0Fu) && sz <= 2u) { // UABD/SABD/UABA/SABA B/H/S: max - min avoids signed overflow
+                    EmitLoadV128(e, XMM0, rn);
+                    EmitLoadV128(e, XMM1, rm);
+                    e.Movdqa(XMM2, XMM0);
+                    if (sz == 0u) {
+                        if (is_u) { e.Pmaxub(XMM0, XMM1); e.Pminub(XMM2, XMM1); }
+                        else { e.Pmaxsb(XMM0, XMM1); e.Pminsb(XMM2, XMM1); }
+                        e.Psubb(XMM0, XMM2);
+                    } else if (sz == 1u) {
+                        if (is_u) { e.Pmaxuw(XMM0, XMM1); e.Pminuw(XMM2, XMM1); }
+                        else { e.Pmaxsw(XMM0, XMM1); e.Pminsw(XMM2, XMM1); }
+                        e.Psubw(XMM0, XMM2);
+                    } else {
+                        if (is_u) { e.Pmaxud(XMM0, XMM1); e.Pminud(XMM2, XMM1); }
+                        else { e.Pmaxsd(XMM0, XMM1); e.Pminsd(XMM2, XMM1); }
+                        e.Psubd(XMM0, XMM2);
+                    }
+                    if (opc == 0x0Fu) {
+                        EmitLoadV128(e, XMM3, rd);
+                        if (sz == 0u) e.Paddb(XMM0, XMM3);
+                        else if (sz == 1u) e.Paddw(XMM0, XMM3);
+                        else e.Paddd(XMM0, XMM3);
+                    }
+                    EmitStoreV128(e, rd, XMM0);
+                    handled = true;
                 } else if ((opc == 0x0Cu || opc == 0x0Du) && sz <= 2u) { // SMAX/UMAX/SMIN/UMIN
                     EmitLoadV128(e, XMM0, rn);
                     EmitLoadV128(e, XMM1, rm);
@@ -9322,9 +9917,12 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                             if (is_q) EmitFastLoadV128(e, v, R15, RCX, disp);
                             else EmitFastLoadVd(e, v, R15, RCX, disp);
                         } else {
-                            if (is_q) EmitFastStoreV128(e, R15, RCX, disp, v, track_dirty);
-                            else EmitFastStoreVd(e, R15, RCX, disp, v, track_dirty);
+                            if (is_q) EmitFastStoreV128(e, R15, RCX, disp, v, 0u);
+                            else EmitFastStoreVd(e, R15, RCX, disp, v, 0u);
                         }
+                    }
+                    if (!is_load && rn != 31u) {
+                        EmitMarkDirtyPage(e, track_dirty, RCX, 0, static_cast<uint32_t>(nregs * reg_bytes));
                     }
                     emit_post_idx(nregs);
                     continue;
@@ -9376,20 +9974,98 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                         continue;
                     }
                 }
-                // Fast native LD2 {Vt..Vt+1.2S / .4S}
-                if (opc == 0x8u && is_load && sz == 2u) {
+                // Fast native LD2 / ST2 {Vt..Vt+1.2S / .4S}
+                if (opc == 0x8u && sz == 2u) {
                     LoadGuestReg(e, RCX, rn, true, true);
-                    if (!is_q) {
-                        e.MovdquLoadIndexed(XMM0, R15, RCX, 0);
-                        e.Pshufd(XMM1, XMM0, 0x08); e.MovqXmm(XMM1, XMM1); EmitStoreV128(e, (rt + 0u) & 31u, XMM1);
-                        e.Pshufd(XMM2, XMM0, 0x0D); e.MovqXmm(XMM2, XMM2); EmitStoreV128(e, (rt + 1u) & 31u, XMM2);
+                    if (is_load) {
+                        if (!is_q) {
+                            e.MovdquLoadIndexed(XMM0, R15, RCX, 0);
+                            e.Pshufd(XMM1, XMM0, 0x08); e.MovqXmm(XMM1, XMM1); EmitStoreV128(e, (rt + 0u) & 31u, XMM1);
+                            e.Pshufd(XMM2, XMM0, 0x0D); e.MovqXmm(XMM2, XMM2); EmitStoreV128(e, (rt + 1u) & 31u, XMM2);
+                        } else {
+                            e.MovdquLoadIndexed(XMM0, R15, RCX, 0);
+                            e.MovdquLoadIndexed(XMM1, R15, RCX, 16);
+                            e.Movdqa(XMM2, XMM0); e.Shufps(XMM2, XMM1, 0x88); EmitStoreV128(e, (rt + 0u) & 31u, XMM2);
+                            e.Movdqa(XMM3, XMM0); e.Shufps(XMM3, XMM1, 0xDD); EmitStoreV128(e, (rt + 1u) & 31u, XMM3);
+                        }
                     } else {
-                        e.MovdquLoadIndexed(XMM0, R15, RCX, 0);
-                        e.MovdquLoadIndexed(XMM1, R15, RCX, 16);
-                        e.Movdqa(XMM2, XMM0); e.Shufps(XMM2, XMM1, 0x88); EmitStoreV128(e, (rt + 0u) & 31u, XMM2);
-                        e.Movdqa(XMM3, XMM0); e.Shufps(XMM3, XMM1, 0xDD); EmitStoreV128(e, (rt + 1u) & 31u, XMM3);
+                        EmitLoadV128(e, XMM0, (rt + 0u) & 31u);
+                        EmitLoadV128(e, XMM1, (rt + 1u) & 31u);
+                        if (!is_q) {
+                            e.Movdqa(XMM2, XMM0); e.Punpckldq(XMM2, XMM1); // [a0,b0,a1,b1]
+                            e.MovdquStoreIndexed(R15, RCX, 0, XMM2);
+                            if (rn != 31u) EmitMarkDirtyPage(e, track_dirty, RCX, 0, 16u);
+                        } else {
+                            e.Movdqa(XMM2, XMM0); e.Punpckldq(XMM2, XMM1); // [a0,b0,a1,b1]
+                            e.Movdqa(XMM3, XMM0); e.Punpckhdq(XMM3, XMM1); // [a2,b2,a3,b3]
+                            e.MovdquStoreIndexed(R15, RCX, 0, XMM2);
+                            e.MovdquStoreIndexed(R15, RCX, 16, XMM3);
+                            if (rn != 31u) EmitMarkDirtyPage(e, track_dirty, RCX, 0, 32u);
+                        }
                     }
                     emit_post_idx(2);
+                    continue;
+                }
+                // Fast native LD3 / ST3 {Vt..Vt+2.2S / .4S} (3-component XYZ/RGB/normal de/interleave)
+                if (opc == 0x4u && sz == 2u) {
+                    LoadGuestReg(e, RCX, rn, true, true);
+                    if (is_load) {
+                        if (!is_q) {
+                            e.MovdquLoadIndexed(XMM0, R15, RCX, 0);  // [a0,b0,c0,a1]
+                            e.MovsdLoadIndexed(XMM1, R15, RCX, 16);  // [b1,c1,0,0]
+                            e.Pshufd(XMM2, XMM0, 0x0C); e.MovqXmm(XMM2, XMM2); EmitStoreV128(e, (rt + 0u) & 31u, XMM2);
+                            e.Pshufd(XMM2, XMM0, 0x55); e.Punpckldq(XMM2, XMM1); e.MovqXmm(XMM2, XMM2); EmitStoreV128(e, (rt + 1u) & 31u, XMM2);
+                            e.Pshufd(XMM2, XMM0, 0xAA); e.Pshufd(XMM3, XMM1, 0x55); e.Punpckldq(XMM2, XMM3); e.MovqXmm(XMM2, XMM2); EmitStoreV128(e, (rt + 2u) & 31u, XMM2);
+                        } else {
+                            e.MovdquLoadIndexed(XMM0, R15, RCX, 0);  // [a0,b0,c0,a1]
+                            e.MovdquLoadIndexed(XMM1, R15, RCX, 16); // [b1,c1,a2,b2]
+                            e.MovdquLoadIndexed(XMM2, R15, RCX, 32); // [c2,a3,b3,c3]
+                            // v0 = [a0,a1,a2,a3]
+                            e.Pshufd(XMM3, XMM0, 0x0C);              // [a0,a1,a0,a0]
+                            e.Movdqa(XMM4, XMM1); e.Shufps(XMM4, XMM2, 0x5A); // [a2,a2,a3,a3]
+                            e.Shufps(XMM3, XMM4, 0x84); EmitStoreV128(e, (rt + 0u) & 31u, XMM3);
+                            // v1 = [b0,b1,b2,b3]
+                            e.Movdqa(XMM3, XMM0); e.Shufps(XMM3, XMM1, 0x01); // [b0,a0,b1,b1]
+                            e.Movdqa(XMM4, XMM1); e.Shufps(XMM4, XMM2, 0xAF); // [b2,b2,b3,b3]
+                            e.Shufps(XMM3, XMM4, 0x88); EmitStoreV128(e, (rt + 1u) & 31u, XMM3);
+                            // v2 = [c0,c1,c2,c3]
+                            e.Movdqa(XMM3, XMM0); e.Shufps(XMM3, XMM1, 0x5A); // [c0,c0,c1,c1]
+                            e.Pshufd(XMM4, XMM2, 0xCC);                       // [c2,c3,c2,c3]
+                            e.Shufps(XMM3, XMM4, 0x48); EmitStoreV128(e, (rt + 2u) & 31u, XMM3);
+                        }
+                    } else {
+                        EmitLoadV128(e, XMM0, (rt + 0u) & 31u);
+                        EmitLoadV128(e, XMM1, (rt + 1u) & 31u);
+                        EmitLoadV128(e, XMM2, (rt + 2u) & 31u);
+                        if (!is_q) {
+                            e.Movdqa(XMM3, XMM0); e.Shufps(XMM3, XMM1, 0x00); // [a0,a0,b0,b0]
+                            e.Movdqa(XMM4, XMM2); e.Shufps(XMM4, XMM0, 0x50); // [c0,c0,a1,a1]
+                            e.Shufps(XMM3, XMM4, 0x88);                       // [a0,b0,c0,a1]
+                            e.MovdquStoreIndexed(R15, RCX, 0, XMM3);
+                            e.Movdqa(XMM3, XMM1); e.Shufps(XMM3, XMM2, 0x55); // [b1,b1,c1,c1]
+                            e.Pshufd(XMM3, XMM3, 0x08);                       // [b1,c1,b1,b1]
+                            e.MovsdStoreIndexed(R15, RCX, 16, XMM3);
+                            if (rn != 31u) EmitMarkDirtyPage(e, track_dirty, RCX, 0, 24u);
+                        } else {
+                            // Out0 = [a0,b0,c0,a1]
+                            e.Movdqa(XMM3, XMM0); e.Shufps(XMM3, XMM1, 0x00);
+                            e.Movdqa(XMM4, XMM2); e.Shufps(XMM4, XMM0, 0x50);
+                            e.Shufps(XMM3, XMM4, 0x88);
+                            e.MovdquStoreIndexed(R15, RCX, 0, XMM3);
+                            // Out1 = [b1,c1,a2,b2]
+                            e.Movdqa(XMM3, XMM1); e.Shufps(XMM3, XMM2, 0x55);
+                            e.Movdqa(XMM4, XMM0); e.Shufps(XMM4, XMM1, 0xAA);
+                            e.Shufps(XMM3, XMM4, 0x88);
+                            e.MovdquStoreIndexed(R15, RCX, 16, XMM3);
+                            // Out2 = [c2,a3,b3,c3]
+                            e.Movdqa(XMM3, XMM2); e.Shufps(XMM3, XMM0, 0xFA);
+                            e.Movdqa(XMM4, XMM1); e.Shufps(XMM4, XMM2, 0xFF);
+                            e.Shufps(XMM3, XMM4, 0x88);
+                            e.MovdquStoreIndexed(R15, RCX, 32, XMM3);
+                            if (rn != 31u) EmitMarkDirtyPage(e, track_dirty, RCX, 0, 48u);
+                        }
+                    }
+                    emit_post_idx(3);
                     continue;
                 }
                 // Fast native LD4 {Vt..Vt+3.4H / .8H} (4-way 16-bit de-interleave transpose)
@@ -9490,6 +10166,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
         platform::Log("a64_jit: unhandled insn 0x%08x at pc=0x%llx", insn,
                       static_cast<unsigned long long>(pc));
         EmitExit(e, pc, HaltReason::InvalidInsn);
+        terminal = true;
         ++idx;
         break;
     }
@@ -9497,8 +10174,11 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
     const uint64_t jit_rx_base = reinterpret_cast<uint64_t>(jit_mem_.RxBase());
     const size_t compiled_count = idx;
     insn_x64_off[compiled_count] = e.Size();
-    EmitFastChainExit(e, slice.rw, slice.rx, flat_table_, jit_rx_base, kFlatTableBase, flat_table_entries_,
-                      entry_pc + compiled_count * 4, &local_patches);
+    // Calls, inline services and truncated translations can still fall through.
+    if (!terminal) {
+        EmitFastChainExit(e, slice.rw, slice.rx, flat_table_, jit_rx_base, kFlatTableBase, flat_table_entries_,
+                          entry_pc + compiled_count * 4, &local_patches);
+    }
 
     auto retry_after_overflow = [&](const char* phase) -> void* {
         // compile_mutex_ is held and nothing outside slice has been published; reclaim it before retrying.
@@ -9530,7 +10210,33 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
 
     // Emit out-of-line cold stubs (preempt exits, out-of-region chain targets, BL flat lookups, icache misses)
     // after the hot body so loops and calls stay compact inside Zen 2's 32 KiB L1I & 4K Op-Cache.
+    // Share only exits with no embedded guest PC, local continuation or writable
+    // chain patch. Branch directly to the existing RX address, without a veneer.
+    // Keep new targets private until Commit so an overflow retry cannot see them.
+    auto exits = shared_exits_;
     for (const auto& cs : cold_stubs) {
+        if (e.Overflowed()) return retry_after_overflow("cold stubs");
+        const uint8_t** shared = nullptr;
+        switch (cs.kind) {
+        case ColdStub::PreemptReg: shared = &exits.preempt_reg; break;
+        case ColdStub::DynJump: shared = &exits.dyn_jump; break;
+        case ColdStub::JmpRcx: shared = &exits.jmp_rcx; break;
+        case ColdStub::RetMiss: shared = &exits.ret_miss; break;
+        case ColdStub::RetMismatch: shared = &exits.ret_mismatch; break;
+        default: break;
+        }
+        if (shared) {
+            if (*shared) {
+                const intptr_t disp = reinterpret_cast<intptr_t>(*shared) -
+                                      reinterpret_cast<intptr_t>(slice.rx + cs.patch_off + 4u);
+                if (disp >= INT32_MIN && disp <= INT32_MAX) {
+                    const auto rel = static_cast<int32_t>(disp);
+                    std::memcpy(slice.rw + cs.patch_off, &rel, sizeof(rel));
+                    continue;
+                }
+            }
+            *shared = slice.rx + e.Size();
+        }
         const size_t stub_off = e.Size();
         e.PatchRel32(cs.patch_off, stub_off);
         switch (cs.kind) {
@@ -9675,6 +10381,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
     }
 
     jit_mem_.Commit(slice, e.Size());
+    shared_exits_ = exits;
     if (leaf_length != SIZE_MAX)
         leaves_[leaf_index(entry_pc)] = {entry_pc, slice.rw, static_cast<uint32_t>(leaf_length)};
     if (spliced) inlined_calls_.fetch_add(spliced, std::memory_order_relaxed);

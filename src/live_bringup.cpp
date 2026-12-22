@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "src/live_bringup.h"
 #include "platform/hot_config.h"
 #include "platform/hot_loader.h"
@@ -125,11 +128,13 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
             platform::Log("bringup: FAIL | could not load ExeFS from %s", exefs_dir);
             return false;
         }
-        platform::Log("bringup: loaded %zu NSOs in %.1f ms | entry=0x%llx stack=0x%llx tls=0x%llx relocs=%u",
+        platform::Log("bringup: loaded %zu NSOs in %.1f ms | entry=0x%llx end=0x%llx stack=0x%llx tls=0x%llx next_unit=%zu relocs=%u",
                       loaded.modules.size(), static_cast<double>(t1 - t0) / 1e6,
                       static_cast<unsigned long long>(loaded.entry_pc),
+                      static_cast<unsigned long long>(loaded.max_module_end_va),
                       static_cast<unsigned long long>(loaded.stack_top),
                       static_cast<unsigned long long>(loaded.tls_va),
+                      loaded.next_free_unit,
                       loaded.relocations_applied);
     }
 
@@ -301,6 +306,17 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
     auto kernel = std::make_unique<kernel::Microkernel>();
     kernel->Init(jit.get(), mem.FastmemBase(), nullptr, gpu_ready ? stage1.get() : nullptr,
                  gpu_ready ? recorder.get() : nullptr, &mem);
+    if (!is_nro && !kernel->ConfigureBackingLayout(loaded.next_free_unit)) {
+        if (out_issue) *out_issue = ui::LibraryIssue::Startup;
+        platform::Log("bringup: FAIL | ConfigureBackingLayout(next_free_unit=%zu) failed",
+                      loaded.next_free_unit);
+        debug_server->Stop();
+        kernel->Shutdown();
+        if (gpu_ready) recorder->Shutdown();
+        if (owned_vk_ctx) owned_vk_ctx->Shutdown();
+        jit->Shutdown();
+        return false;
+    }
     [&](auto& ipc_ref) {
         if constexpr (requires { ipc_ref.SetJit(jit.get()); }) {
             ipc_ref.SetJit(jit.get());
@@ -310,6 +326,7 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
         }
     }(kernel->Ipc());
     kernel->Ipc().SetDebugState(debug_server->State());
+    perf_overlay->SetKeyboard(&kernel->Ipc().Keyboard());
     debug_server->State()->mem_user = &mem;
     debug_server->State()->mem_peek = [](void* u, uint64_t gva, uint8_t* out, size_t len) {
         return static_cast<memory::GuestMemory*>(u)->DebugPeek(gva, out, len);
@@ -936,7 +953,7 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
     const auto finished = std::time(nullptr);
 
     uint32_t fail_insn = 0;
-    if (st.pc >= 0x08000000ull && st.pc < 0x40000000ull) {
+    if (st.pc >= loader::MultiNsoLoader::kBaseVa && st.pc < loader::MultiNsoLoader::kCodeRegionEndVa) {
         std::memcpy(&fail_insn, mem.FastmemBase() + st.pc, 4);
     }
     const auto js = jit->GetStats();
@@ -952,12 +969,12 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
         static_cast<unsigned long long>(st.x[2]),
         static_cast<unsigned long long>(st.x[3]),
         static_cast<unsigned long long>(st.sp));
-    if (st.pc >= 0x08000040ull && st.pc < 0x40000000ull) {
+    if (st.pc >= loader::MultiNsoLoader::kBaseVa + 0x40ull && st.pc < loader::MultiNsoLoader::kCodeRegionEndVa) {
         const auto* w = reinterpret_cast<const uint32_t*>(mem.FastmemBase() + st.pc - 32);
         platform::Log("bringup: around pc-32: %08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x",
                       w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]);
     }
-    if (st.x[30] >= 0x08000040ull && st.x[30] < 0x40000000ull) {
+    if (st.x[30] >= loader::MultiNsoLoader::kBaseVa + 0x40ull && st.x[30] < loader::MultiNsoLoader::kCodeRegionEndVa) {
         const auto* w = reinterpret_cast<const uint32_t*>(mem.FastmemBase() + st.x[30] - 16);
         platform::Log("bringup: around lr-16: %08x %08x %08x %08x | %08x %08x %08x %08x",
                       w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
@@ -1001,6 +1018,7 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
         recorder->SetFrameGenManager(nullptr);
         framegen->Shutdown();
         recorder->Shutdown();
+        perf_overlay->SetKeyboard(nullptr);
         if (owned_vk_ctx) {
             owned_vk_ctx->Shutdown();
         }

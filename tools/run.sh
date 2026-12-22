@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
 # Deploy the staged title and run it on the PS5 console via PS5_Vulkan's control payload.
 #   PS5_HOST=192.168.50.115 tools/run.sh NAME [TIMEOUT_SECONDS]
 set -uo pipefail

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "platform/ps5/audio_out.h"
 #include "kernel/deadline_sched.h"
 #include "platform/hot_config.h"
@@ -26,9 +29,10 @@ bool Ps5AudioOut::Init(ConsumedCallback on_consumed, void* user) {
     }
     on_consumed_ = on_consumed;
     on_consumed_user_ = user;
-    read_pos_ = 0;
-    write_pos_ = 0;
-    buffered_ = 0;
+    pthread_mutex_lock(&ring_mtx_);
+    main_ring_.Reset();
+    aux_ring_.Reset();
+    pthread_mutex_unlock(&ring_mtx_);
     frames_pushed_.store(0, std::memory_order_relaxed);
     frames_output_.store(0, std::memory_order_relaxed);
     underrun_grains_.store(0, std::memory_order_relaxed);
@@ -106,43 +110,116 @@ void Ps5AudioOut::SetMasterVolume(float vol) {
 
 size_t Ps5AudioOut::BufferedFrames() const {
     pthread_mutex_lock(&ring_mtx_);
-    const size_t b = buffered_;
+    const size_t b = main_ring_.buffered;
     pthread_mutex_unlock(&ring_mtx_);
     return b;
 }
 
-void Ps5AudioOut::PushStereoS16(const int16_t* interleaved_lr, size_t stereo_frames) {
+size_t Ps5AudioOut::AuxBufferedFrames() const {
+    pthread_mutex_lock(&ring_mtx_);
+    const size_t b = aux_ring_.buffered;
+    pthread_mutex_unlock(&ring_mtx_);
+    return b;
+}
+
+void Ps5AudioOut::ClearAux() {
+    pthread_mutex_lock(&ring_mtx_);
+    aux_ring_.Reset();
+    pthread_mutex_unlock(&ring_mtx_);
+}
+
+void Ps5AudioOut::RingChannel::Push(const int16_t* interleaved_lr, size_t stereo_frames,
+                                    size_t max_latency_frames) {
+    // Cap ring lag (default ~80 ms) so audio never drifts behind gameplay after a pause or load spike.
+    if (buffered + stereo_frames > max_latency_frames) {
+        const size_t target = max_latency_frames > stereo_frames ? (max_latency_frames - stereo_frames) : 0u;
+        if (buffered > target) {
+            const size_t drop = buffered - target;
+            read_pos = (read_pos + drop) & (kRingFrames - 1u);
+            buffered -= drop;
+        }
+    }
+    const size_t take = (stereo_frames <= kRingFrames - buffered) ? stereo_frames : (kRingFrames - buffered);
+    const size_t wp = write_pos;
+    const size_t first = std::min(take, kRingFrames - wp);
+    std::memcpy(samples + wp * kChannels, interleaved_lr, first * kChannels * sizeof(int16_t));
+    if (take > first) {
+        std::memcpy(samples, interleaved_lr + first * kChannels, (take - first) * kChannels * sizeof(int16_t));
+    }
+    write_pos = (wp + take) & (kRingFrames - 1u);
+    buffered += take;
+}
+
+size_t Ps5AudioOut::RingChannel::Pop(int16_t* out, size_t max_frames) {
+    const size_t got = (buffered >= max_frames) ? max_frames : buffered;
+    if (got > 0u) {
+        const size_t rp = read_pos;
+        const size_t first = std::min(got, kRingFrames - rp);
+        std::memcpy(out, samples + rp * kChannels, first * kChannels * sizeof(int16_t));
+        if (got > first) {
+            std::memcpy(out + first * kChannels, samples, (got - first) * kChannels * sizeof(int16_t));
+        }
+        read_pos = (rp + got) & (kRingFrames - 1u);
+        buffered -= got;
+    }
+    return got;
+}
+
+void Ps5AudioOut::PushChannel(RingChannel& ch, const int16_t* interleaved_lr, size_t stereo_frames) {
     if (!interleaved_lr || stereo_frames == 0) return;
     frames_pushed_.fetch_add(stereo_frames, std::memory_order_relaxed);
-#ifdef MARIACHII_HOST_BUILD
-    frames_output_.fetch_add(stereo_frames, std::memory_order_relaxed);
-    return;
-#endif
     if (!running_.load(std::memory_order_acquire)) return;
 
-    pthread_mutex_lock(&ring_mtx_);
-    // Cap ring lag (default ~80 ms) so audio never drifts behind gameplay after a pause or load spike.
     const size_t lat_ms = HOT_PARAM(hle_audio_latency_ms);
     const size_t max_latency_frames =
         std::clamp<size_t>(lat_ms * (kSampleRate / 1000u), kGrainFrames, kRingFrames - kGrainFrames);
-    if (buffered_ + stereo_frames > max_latency_frames) {
-        const size_t target = max_latency_frames > stereo_frames ? (max_latency_frames - stereo_frames) : 0u;
-        if (buffered_ > target) {
-            const size_t drop = buffered_ - target;
-            read_pos_ = (read_pos_ + drop) & (kRingFrames - 1u);
-            buffered_ -= drop;
-        }
-    }
-    const size_t take = (stereo_frames <= kRingFrames - buffered_) ? stereo_frames : (kRingFrames - buffered_);
-    size_t wp = write_pos_;
-    const size_t first = std::min(take, kRingFrames - wp);
-    std::memcpy(ring_ + wp * kChannels, interleaved_lr, first * kChannels * sizeof(int16_t));
-    if (take > first) {
-        std::memcpy(ring_, interleaved_lr + first * kChannels, (take - first) * kChannels * sizeof(int16_t));
-    }
-    write_pos_ = (wp + take) & (kRingFrames - 1u);
-    buffered_ += take;
+    pthread_mutex_lock(&ring_mtx_);
+    ch.Push(interleaved_lr, stereo_frames, max_latency_frames);
     pthread_mutex_unlock(&ring_mtx_);
+}
+
+void Ps5AudioOut::PushStereoS16(const int16_t* interleaved_lr, size_t stereo_frames) {
+    PushChannel(main_ring_, interleaved_lr, stereo_frames);
+}
+
+void Ps5AudioOut::PushAuxStereoS16(const int16_t* interleaved_lr, size_t stereo_frames) {
+    PushChannel(aux_ring_, interleaved_lr, stereo_frames);
+}
+
+size_t Ps5AudioOut::PopMixedGrain(int16_t* out_grain, size_t max_frames) {
+    if (!out_grain || max_frames == 0u) return 0u;
+    pthread_mutex_lock(&ring_mtx_);
+    const size_t main_n = main_ring_.buffered;
+    const size_t aux_n = aux_ring_.buffered;
+    size_t got = 0u;
+    if (aux_n == 0u) {
+        got = main_ring_.Pop(out_grain, max_frames);
+    } else if (main_n == 0u) {
+        got = aux_ring_.Pop(out_grain, max_frames);
+    } else {
+        const size_t got_main = main_ring_.Pop(out_grain, max_frames);
+        int16_t aux_tmp[kGrainFrames * kChannels];
+        size_t aux_done = 0u;
+        const size_t aux_want = std::min(aux_n, max_frames);
+        if (aux_want > got_main) {
+            std::memset(out_grain + got_main * kChannels, 0,
+                        (aux_want - got_main) * kChannels * sizeof(int16_t));
+        }
+        while (aux_done < aux_want) {
+            const size_t chunk = std::min<size_t>(kGrainFrames, aux_want - aux_done);
+            const size_t got_aux = aux_ring_.Pop(aux_tmp, chunk);
+            if (got_aux == 0u) break;
+            for (size_t i = 0; i < got_aux * kChannels; ++i) {
+                const size_t dst = aux_done * kChannels + i;
+                const int32_t sum = static_cast<int32_t>(out_grain[dst]) + static_cast<int32_t>(aux_tmp[i]);
+                out_grain[dst] = static_cast<int16_t>(std::clamp(sum, -32768, 32767));
+            }
+            aux_done += got_aux;
+        }
+        got = std::max(got_main, aux_done);
+    }
+    pthread_mutex_unlock(&ring_mtx_);
+    return got;
 }
 
 void* Ps5AudioOut::ThreadEntry(void* arg) {
@@ -162,20 +239,7 @@ void Ps5AudioOut::ThreadLoop() {
             audio_mask = want_mask;
             (void)scePthreadSetaffinity(pthread_self(), audio_mask);
         }
-        size_t got = 0;
-        pthread_mutex_lock(&ring_mtx_);
-        got = (buffered_ >= kGrainFrames) ? kGrainFrames : buffered_;
-        if (got > 0) {
-            const size_t rp = read_pos_;
-            const size_t first = std::min(got, kRingFrames - rp);
-            std::memcpy(grain, ring_ + rp * kChannels, first * kChannels * sizeof(int16_t));
-            if (got > first) {
-                std::memcpy(grain + first * kChannels, ring_, (got - first) * kChannels * sizeof(int16_t));
-            }
-            read_pos_ = (rp + got) & (kRingFrames - 1u);
-            buffered_ -= got;
-        }
-        pthread_mutex_unlock(&ring_mtx_);
+        const size_t got = PopMixedGrain(grain, kGrainFrames);
 
         if (got < kGrainFrames) {
             std::memset(grain + got * kChannels, 0, (kGrainFrames - got) * kChannels * sizeof(int16_t));

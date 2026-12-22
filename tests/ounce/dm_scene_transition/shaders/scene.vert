@@ -1,4 +1,6 @@
 #version 450
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
 layout(push_constant) uniform Push {
     vec4 color_scale; // xyz = RGB tint, w = fullscreen flag (1.0 = fullscreen, 0.0 = micro triangle)
 } pc;

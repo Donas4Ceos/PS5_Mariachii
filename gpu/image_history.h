@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "gpu/vk_context.h"
@@ -10,9 +13,9 @@
 
 namespace mariachii::gpu {
 
-// One slot per possible pass (1024), GPU image copy destination (2048),
+// One slot per possible pass (4096), GPU image copy destination (2048),
 // persistent depth arrays and the final scratch image. Pixels allocate on use.
-inline constexpr uint32_t kDepthPoolSlots = 4096;
+inline constexpr uint32_t kDepthPoolSlots = 8192;
 
 // One tightly packed stripe of a single Vulkan aspect. The guest VA can alias
 // several images. Preserve the original pool and slot as well as the view geometry.

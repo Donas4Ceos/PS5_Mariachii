@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "platform/ps5/flip_observer.h"
 #include "kernel/frame_timeline.h"
 #include "kernel/cpu_trace.h"
@@ -8,6 +11,7 @@
 #endif
 #include "gpu/framegen/framegen_manager.h"
 #include "gpu/parallel_recorder_internal.h"
+#include "gpu/tegra_swizzle.h"
 #include "platform/hot_config.h"
 #include "platform/hot_loader.h"
 #include "platform/ps5/log.h"
@@ -147,12 +151,9 @@ FrameTimings ParallelRecorder::RenderFrameSingleThread(const std::vector<PassBat
                                                        const std::vector<DrawPacket>& draws) {
     FrameTimings out{};
     const uint64_t t0 = platform::NowNs();
+    deferred_prev_fence_wait_ns_ = 0ull;
 
-    ctx_->ResetCommandPool(ctx_->device, primary_pool_, 0);
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    ctx_->BeginCommandBuffer(primary_cb_, &bi);
+    ctx_->BeginOneShot(primary_pool_, primary_cb_);
 
     ctx_->CmdResetQueryPool(primary_cb_, query_pool_, 0, 2);
     ctx_->CmdWriteTimestamp(primary_cb_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pool_, 0);
@@ -230,8 +231,15 @@ FrameTimings ParallelRecorder::RenderFrameSingleThread(const std::vector<PassBat
         uint64_t ts[2]{0, 0};
         if (ctx_->GetQueryPoolResults(ctx_->device, query_pool_, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-            out.gpu_busy_ms = static_cast<double>(ts[1] - ts[0]) * static_cast<double>(ctx_->timestamp_period_ns) / 1e6;
+            const uint64_t busy_ns = (ts[1] > ts[0])
+                ? static_cast<uint64_t>(static_cast<double>(ts[1] - ts[0]) * static_cast<double>(ctx_->timestamp_period_ns))
+                : 0ull;
+            out.gpu_busy_ms = static_cast<double>(busy_ns) / 1e6;
             last_gpu_busy_ms_ = out.gpu_busy_ms;
+            last_known_gpu_busy_ns_.store(busy_ns, std::memory_order_relaxed);
+            slot_gpu_busy_ns_[cur_slot_ & 1u].store(busy_ns, std::memory_order_relaxed);
+            last_known_game_gpu_busy_ns_.store(busy_ns, std::memory_order_relaxed);
+            slot_game_gpu_busy_ns_[cur_slot_ & 1u].store(busy_ns, std::memory_order_relaxed);
         }
     }
 
@@ -242,6 +250,93 @@ FrameTimings ParallelRecorder::RenderFrameSingleThread(const std::vector<PassBat
     out.ok = ok;
     return out;
 }
+
+void ParallelRecorder::FlushDeferredPrevDrain() {
+    const uint32_t prev_s = deferred_prev_drain_slot_;
+    if (prev_s == UINT32_MAX) return;
+    void (*cb)(void*) = deferred_prev_drain_cb_;
+    void* cb_user = deferred_prev_drain_user_;
+    const bool apply_patch_shadows = defer_patch_shadow_commit_;
+    deferred_prev_drain_slot_ = UINT32_MAX;
+    deferred_prev_drain_cb_ = nullptr;
+    deferred_prev_drain_user_ = nullptr;
+    defer_patch_shadow_commit_ = false;
+    if (!PollSlotFence(prev_s)) {
+        const uint64_t tw0 = platform::NowNs();
+        CompleteSlotFence(prev_s);
+        deferred_prev_fence_wait_ns_ += platform::NowNs() - tw0;
+    }
+    if (cb != nullptr) {
+        cb(cb_user);
+    }
+    ReclaimCompletedSlotMemory(prev_s);
+    if (HasStagedSsboDeltas()) {
+        CommitStagedSsboDeltas();
+    }
+    if (apply_patch_shadows && !pending_cpu_ssbo_patches_.empty()) {
+        for (const auto& p : pending_cpu_ssbo_patches_) {
+            if (p.entry_idx < ssbo_entries_.size()) {
+                auto& se = ssbo_entries_[p.entry_idx];
+                if (se.UsesLargeShadow()) {
+                    if (se.large_shadow) {
+                        if (auto* pg = se.large_shadow->FindPage(p.word_idx >> kSsboHashBlockShift)) {
+                            const uint32_t lw = p.word_idx & (kLargeSsboPageWords - 1u);
+                            if (lw < pg->word_count) {
+                                pg->gpu_words[lw] = p.value;
+                                pg->block_hash.valid = false;
+                                pg->shadow_flags[lw] &= static_cast<uint8_t>(
+                                    ~(kSsboWordCpuWrote | kSsboWordCpuZeroReset | kSsboWordGpuWrote));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (p.word_idx < se.gpu_words.size()) {
+                    se.gpu_words[p.word_idx] = p.value;
+                    se.InvalidateBlockHash(p.word_idx);
+                }
+                if (p.word_idx < se.shadow_flags.size()) {
+                    se.shadow_flags[p.word_idx] &= static_cast<uint8_t>(
+                        ~(kSsboWordCpuWrote | kSsboWordCpuZeroReset | kSsboWordGpuWrote));
+                }
+            }
+        }
+        pending_cpu_ssbo_patches_.clear();
+    }
+}
+
+#ifndef MARIACHII_HOST_BUILD
+// Called only by the GPU producer while the renderer is idle. Borrow the
+// uncomposited image, never a swapchain image or a synthetic game submission.
+void ParallelRecorder::PresentIdleKeyboard(bool entering, uint64_t tick) {
+    if (!initialized_ || !ctx_->has_swapchain || !perf_overlay_) return;
+    if (entering) {
+        FlushPendingPresents();
+        if (framegen_ && framegen_->IsEnabled()) framegen_->CancelPendingFollowups(true);
+        // Standalone UI reuses the two overlay slots. Drain them once on handoff.
+        WaitIdle();
+    }
+    ui::GameBackdrop backdrop;
+    const auto& last = keyboard_surface_;
+    if (last.slot >= 0) {
+        const auto& rt = rt_pool_[last.slot];
+        if (rt.image && rt.image == last.image && rt.rt_va == last.va &&
+            rt.last_render_frame == last.rendered && rt.layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+            last.w <= rt.width && last.h <= rt.height) {
+            backdrop = {rt.image, rt.layout, last.w, last.h, last.flip};
+        }
+    }
+#ifndef MARIACHII_PUBLIC_BUILD
+    const auto request = dbg_state_ ? dbg_state_->screenshot_request.load(std::memory_order_acquire) : 0;
+    std::vector<uint8_t> ppm;
+    if (perf_overlay_->PresentKeyboard(backdrop, request ? &ppm : nullptr, request & 3u) && !ppm.empty())
+        dbg_state_->DeliverScreenshot(request, tick, std::move(ppm));
+#else
+    (void)tick;
+    perf_overlay_->PresentKeyboard(backdrop, nullptr, 2);
+#endif
+}
+#endif
 
 FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>& passes,
                                                    const std::vector<DrawPacket>& draws,
@@ -288,20 +383,21 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
         ctx_->LockQueue();
         const VkResult uqr = ctx_->QueueSubmit(ctx_->graphics_queue, 1, &usi, fence_);
         ctx_->UnlockQueue();
-        if (uqr == VK_SUCCESS) {
-            __atomic_store_n(&fence_submitted_[cur_slot_], true, __ATOMIC_RELEASE);
-            ctx_->WaitFence(fence_);
-            __atomic_store_n(&fence_submitted_[cur_slot_], false, __ATOMIC_RELEASE);
-        }
+        if (uqr != VK_SUCCESS) VkContext::StopOnGpuError("submit pending upload", uqr);
+        __atomic_store_n(&fence_submitted_[cur_slot_], true, __ATOMIC_RELEASE);
+        ctx_->WaitFence(fence_);
+        __atomic_store_n(&fence_submitted_[cur_slot_], false, __ATOMIC_RELEASE);
         has_pending_upload_cb_ = false;
     };
     if (num_passes > kMaxPassesPerFrame) {
         platform::Log("gpu_rec: num_passes=%u exceeds kMaxPassesPerFrame=%u", num_passes, kMaxPassesPerFrame);
+        FlushDeferredPrevDrain();
         flush_pending_upload();
         return out;
     }
     if (!PrepareMipFeedback(passes, draws)) {
         platform::Log("gpu_rec: mip attachment allocation failed");
+        FlushDeferredPrevDrain();
         flush_pending_upload();
         return out;
     }
@@ -509,6 +605,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
     };
 
     const uint64_t t0 = platform::NowNs();
+    deferred_prev_fence_wait_ns_ = 0ull;
 
     // Pre-allocate mesh_arena_ slices for all emulated Switch 2 Task/Mesh draws BEFORE waking CCX-1 workers
     struct MeshDrawAlloc {
@@ -531,6 +628,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
     const size_t counter_slot_base = cur_slot_ * counter_slot_bytes;
     const size_t ind_fb_slot_off = counter_slot_base + kMeshCountersPerSlot * counter_stride;
     if (mesh_counter_.MappedBase() != nullptr && wsi_frames_presented_ >= 2ull) {
+        mesh_counter_.InvalidateCpuRange(counter_slot_base, kMeshCountersPerSlot * counter_stride);
         const auto* cnts = reinterpret_cast<const uint32_t*>(mesh_counter_.MappedBase() + counter_slot_base);
         uint32_t peak_w = 0u, peak_p = 0u;
         for (uint32_t cp_i = 0u; cp_i < kMeshCountersPerSlot; ++cp_i) {
@@ -593,8 +691,9 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
     // Consume true unclamped GPU-written indirect group counts (out_words[3] from mesh_ind_prep.comp)
     // from the fence-completed cur_slot_ so CPU zero-resets before compute runs never starve s_last_ind_*.
     if (mesh_counter_.MappedBase() != nullptr && !mesh_ind_fb_keys_[cur_slot_].empty()) {
-        const auto* fb_words = reinterpret_cast<const uint32_t*>(mesh_counter_.MappedBase() + ind_fb_slot_off);
         const size_t n_fb = std::min(mesh_ind_fb_keys_[cur_slot_].size(), kMeshIndFeedbackMax);
+        mesh_counter_.InvalidateCpuRange(ind_fb_slot_off, n_fb * sizeof(uint32_t));
+        const auto* fb_words = reinterpret_cast<const uint32_t*>(mesh_counter_.MappedBase() + ind_fb_slot_off);
         std::unordered_map<uint64_t, uint32_t> fb_max_t, fb_max_g;
         for (size_t fi = 0; fi < n_fb; ++fi) {
             const auto& k = mesh_ind_fb_keys_[cur_slot_][fi];
@@ -947,7 +1046,8 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 const uint32_t d1 = d0 + passes[p].draw_count;
                 for (uint32_t di = d0; di < d1 && di < draws.size() && di < draw_res->size(); ++di) {
                     const auto& dr = (*draw_res)[di];
-                    if (!dr.indirect_gpu_va || dr.host_indirect_off == UINT64_MAX) continue;
+                    if (!dr.indirect_gpu_va || dr.host_indirect_off == UINT64_MAX ||
+                        dr.indirect_count_gpu_va != 0ull) continue;
                     const size_t cmd_sz = dr.indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
                     const size_t src_cap = dr.indirect_in_ssbo ? ssbo_pool_.Capacity() : vtx_ring_.Capacity();
                     const uint64_t src_base = dr.indirect_in_ssbo ? ssbo_pool_.GpuBase() : vtx_ring_.GpuBase();
@@ -1122,6 +1222,28 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 pass_chunk_len_[p] = made;
             }
         }
+        // Split Stage-2 secondary CB chunks at first self-sampling draw so mid-pass RT/depth
+        // snapshots copy rendered draws [first_draw, first_self_sample_draw) before decals sample them.
+        if (p < pass_first_self_sample_draw_.size() &&
+            (passes[p].self_sample_rt || passes[p].self_sample_rt_mask != 0u || passes[p].self_sample_depth) &&
+            pass_chunk_len_[p] < max_for_p) {
+            const uint32_t split_d = pass_first_self_sample_draw_[p];
+            if (split_d > passes[p].first_draw && split_d < passes[p].first_draw + dc) {
+                const uint32_t start = pass_chunk_first_[p];
+                for (uint32_t ci = start; ci < pass_chunk_count_; ++ci) {
+                    auto& chunk = pass_chunks_[ci];
+                    const uint32_t end = chunk.first_draw + chunk.draw_count;
+                    if (split_d <= chunk.first_draw || split_d >= end) continue;
+                    for (uint32_t j = pass_chunk_count_; j > ci; --j) pass_chunks_[j] = pass_chunks_[j - 1];
+                    chunk.draw_count = split_d - chunk.first_draw;
+                    pass_chunks_[ci + 1].first_draw = split_d;
+                    pass_chunks_[ci + 1].draw_count = end - split_d;
+                    ++pass_chunk_count_;
+                    ++pass_chunk_len_[p];
+                    break;
+                }
+            }
+        }
 #ifdef MARIACHII_HOST_BUILD
         // Split only the recording ranges. Keep the draw list and pass identities intact.
         if (compare_targets && replay_depth.pass == p) {
@@ -1152,6 +1274,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
     }
     chunk_occ_spans_.clear();
     total_occ_qslots_ = 0u;
+    slot_occ_qslots_[cur_slot_] = 0u;
     pending_occ_queries_[cur_slot_].clear();
     if (occ_queries != nullptr && occ_queries->queries != nullptr && !occ_queries->queries->empty() &&
         occ_query_pool_ != VK_NULL_HANDLE && ctx_->CmdResetQueryPool != nullptr &&
@@ -1221,6 +1344,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
             pq.overflow = ovf;
             pending_occ_queries_[cur_slot_].push_back(pq);
         }
+        slot_occ_qslots_[cur_slot_] = total_occ_qslots_;
         for (uint32_t qs_i = 0u; qs_i < total_occ_qslots_; ++qs_i) {
             occ_qslot_state_[qs_i].store(0u, std::memory_order_relaxed);
             occ_qslot_valid_[cur_slot_][qs_i] = 0u;
@@ -1268,19 +1392,118 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
     const uint64_t primary_begin_ns = platform::NowNs();
     timeline::Set(frame_seq, timeline::PrimaryBegin, primary_begin_ns);
     // While workers record secondary CBs in parallel, prepare primary CB prologue
-    ctx_->ResetCommandPool(ctx_->device, primary_pool_, 0);
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    ctx_->BeginCommandBuffer(primary_cb_, &bi);
+    ctx_->BeginOneShot(primary_pool_, primary_cb_);
 
     ctx_->CmdResetQueryPool(primary_cb_, query_pool_, 0, do_gpu_prof ? kGpuProfileQueryCap : 2u);
 #ifndef MARIACHII_PUBLIC_BUILD
     const uint32_t sim_gpu_scale_pct = frame_hot_cfg_.sim_gpu_scale_pct;
     if (sim_gpu_scale_pct > 100u) {
-        ctx_->CmdResetQueryPool(primary_cb_, query_pool_, kSimGpuTsBegin, 2u);
+        ctx_->CmdResetQueryPool(primary_cb_, query_pool_, kSimGpuTsCut, 5u);
     }
+    uint32_t sim_pre_copies_emitted = 0u;
+    uint32_t sim_total_copies_planned = 0u;
 #endif
+    bool mid_cpu_rb_emitted = false;
+    bool occ_copied_at_mid_rb = false;
+    bool mid_rb_include_occ = false;
+    uint32_t mid_cpu_rb_cut_cs = UINT32_MAX;
+    uint32_t mid_cpu_rb_cut_pass = UINT32_MAX;
+    bool want_mid_cpu_rb = false;
+    {
+        cpu_rb_event_armed_[cur_slot_].store(false, std::memory_order_release);
+        slot_has_mid_frame_cpu_rb_[cur_slot_].store(false, std::memory_order_release);
+        slot_occ_ready_at_mid_rb_[cur_slot_].store(false, std::memory_order_release);
+        slot_mid_rb_max_cs_[cur_slot_] = UINT32_MAX;
+        const bool sync_wait_early =
+            (!use_wsi || do_shot || live_pass_draws >= 0 || live_cs_info_va != 0 || do_gpu_prof);
+        const bool fg_may_decouple =
+            (use_wsi && !sync_wait_early && blit_wsi_early &&
+             wsi_frames_presented_ >= 1u && present_pace_fn_ != nullptr &&
+             framegen_ != nullptr && framegen_->IsEnabled());
+        const uint32_t cut_cs = slot_cpu_rb_last_cs_[cur_slot_];
+        if (frame_hot_cfg_.readback_event != 0u && !sync_wait_early && !fg_may_decouple &&
+            cpu_rb_event_[cur_slot_] != VK_NULL_HANDLE &&
+            ctx_->ResetEvent != nullptr && ctx_->CmdSetEvent != nullptr &&
+            HasCpuVisibleSsboReadbacks(cur_slot_) &&
+            computes != nullptr && computes->size() >= 2u &&
+            slot_cpu_rb_first_cs_[cur_slot_] != UINT32_MAX &&
+            cut_cs != UINT32_MAX && cut_cs + 1u < computes->size() &&
+            ((*computes)[cut_cs].before_pass_index < passes.size() || cut_cs + 1u < computes->size())) {
+            bool all_covered = true;
+            bool any_small_cpu_vis = false;
+            for (const uint32_t idx : pending_ssbo_readback_[cur_slot_]) {
+                if (idx >= ssbo_entries_.size()) continue;
+                const auto& e = ssbo_entries_[idx];
+                if (!e.gpu_written || e.host_va[0] == 0 || e.cpu_no_access) continue;
+                bool is_cpu_vis = true;
+                if (e.cached_vidx != UINT32_MAX) {
+                    if (const auto* ve = mem_versions_.Entry(e.cached_vidx)) {
+                        is_cpu_vis = (ve->vis_class != VisibilityClass::GpuOnly);
+                    }
+                }
+                if (!is_cpu_vis) continue;
+                if (e.UsesLargeShadow() || e.size > 65536u ||
+                    e.last_gpu_write_cs_idx == UINT32_MAX || e.last_gpu_write_cs_idx > cut_cs) {
+                    all_covered = false;
+                    break;
+                }
+                any_small_cpu_vis = true;
+            }
+            if (all_covered && any_small_cpu_vis) {
+                bool all_occ_before_cut = true;
+                uint32_t max_occ_pass = 0u;
+                if (total_occ_qslots_ > 0u) {
+                    const uint32_t cut_pass = (*computes)[cut_cs].before_pass_index;
+                    for (uint32_t ci = 0u; ci < pass_chunk_count_; ++ci) {
+                        if (chunk_occ_cnt_[ci] > 0u) {
+                            const uint32_t pidx = pass_chunks_[ci].pass_idx;
+                            if (pidx >= cut_pass) {
+                                all_occ_before_cut = false;
+                                if (pidx > max_occ_pass) max_occ_pass = pidx;
+                            }
+                        }
+                    }
+                }
+                if (all_occ_before_cut || frame_hot_cfg_.sync_mode >= 1u) {
+                    std::lock_guard<std::mutex> guard(fence_wait_mtx_[cur_slot_]);
+                    if (ctx_->ResetEvent(ctx_->device, cpu_rb_event_[cur_slot_]) == VK_SUCCESS) {
+                        want_mid_cpu_rb = true;
+                        mid_cpu_rb_cut_cs = cut_cs;
+                        mid_rb_include_occ = all_occ_before_cut;
+                    }
+                } else if (max_occ_pass + 2u < passes.size()) {
+                    std::lock_guard<std::mutex> guard(fence_wait_mtx_[cur_slot_]);
+                    if (ctx_->ResetEvent(ctx_->device, cpu_rb_event_[cur_slot_]) == VK_SUCCESS) {
+                        want_mid_cpu_rb = true;
+                        mid_cpu_rb_cut_pass = max_occ_pass;
+                        mid_rb_include_occ = true;
+                    }
+                }
+            }
+        }
+        if (!want_mid_cpu_rb && frame_hot_cfg_.readback_event != 0u && !sync_wait_early && !fg_may_decouple &&
+            cpu_rb_event_[cur_slot_] != VK_NULL_HANDLE &&
+            ctx_->ResetEvent != nullptr && ctx_->CmdSetEvent != nullptr &&
+            !HasCpuVisibleSsboReadbacks(cur_slot_) && total_occ_qslots_ > 0u && passes.size() >= 4u) {
+            uint32_t max_occ_pass = 0u;
+            bool any_occ_chunk = false;
+            for (uint32_t ci = 0u; ci < pass_chunk_count_; ++ci) {
+                if (chunk_occ_cnt_[ci] > 0u) {
+                    const uint32_t pidx = pass_chunks_[ci].pass_idx;
+                    if (!any_occ_chunk || pidx > max_occ_pass) max_occ_pass = pidx;
+                    any_occ_chunk = true;
+                }
+            }
+            if (any_occ_chunk && max_occ_pass + 2u < passes.size()) {
+                std::lock_guard<std::mutex> guard(fence_wait_mtx_[cur_slot_]);
+                if (ctx_->ResetEvent(ctx_->device, cpu_rb_event_[cur_slot_]) == VK_SUCCESS) {
+                    want_mid_cpu_rb = true;
+                    mid_cpu_rb_cut_pass = max_occ_pass;
+                    mid_rb_include_occ = true;
+                }
+            }
+        }
+    }
     if (total_occ_qslots_ > 0u && occ_query_pool_ != VK_NULL_HANDLE) {
         ctx_->CmdResetQueryPool(primary_cb_, occ_query_pool_, 0u, total_occ_qslots_);
     }
@@ -1330,32 +1553,37 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
         }
         // Record exact pre-shader GPU SSBO state AFTER prev_slot readback drained and BEFORE this frame's
         // shaders execute so DrainCompletedSsboReadbacksForSlot diffs strictly against true GPU mutations.
-        for (const auto& p : pending_cpu_ssbo_patches_) {
-            if (p.entry_idx < ssbo_entries_.size()) {
-                auto& se = ssbo_entries_[p.entry_idx];
-                if (se.UsesLargeShadow()) {
-                    if (se.large_shadow) {
-                        if (auto* pg = se.large_shadow->FindPage(p.word_idx >> kSsboHashBlockShift)) {
-                            const uint32_t lw = p.word_idx & (kLargeSsboPageWords - 1u);
-                            if (lw < pg->word_count) {
-                                pg->gpu_words[lw] = p.value;
-                                pg->block_hash.valid = false;
-                                pg->shadow_flags[lw] &= static_cast<uint8_t>(
-                                    ~(kSsboWordCpuWrote | kSsboWordCpuZeroReset | kSsboWordGpuWrote));
+        if (deferred_prev_drain_slot_ != UINT32_MAX) {
+            defer_patch_shadow_commit_ = true;
+        } else {
+            for (const auto& p : pending_cpu_ssbo_patches_) {
+                if (p.entry_idx < ssbo_entries_.size()) {
+                    auto& se = ssbo_entries_[p.entry_idx];
+                    if (se.UsesLargeShadow()) {
+                        if (se.large_shadow) {
+                            if (auto* pg = se.large_shadow->FindPage(p.word_idx >> kSsboHashBlockShift)) {
+                                const uint32_t lw = p.word_idx & (kLargeSsboPageWords - 1u);
+                                if (lw < pg->word_count) {
+                                    pg->gpu_words[lw] = p.value;
+                                    pg->block_hash.valid = false;
+                                    pg->shadow_flags[lw] &= static_cast<uint8_t>(
+                                        ~(kSsboWordCpuWrote | kSsboWordCpuZeroReset | kSsboWordGpuWrote));
+                                }
                             }
                         }
+                        continue;
                     }
-                    continue;
-                }
-                if (p.word_idx < se.gpu_words.size()) {
-                    se.gpu_words[p.word_idx] = p.value;
-                    se.InvalidateBlockHash(p.word_idx);
-                }
-                if (p.word_idx < se.shadow_flags.size()) {
-                    se.shadow_flags[p.word_idx] &= static_cast<uint8_t>(
-                        ~(kSsboWordCpuWrote | kSsboWordCpuZeroReset | kSsboWordGpuWrote));
+                    if (p.word_idx < se.gpu_words.size()) {
+                        se.gpu_words[p.word_idx] = p.value;
+                        se.InvalidateBlockHash(p.word_idx);
+                    }
+                    if (p.word_idx < se.shadow_flags.size()) {
+                        se.shadow_flags[p.word_idx] &= static_cast<uint8_t>(
+                            ~(kSsboWordCpuWrote | kSsboWordCpuZeroReset | kSsboWordGpuWrote));
+                    }
                 }
             }
+            pending_cpu_ssbo_patches_.clear();
         }
         VkMemoryBarrier pmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                             VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1366,7 +1594,6 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
                                      VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
                                  0, 1, &pmb, 0, nullptr, 0, nullptr);
-        pending_cpu_ssbo_patches_.clear();
     }
 
     VkImage target_image = (use_wsi && !blit_wsi_early) ? ctx_->swapchain_images[swap_idx] : rt_image_;
@@ -1466,6 +1693,8 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
         uint32_t nh = h == 0u ? kRtHeight : (h > kMaxRtDimH ? kMaxRtDimH : h);
         int size_fallback = -1;
         int fallback = -1;
+        bool best_active = false;
+        uint64_t best_render_frame = 0;
         uint64_t best_area = 0;
         const uint32_t b = static_cast<uint32_t>(((rva >> 12) ^ (rva >> 21)) & 511u);
         for (int16_t hs = rt_ht_head[b]; hs >= 0; hs = rt_ht_next[hs]) {
@@ -1476,9 +1705,17 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     if (fmt_ok) return static_cast<int>(s);
                     if (size_fallback < 0) size_fallback = static_cast<int>(s);
                 }
+                const bool is_active = rt_pool_[s].used_this_frame;
+                const uint64_t rframe = rt_pool_[s].last_render_frame;
                 const uint64_t area = static_cast<uint64_t>(rt_pool_[s].width) * rt_pool_[s].height;
-                if (fallback < 0 || (prefer_largest && area > best_area)) {
+                const bool better_largest =
+                    (is_active != best_active)
+                        ? is_active
+                        : ((rframe != best_render_frame) ? (rframe > best_render_frame) : (area > best_area));
+                if (fallback < 0 || (prefer_largest && better_largest)) {
                     fallback = static_cast<int>(s);
+                    best_active = is_active;
+                    best_render_frame = rframe;
                     best_area = area;
                 }
             }
@@ -1570,8 +1807,10 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                       VkImageSubresourceRange full_range, VkFormat vk_fmt,
                                       uint32_t layer, bool is_3d,
                                       int32_t sx0, int32_t sy0, uint32_t sw, uint32_t sh,
-                                      uint64_t dst_gva, uint32_t dst_pitch, int32_t dx0, int32_t dy0,
-                                      bool already_transfer_src) -> bool {
+                                      uint64_t dst_gva, int32_t dst_pitch, int32_t dx0, int32_t dy0,
+                                      bool already_transfer_src,
+                                      uint8_t bl_bh = 0u, bool bl_maxwell_gob = false,
+                                      bool gpu_rb_mark_only = false) -> bool {
         if (img == VK_NULL_HANDLE || cur_layout == VK_IMAGE_LAYOUT_UNDEFINED ||
             ctx_->CmdCopyImageToBuffer == nullptr || copy_readback_.Handle() == VK_NULL_HANDLE ||
             dst_gva < 0x100000ull || sw == 0u || sh == 0u) {
@@ -1580,7 +1819,23 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
         const uint32_t bpp = VkFormatTexelBpp(vk_fmt);
         if (bpp == 0u) return false;
         const uint32_t rb_row = sw * bpp;
-        const uint32_t eff_pitch = (dst_pitch >= rb_row) ? dst_pitch : rb_row;
+        const int32_t abs_pitch = (dst_pitch == INT32_MIN) ? static_cast<int32_t>(rb_row)
+                                                           : (dst_pitch < 0 ? -dst_pitch : dst_pitch);
+        const int32_t eff_abs_pitch = (static_cast<uint32_t>(abs_pitch) >= rb_row)
+                                          ? abs_pitch
+                                          : static_cast<int32_t>(rb_row);
+        const int32_t eff_pitch = (dst_pitch < 0) ? -eff_abs_pitch : eff_abs_pitch;
+        const int64_t start_off = static_cast<int64_t>(dy0) * static_cast<int64_t>(eff_pitch) +
+                                  static_cast<int64_t>(dx0) * static_cast<int64_t>(bpp);
+        uint64_t start_gva = dst_gva;
+        if (start_off >= 0) {
+            if (UINT64_MAX - start_gva < static_cast<uint64_t>(start_off)) return false;
+            start_gva += static_cast<uint64_t>(start_off);
+        } else {
+            const uint64_t mag = static_cast<uint64_t>(-(start_off + 1)) + 1ull;
+            if (start_gva < mag || start_gva - mag < 0x100000ull) return false;
+            start_gva -= mag;
+        }
         const uint32_t align_cursor = (copy_readback_cursor_ + 15u) & ~15u;
         const uint32_t rb_bytes = (rb_row * sh + 15u) & ~15u;
         if (align_cursor + rb_bytes > kCopyReadbackSlotBytes) return false;
@@ -1608,8 +1863,10 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
         ctx_->CmdCopyImageToBuffer(primary_cb_, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    copy_readback_.Handle(), 1u, &bic);
         pending_copy_readback_[cur_slot_].push_back(
-            {dst_gva + static_cast<uint64_t>(dy0) * eff_pitch + static_cast<uint64_t>(dx0) * bpp,
-             eff_pitch, rb_row, sh, static_cast<uint32_t>(bic.bufferOffset)});
+            {start_gva, eff_pitch, rb_row, sh, static_cast<uint32_t>(bic.bufferOffset),
+             static_cast<uint16_t>(sw), static_cast<uint8_t>(bpp), bl_bh,
+             static_cast<uint8_t>(bl_maxwell_gob ? 1u : 0u),
+             static_cast<uint8_t>(gpu_rb_mark_only ? 1u : 0u)});
         copy_readback_cursor_ = align_cursor + rb_bytes;
 
         if (!already_transfer_src) {
@@ -1631,12 +1888,12 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
         }
         return true;
     };
-    auto find_copy_rt = [&](uint64_t va, uint32_t w, uint32_t h, VkFormat want_fmt) -> int {
+    auto find_copy_rt = [&](uint64_t va, uint32_t w, uint32_t h, VkFormat want_fmt,
+                            uint64_t cpu_va_hint = 0ull, bool require_rendered = false) -> int {
         if (va < 0x100000ull) return -1;
         int best = -1;
         uint32_t best_score = 0;
-        for (uint32_t s = 1u; s < rt_pool_active_; ++s) {
-            if (rt_pool_[s].rt_va != va || rt_pool_[s].image == VK_NULL_HANDLE) continue;
+        auto score_slot = [&](uint32_t s) {
             uint32_t sc = 1u;
             const uint32_t bpp = VkFormatTexelBpp(rt_pool_[s].vk_fmt);
             const uint32_t row_b = rt_pool_[s].width * bpp;
@@ -1651,45 +1908,76 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 best = static_cast<int>(s);
                 best_score = sc;
             }
+        };
+        for (uint32_t s = 1u; s < rt_pool_active_; ++s) {
+            if (rt_pool_[s].rt_va != va || rt_pool_[s].image == VK_NULL_HANDLE) continue;
+            if (require_rendered && !rt_pool_[s].ever_rendered && rt_pool_[s].last_render_frame == 0ull) continue;
+            score_slot(s);
+        }
+        if (best < 0 && cpu_va_hint >= 0x100000ull && cpu_va_hint < 0x4000000000ull) {
+            for (uint32_t s = 1u; s < rt_pool_active_; ++s) {
+                if (rt_pool_[s].rt_cpu_va != cpu_va_hint || rt_pool_[s].image == VK_NULL_HANDLE) continue;
+                if (require_rendered && !rt_pool_[s].ever_rendered && rt_pool_[s].last_render_frame == 0ull) continue;
+                score_slot(s);
+            }
         }
         return best;
     };
-    auto find_copy_vol_slice = [&](uint64_t va, uint32_t w, uint32_t h, uint32_t hint_layer, uint32_t* out_layer) -> int {
+    auto find_copy_vol_slice = [&](uint64_t va, uint32_t w, uint32_t h, uint32_t hint_layer,
+                                   uint32_t* out_layer, uint64_t cpu_va_hint = 0ull) -> int {
         if (out_layer) *out_layer = 0u;
         if (va < 0x100000ull) return -1;
         int best = -1;
         uint32_t best_layer = 0u;
         uint32_t best_score = 0u;
-        for (uint32_t vs = 0u; vs < vol_pool_active_; ++vs) {
-            const auto& vl = vol_pool_[vs];
-            if (vl.image == VK_NULL_HANDLE || vl.layout == VK_IMAGE_LAYOUT_UNDEFINED || vl.gpu_va == 0ull) continue;
-            const uint32_t max_slices = (vl.tex_type == 2u) ? (vl.depth > 0u ? vl.depth : 1u)
-                                                            : (vl.array_layers > 0u ? vl.array_layers : 1u);
-            const uint32_t bpp = VkFormatTexelBpp(vl.format);
-            const uint32_t row_b = vl.width * bpp;
-            const uint32_t gob_b = (row_b + 63u) & ~63u;
-            const bool dim_ok = (w == 0u || h == 0u) ||
-                                ((vl.width == w || (bpp > 0u && w >= row_b && w <= gob_b)) &&
-                                 vl.height == h);
-            if (vl.gpu_va == va) {
-                const uint32_t lyr = (hint_layer < max_slices) ? hint_layer : 0u;
-                const uint32_t sc = dim_ok ? 4u : 2u;
-                if (sc > best_score) {
-                    best = static_cast<int>(vs);
-                    best_layer = lyr;
-                    best_score = sc;
+        auto scan_vol = [&](bool match_cpu_va) {
+            for (uint32_t vs = 0u; vs < vol_pool_active_; ++vs) {
+                const auto& vl = vol_pool_[vs];
+                if (vl.image == VK_NULL_HANDLE || vl.layout == VK_IMAGE_LAYOUT_UNDEFINED || vl.gpu_va == 0ull) continue;
+                const uint32_t max_slices = (vl.tex_type == 2u) ? (vl.depth > 0u ? vl.depth : 1u)
+                                                                : (vl.array_layers > 0u ? vl.array_layers : 1u);
+                const uint32_t bpp = VkFormatTexelBpp(vl.format);
+                const uint32_t row_b = vl.width * bpp;
+                const uint32_t gob_b = (row_b + 63u) & ~63u;
+                const bool dim_ok = (w == 0u || h == 0u) ||
+                                    ((vl.width == w || (bpp > 0u && w >= row_b && w <= gob_b)) &&
+                                     vl.height == h);
+                if (match_cpu_va) {
+                    if (vl.cpu_va == cpu_va_hint) {
+                        const uint32_t lyr = (hint_layer < max_slices) ? hint_layer : 0u;
+                        const uint32_t sc = dim_ok ? 4u : 2u;
+                        if (sc > best_score) {
+                            best = static_cast<int>(vs);
+                            best_layer = lyr;
+                            best_score = sc;
+                        }
+                    }
+                    continue;
                 }
-            } else if (vl.layer_stride > 0ull && va > vl.gpu_va) {
-                const uint64_t rel = va - vl.gpu_va;
-                if ((rel % vl.layer_stride) == 0ull) {
-                    const uint64_t lyr = rel / vl.layer_stride;
-                    if (lyr < max_slices && dim_ok && 3u > best_score) {
+                if (vl.gpu_va == va) {
+                    const uint32_t lyr = (hint_layer < max_slices) ? hint_layer : 0u;
+                    const uint32_t sc = dim_ok ? 4u : 2u;
+                    if (sc > best_score) {
                         best = static_cast<int>(vs);
-                        best_layer = static_cast<uint32_t>(lyr);
-                        best_score = 3u;
+                        best_layer = lyr;
+                        best_score = sc;
+                    }
+                } else if (vl.layer_stride > 0ull && va > vl.gpu_va) {
+                    const uint64_t rel = va - vl.gpu_va;
+                    if ((rel % vl.layer_stride) == 0ull) {
+                        const uint64_t lyr = rel / vl.layer_stride;
+                        if (lyr < max_slices && dim_ok && 3u > best_score) {
+                            best = static_cast<int>(vs);
+                            best_layer = static_cast<uint32_t>(lyr);
+                            best_score = 3u;
+                        }
                     }
                 }
             }
+        };
+        scan_vol(false);
+        if (best < 0 && cpu_va_hint >= 0x100000ull && cpu_va_hint < 0x4000000000ull) {
+            scan_vol(true);
         }
         if (best >= 0 && out_layer) *out_layer = best_layer;
         return best;
@@ -1716,6 +2004,72 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
         }
         return false;
     };
+    size_t next_cb_splice_idx = 0u;
+    auto emit_cb_splices_before = [&](uint32_t pass_limit, uint32_t compute_limit) {
+        if (next_cb_splice_idx >= pending_cb_splices_.size() || ctx_->CmdCopyBuffer == nullptr) return;
+        const size_t first_idx = next_cb_splice_idx;
+        size_t end_idx = first_idx;
+        while (end_idx < pending_cb_splices_.size()) {
+            const auto& sp = pending_cb_splices_[end_idx];
+            if (sp.before_pass_index > pass_limit) break;
+            if (sp.before_pass_index == pass_limit && sp.before_compute_index > compute_limit) break;
+            ++end_idx;
+        }
+        if (end_idx == first_idx) return;
+        next_cb_splice_idx = end_idx;
+
+        const size_t ubo_cap = ubo_ring_.Capacity();
+        const size_t ssbo_cap = ssbo_pool_.Capacity();
+        VkMemoryBarrier pre_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                               VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                   VK_ACCESS_TRANSFER_WRITE_BIT,
+                               VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+        ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                 1, &pre_mb, 0, nullptr, 0, nullptr);
+        bool any_base = false;
+        for (size_t si = first_idx; si < end_idx; ++si) {
+            const auto& sp = pending_cb_splices_[si];
+            if (sp.cb_size == 0u || sp.base_ubo_off + sp.cb_size > ubo_cap ||
+                sp.splice_ubo_off + sp.cb_size > ubo_cap) {
+                continue;
+            }
+            VkBufferCopy base_cp{sp.base_ubo_off, sp.splice_ubo_off, sp.cb_size};
+            ctx_->CmdCopyBuffer(primary_cb_, ubo_ring_.Handle(), ubo_ring_.Handle(), 1, &base_cp);
+            any_base = true;
+        }
+        if (!any_base) return;
+
+        VkMemoryBarrier mid_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                               VK_ACCESS_TRANSFER_WRITE_BIT,
+                               VK_ACCESS_TRANSFER_WRITE_BIT};
+        ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                 1, &mid_mb, 0, nullptr, 0, nullptr);
+        for (size_t si = first_idx; si < end_idx; ++si) {
+            const auto& sp = pending_cb_splices_[si];
+            if (sp.cb_size == 0u || sp.splice_ubo_off + sp.cb_size > ubo_cap) continue;
+            for (uint32_t pi = 0u; pi < sp.piece_count; ++pi) {
+                const auto& pc = pending_cb_splice_pieces_[sp.first_piece + pi];
+                if (pc.entry_idx >= ssbo_entries_.size() || pc.copy_bytes == 0u) continue;
+                const auto& se = ssbo_entries_[pc.entry_idx];
+                if (se.host_va[0] == 0ull) continue;
+                const uint64_t src_off = se.host_off[0] + pc.src_in_entry_off;
+                if (src_off + pc.copy_bytes > ssbo_cap ||
+                    static_cast<uint64_t>(pc.dst_rel_off) + pc.copy_bytes > sp.cb_size) {
+                    continue;
+                }
+                VkBufferCopy ov_cp{src_off, sp.splice_ubo_off + pc.dst_rel_off, pc.copy_bytes};
+                ctx_->CmdCopyBuffer(primary_cb_, ssbo_pool_.Handle(), ubo_ring_.Handle(), 1, &ov_cp);
+            }
+        }
+        VkMemoryBarrier post_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                VK_ACCESS_TRANSFER_WRITE_BIT,
+                                VK_ACCESS_UNIFORM_READ_BIT};
+        ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 1, &post_mb, 0, nullptr, 0, nullptr);
+    };
     auto emit_gpu_copies_before = [&](uint32_t pass_limit, uint32_t compute_limit) {
         if (gpu_copies == nullptr || next_gpu_copy_idx >= gpu_copies->size()) return;
         while (next_gpu_copy_idx < gpu_copies->size()) {
@@ -1723,6 +2077,8 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
             if (gp.before_pass_index > pass_limit) break;
             if (gp.before_pass_index == pass_limit && gp.before_compute_index > compute_limit) break;
             const uint32_t cur_copy_idx = next_gpu_copy_idx++;
+            const uint64_t src_cva = (cur_copy_idx < gpu_copy_src_cva_.size()) ? gpu_copy_src_cva_[cur_copy_idx] : 0ull;
+            const uint64_t dst_cva = (cur_copy_idx < gpu_copy_dst_cva_.size()) ? gpu_copy_dst_cva_[cur_copy_idx] : 0ull;
 
             if (gp.kind == GpuCopyKind::InlineBufferWrite) {
                 if (inline_copy_data != nullptr && gp.copy_bytes > 0u &&
@@ -1765,7 +2121,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                             ctx_->CmdUpdateBuffer(primary_cb_, ssbo_pool_.Handle(), doff, ov_len, sp);
                         } else if (ctx_->CmdCopyBuffer != nullptr) {
                             uint64_t stage_va = 0;
-                            if (ubo_ring_.PushCopySlot(cur_slot_, sp, ov_len, 4u, &stage_va)) {
+                            if (ubo_ring_.PushCopySlot(cur_ubo_slot_, sp, ov_len, 4u, &stage_va)) {
                                 VkBufferCopy reg{stage_va - ubo_ring_.GpuBase(), doff, ov_len};
                                 ctx_->CmdCopyBuffer(primary_cb_, ubo_ring_.Handle(), ssbo_pool_.Handle(), 1, &reg);
                             }
@@ -1850,9 +2206,9 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
 
             if (gp.kind == GpuCopyKind::DmaImageToBuffer) {
                 uint32_t vol_layer = 0u;
-                const int dma_src_rt = find_copy_rt(gp.src_va, gp.src_w, gp.src_h, VK_FORMAT_UNDEFINED);
+                const int dma_src_rt = find_copy_rt(gp.src_va, gp.src_w, gp.src_h, VK_FORMAT_UNDEFINED, src_cva, true);
                 const int dma_src_vs = (dma_src_rt < 0)
-                                           ? find_copy_vol_slice(gp.src_va, gp.src_w, gp.src_h, gp.src_layer, &vol_layer)
+                                           ? find_copy_vol_slice(gp.src_va, gp.src_w, gp.src_h, gp.src_layer, &vol_layer, src_cva)
                                            : -1;
                 auto run_dma_i2b = [&](VkImage img, VkImageLayout& lay, VkImageSubresourceRange rng,
                                        VkFormat fmt, uint32_t iw, uint32_t ih, uint32_t lyr, bool is_3d) {
@@ -1860,13 +2216,15 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     if (sbpp == 0u || iw == 0u || ih == 0u) return;
                     int32_t sx0 = gp.sx0, sy0 = gp.sy0, sx1 = gp.sx1, sy1 = gp.sy1;
                     const uint32_t row_b = iw * sbpp;
-                    const uint32_t gob_b = (row_b + 63u) & ~63u;
-                    if (gp.bpp == 1u && sbpp > 1u &&
-                        ((gp.src_w >= row_b && gp.src_w <= gob_b && (gp.src_w % sbpp) == 0u) ||
-                         (sx1 > static_cast<int32_t>(iw) && (sx0 % static_cast<int32_t>(sbpp)) == 0 &&
-                          (sx1 % static_cast<int32_t>(sbpp)) == 0))) {
-                        sx0 /= static_cast<int32_t>(sbpp);
-                        sx1 /= static_cast<int32_t>(sbpp);
+                    const uint32_t pad_b = (row_b + 511u) & ~511u;
+                    if (gp.bpp > 0u && gp.bpp < sbpp &&
+                        (((static_cast<int64_t>(sx0) * gp.bpp) % sbpp) == 0 &&
+                         ((static_cast<int64_t>(sx1) * gp.bpp) % sbpp) == 0) &&
+                        ((gp.src_w * gp.bpp >= row_b && gp.src_w * gp.bpp <= pad_b &&
+                          ((gp.src_w * gp.bpp) % sbpp) == 0u) ||
+                         sx1 > static_cast<int32_t>(iw))) {
+                        sx0 = static_cast<int32_t>((static_cast<int64_t>(sx0) * gp.bpp) / sbpp);
+                        sx1 = static_cast<int32_t>((static_cast<int64_t>(sx1) * gp.bpp) / sbpp);
                     }
                     if (sx0 < 0) sx0 = 0;
                     if (sy0 < 0) sy0 = 0;
@@ -1876,7 +2234,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                         if (enqueue_image_readback(img, lay, rng, fmt, lyr, is_3d,
                                                    sx0, sy0, static_cast<uint32_t>(sx1 - sx0),
                                                    static_cast<uint32_t>(sy1 - sy0),
-                                                   gp.dst_va, gp.dst_pitch, 0, 0, /*already_transfer_src=*/false)) {
+                                                   gp.dst_va, gp.SignedDstPitch(), 0, 0, /*already_transfer_src=*/false)) {
                             ++gpu_copies_exec_frame;
                         }
                     }
@@ -1910,12 +2268,14 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                         const uint64_t in_face = rel % vl.layer_stride;
                         if (lyr < vl.array_layers) {
                             uint32_t mip = UINT32_MAX;
-                            if (in_face == 0 && (h == 0 || h == vl.height)) {
+                            if (in_face == 0 && (w == 0 || w == vl.width) && (h == 0 || h == vl.height)) {
                                 mip = 0u;
-                            } else if (in_face > 0 && h > 0) {
+                            } else if (in_face > 0 && vl.mip_levels > 1u) {
                                 for (uint32_t m = 1u; m < vl.mip_levels && m < 8u; ++m) {
+                                    if (in_face != vl.cube_offsets[m]) continue;
+                                    const uint32_t mw = (vl.width >> m) > 0u ? (vl.width >> m) : 1u;
                                     const uint32_t mh = (vl.height >> m) > 0u ? (vl.height >> m) : 1u;
-                                    if (h == mh) {
+                                    if ((w == 0 || w == mw) && (h == 0 || h == mh)) {
                                         mip = m;
                                         break;
                                     }
@@ -2007,7 +2367,8 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                         has_dst_vol = true;
                     }
                 } else if (sv.tex_type == 2u && src_vlyr == 0u && src_vmip == 0u) {
-                    const int nvs = FindOrAllocVolSlot(gp.dst_va, sv.width, sv.height, sv.depth, 2u, sv.format);
+                    const int nvs = FindOrAllocVolSlot(gp.dst_va, sv.width, sv.height, sv.depth, 2u, sv.format,
+                                                       0, 1u, sv.z_block_depth);
                     if (nvs >= 0) {
                         vol_pool_[nvs].layer_stride = sv.layer_stride;
                         vol_pool_[nvs].z_block_depth = sv.z_block_depth;
@@ -2069,7 +2430,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                              sv.layer_stride > 0 &&
                                              gp.copy_bytes >= sv.layer_stride * sv.array_layers);
                 if (dst_was_undef && !whole_vol_copy && ctx_->CmdClearColorImage != nullptr) {
-                    VkClearColorValue zc{{0.0f, 0.0f, 0.0f, 1.0f}};
+                    VkClearColorValue zc{};
                     VkImageSubresourceRange cr = dv.FullRange();
                     ctx_->CmdClearColorImage(primary_cb_, dv.image, dst_copy_lay, &zc, 1, &cr);
                     VkImageMemoryBarrier cb_b{};
@@ -2084,6 +2445,18 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &cb_b);
                 }
                 const bool can_copy = (sw == dw && sh == dh && sv.format == dv.format && ctx_->CmdCopyImage != nullptr);
+#ifndef MARIACHII_PUBLIC_BUILD
+                if ((dv.tex_type == 3u || dv.tex_type == 8u) && dv.width == 256u && dst_vmip >= 2u) {
+                    static uint32_t s_cube_copy_log = 0u;
+                    if (s_cube_copy_log < 64u) {
+                        ++s_cube_copy_log;
+                        platform::Log("cube_wr: [COPY_VOL] dst_slot=%d va=0x%llx tt=%u w=%u lyr=%u mip=%u src_slot=%d src_va=0x%llx src_mip=%u whole=%u",
+                                      dst_vs, static_cast<unsigned long long>(dv.gpu_va), dv.tex_type, dv.width,
+                                      dst_vlyr, dst_vmip, src_vs, static_cast<unsigned long long>(sv.gpu_va),
+                                      src_vmip, whole_vol_copy ? 1u : 0u);
+                    }
+                }
+#endif
                 if (whole_vol_copy && ctx_->CmdCopyImage != nullptr) {
                     const uint32_t mcnt = (sv.mip_levels < dv.mip_levels) ? sv.mip_levels : dv.mip_levels;
                     VkImageCopy ics[12]{};
@@ -2144,7 +2517,14 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, post_cnt, post);
                 sv.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 dv.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                if (dst_vmip < 8u) dv.mip_written_mask |= static_cast<uint8_t>(1u << dst_vmip);
+                if (whole_vol_copy && ctx_->CmdCopyImage != nullptr) {
+                    const uint32_t mcnt = std::min({sv.mip_levels, dv.mip_levels, 8u});
+                    for (uint32_t m = 0u; m < mcnt; ++m) {
+                        dv.MarkAllLayersMipWritten(m);
+                    }
+                } else if (dst_vmip < 8u && dst_vmip < dv.mip_levels) {
+                    dv.MarkLayerMipWritten(dst_vlyr, dst_vmip);
+                }
                 ++gpu_copies_exec_frame;
                 continue;
             }
@@ -2286,8 +2666,8 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     continue;
                 }
             }
-            const int src_rt = find_copy_rt(gp.src_va, gp.src_w, gp.src_h, sfmt_hint);
-            const int dst_rt = find_copy_rt(gp.dst_va, gp.dst_w, gp.dst_h, dfmt_hint);
+            const int src_rt = find_copy_rt(gp.src_va, gp.src_w, gp.src_h, sfmt_hint, src_cva, true);
+            const int dst_rt = find_copy_rt(gp.dst_va, gp.dst_w, gp.dst_h, dfmt_hint, dst_cva);
             static uint32_t s_gc_seen_logs = 0;
             if (do_full_scan && s_gc_seen_logs < 64u) {
                 ++s_gc_seen_logs;
@@ -2375,11 +2755,29 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     }
                     // A pitch-linear Fermi2D destination is guest buffer memory the CPU reads back (e.g. the 1x1
                     // auto-exposure result or baked animation tables), so the copied texels must also land in guest RAM.
+                    bool dst_rb_from_dr = false;
                     if (gp.kind == GpuCopyKind::Fermi2DBlit && gp.dst_linear != 0u && can_copy) {
                         (void)enqueue_image_readback(sr.image, sr.layout, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
                                                      sr.vk_fmt, 0u, false, sx0, sy0,
                                                      static_cast<uint32_t>(sw), static_cast<uint32_t>(sh),
-                                                     gp.dst_va, gp.dst_pitch, dx0, dy0, /*already_transfer_src=*/true);
+                                                     gp.dst_va, gp.SignedDstPitch(), dx0, dy0, /*already_transfer_src=*/true);
+                    } else if (gp.kind == GpuCopyKind::Fermi2DBlit && gp.dst_linear != 0u && !can_copy &&
+                               ctx_->CmdBlitImage != nullptr) {
+                        VkImageMemoryBarrier to_src{};
+                        to_src.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                        to_src.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                        to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                        to_src.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                        to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                        to_src.image = dr.image;
+                        to_src.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                        ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_src);
+                        dst_rb_from_dr = true;
+                        (void)enqueue_image_readback(dr.image, dr.layout, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                                                     dr.vk_fmt, 0u, false, dx0, dy0,
+                                                     static_cast<uint32_t>(dw), static_cast<uint32_t>(dh),
+                                                     gp.dst_va, gp.SignedDstPitch(), dx0, dy0, /*already_transfer_src=*/true);
                     }
 
                     VkImageMemoryBarrier post[2]{};
@@ -2391,10 +2789,14 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     post[0].image = sr.image;
                     post[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                     post[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                    post[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    post[1].srcAccessMask = dst_rb_from_dr
+                                                ? (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT)
+                                                : VK_ACCESS_TRANSFER_WRITE_BIT;
                     post[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
                                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-                    post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    post[1].oldLayout = dst_rb_from_dr
+                                            ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                                            : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                     post[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                     post[1].image = dr.image;
                     post[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -2416,9 +2818,10 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     continue;
                 }
             }
-            // Fermi2D pitch-linear CPU readback when the destination buffer was never bound as an RT (dst_rt < 0).
-            if (src_rt >= 0 && dst_rt < 0 && gp.kind == GpuCopyKind::Fermi2DBlit && gp.dst_linear != 0u &&
-                rt_pool_[src_rt].layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            // Fermi2D pitch-linear CPU readback when the destination buffer was never bound as an RT (dst_rt < 0)
+            // OR aliases the same physical CPU VA as the source RT (dst_rt == src_rt, e.g. in-place decompression).
+            if (src_rt >= 0 && (dst_rt < 0 || dst_rt == src_rt) && gp.kind == GpuCopyKind::Fermi2DBlit &&
+                gp.dst_linear != 0u && rt_pool_[src_rt].layout != VK_IMAGE_LAYOUT_UNDEFINED) {
                 auto& sr = rt_pool_[src_rt];
                 const int32_t sx0 = std::max<int32_t>(0, gp.sx0);
                 const int32_t sy0 = std::max<int32_t>(0, gp.sy0);
@@ -2435,9 +2838,71 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     if (enqueue_image_readback(sr.image, sr.layout, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
                                                sr.vk_fmt, 0u, false, sx0, sy0,
                                                static_cast<uint32_t>(sw), static_cast<uint32_t>(sh),
-                                               gp.dst_va, gp.dst_pitch, dx0, dy0, /*already_transfer_src=*/false)) {
+                                               gp.dst_va, gp.SignedDstPitch(), dx0, dy0, /*already_transfer_src=*/false)) {
                         ++gpu_copies_exec_frame;
                         continue;
+                    }
+                }
+            }
+            // Pitch-to-pitch / linear DmaBufferCopy reading back from a GPU-rendered RT (base or sub-offset) into guest memory,
+            // including same-cpu_va alias copies (e.g. compressible VA -> 1:1 CPU alias).
+            if (gp.kind == GpuCopyKind::DmaBufferCopy && gp.copy_bytes > 0u &&
+                (dst_rt < 0 || dst_rt == src_rt)) {
+                size_t tmp_soff = 0;
+                uint32_t tmp_scap = 0;
+                if (!find_copy_ssbo(gp.src_va, gp.copy_bytes, &tmp_soff, &tmp_scap)) {
+                    int eff_src_rt = src_rt;
+                    uint64_t rel_off = 0ull;
+                    if (eff_src_rt < 0) {
+                        for (uint32_t s = 1u; s < rt_pool_active_; ++s) {
+                            const auto& cand = rt_pool_[s];
+                            if (cand.image == VK_NULL_HANDLE || cand.layout == VK_IMAGE_LAYOUT_UNDEFINED) continue;
+                            const uint32_t cbpp = VkFormatTexelBpp(cand.vk_fmt);
+                            const uint64_t cbytes = static_cast<uint64_t>(cand.width) * cand.height * cbpp;
+                            if (cbpp == 0u || cbytes == 0ull) continue;
+                            if (cand.rt_va >= 0x100000ull && gp.src_va > cand.rt_va &&
+                                gp.src_va - cand.rt_va < cbytes) {
+                                eff_src_rt = static_cast<int>(s);
+                                rel_off = gp.src_va - cand.rt_va;
+                                break;
+                            }
+                            if (src_cva >= 0x100000ull && cand.rt_cpu_va >= 0x100000ull &&
+                                src_cva > cand.rt_cpu_va && src_cva - cand.rt_cpu_va < cbytes) {
+                                eff_src_rt = static_cast<int>(s);
+                                rel_off = src_cva - cand.rt_cpu_va;
+                                break;
+                            }
+                        }
+                    }
+                    if (eff_src_rt >= 0 && rt_pool_[eff_src_rt].layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                        auto& sr = rt_pool_[eff_src_rt];
+                        const uint32_t bpp = VkFormatTexelBpp(sr.vk_fmt);
+                        const uint32_t row_bytes = sr.width * bpp;
+                        if (bpp > 0u && row_bytes > 0u && sr.width > 0u && sr.height > 0u &&
+                            (rel_off % bpp) == 0ull) {
+                            const uint32_t sy0 = static_cast<uint32_t>(rel_off / row_bytes);
+                            const uint32_t sx0 = static_cast<uint32_t>((rel_off % row_bytes) / bpp);
+                            if (sy0 < sr.height && sx0 < sr.width) {
+                                const uint32_t rem_w = sr.width - sx0;
+                                const uint32_t rem_h = sr.height - sy0;
+                                const uint32_t full_rows = (sx0 == 0u) ? (gp.copy_bytes / row_bytes) : 0u;
+                                const uint32_t rows = (full_rows > 0u) ? std::min<uint32_t>(full_rows, rem_h) : 1u;
+                                const uint32_t sw = (full_rows > 0u)
+                                                        ? sr.width
+                                                        : std::min<uint32_t>(rem_w, std::max<uint32_t>(1u, gp.copy_bytes / bpp));
+                                const int32_t spitch = (gp.dst_pitch != 0u) ? gp.SignedDstPitch()
+                                                                            : static_cast<int32_t>(sw * bpp);
+                                sr.last_used_frame = gpu_submit_seq_ + 1ull;
+                                if (enqueue_image_readback(sr.image, sr.layout, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                                                           sr.vk_fmt, 0u, false,
+                                                           static_cast<int32_t>(sx0), static_cast<int32_t>(sy0),
+                                                           sw, rows, gp.dst_va, spitch, 0, 0,
+                                                           /*already_transfer_src=*/false)) {
+                                    ++gpu_copies_exec_frame;
+                                    continue;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2446,7 +2911,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
             if (src_rt < 0 &&
                 (gp.kind == GpuCopyKind::Fermi2DBlit || gp.kind == GpuCopyKind::DmaImageCopy)) {
                 uint32_t vol_layer = 0u;
-                const int src_vs = find_copy_vol_slice(gp.src_va, gp.src_w, gp.src_h, gp.src_layer, &vol_layer);
+                const int src_vs = find_copy_vol_slice(gp.src_va, gp.src_w, gp.src_h, gp.src_layer, &vol_layer, src_cva);
                 if (src_vs >= 0) {
                     auto& sv = vol_pool_[src_vs];
                     sv.last_used_frame = gpu_submit_seq_ + 1ull;
@@ -2507,11 +2972,30 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                                    dr.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib,
                                                    gp.filter_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
                             }
+                            bool dst_rb_from_dr = false;
                             if (gp.kind == GpuCopyKind::Fermi2DBlit && gp.dst_linear != 0u && can_copy) {
                                 (void)enqueue_image_readback(sv.image, sv.layout, sv.FullRange(), sv.format,
                                                              vol_layer, is_3d, sx0, sy0,
                                                              static_cast<uint32_t>(sw), static_cast<uint32_t>(sh),
-                                                             gp.dst_va, gp.dst_pitch, dx0, dy0,
+                                                             gp.dst_va, gp.SignedDstPitch(), dx0, dy0,
+                                                             /*already_transfer_src=*/true);
+                            } else if (gp.kind == GpuCopyKind::Fermi2DBlit && gp.dst_linear != 0u && !can_copy &&
+                                       ctx_->CmdBlitImage != nullptr) {
+                                VkImageMemoryBarrier to_src{};
+                                to_src.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                                to_src.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                                to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                                to_src.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                                to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                                to_src.image = dr.image;
+                                to_src.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                                ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_src);
+                                dst_rb_from_dr = true;
+                                (void)enqueue_image_readback(dr.image, dr.layout, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                                                             dr.vk_fmt, 0u, false, dx0, dy0,
+                                                             static_cast<uint32_t>(dw), static_cast<uint32_t>(dh),
+                                                             gp.dst_va, gp.SignedDstPitch(), dx0, dy0,
                                                              /*already_transfer_src=*/true);
                             }
                             VkImageMemoryBarrier post[2]{};
@@ -2523,10 +3007,14 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                             post[0].image = sv.image;
                             post[0].subresourceRange = sv.FullRange();
                             post[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                            post[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                            post[1].srcAccessMask = dst_rb_from_dr
+                                                        ? (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT)
+                                                        : VK_ACCESS_TRANSFER_WRITE_BIT;
                             post[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
                                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-                            post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                            post[1].oldLayout = dst_rb_from_dr
+                                                    ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                                                    : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                             post[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                             post[1].image = dr.image;
                             post[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -2555,7 +3043,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                             if (enqueue_image_readback(sv.image, sv.layout, sv.FullRange(), sv.format,
                                                        vol_layer, is_3d, sx0, sy0,
                                                        static_cast<uint32_t>(sw), static_cast<uint32_t>(sh),
-                                                       gp.dst_va, gp.dst_pitch, dx0, dy0,
+                                                       gp.dst_va, gp.SignedDstPitch(), dx0, dy0,
                                                        /*already_transfer_src=*/false)) {
                                 ++gpu_copies_exec_frame;
                                 continue;
@@ -2570,6 +3058,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 uint32_t scap = 0, dcap = 0;
                 const bool src_gpu = find_copy_ssbo(gp.src_va, gp.copy_bytes, &soff, &scap);
                 if (src_gpu) {
+                    FlushDeferredPrevDrain();
                     int32_t dst_sei = -1;
                     bool dst_gpu = find_copy_ssbo(gp.dst_va, gp.copy_bytes, &doff, &dcap, &dst_sei);
                     bool dst_newly_zeroed = false;
@@ -2663,15 +3152,20 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                             auto& se = ssbo_entries_[static_cast<size_t>(dst_sei)];
                             if (se.gpu_written && se.host_va[0] != 0 && se.size >= 4u &&
                                 gp.dst_va >= se.guest_va && gp.dst_va + gp.copy_bytes <= se.guest_va + se.size) {
+                                // Force unconditional DMA readback when freshly allocated, promoted,
+                                // dormant, not PreSync'd this frame, or on newly shadowed large-SSBO pages
+                                // (preserving GPU 128-bit block-hash skip fast path for clean active targets).
                                 const bool dst_force_all = dst_newly_zeroed || dst_was_promoted ||
-                                                           (se.last_used_frame + 16u < cf);
+                                                           (se.last_used_frame + 16u < cf) ||
+                                                           (se.last_presync_frame != cf);
+                                se.last_dma_copy_rb_frame = cf;
                                 se.last_used_frame = cf;
                                 const uint64_t rel_off = gp.dst_va - se.guest_va;
                                 const uint32_t w0 = static_cast<uint32_t>(rel_off / 4ull);
                                 const uint32_t w1 = static_cast<uint32_t>((rel_off + gp.copy_bytes) / 4ull);
                                 if (se.UsesLargeShadow()) {
                                     se.EnsureLargeShadowRange(rel_off, gp.copy_bytes,
-                                                              ssbo_pool_.MappedBase() + se.host_off[0]);
+                                                              ssbo_pool_.MappedBase() + se.host_off[0], cf);
                                     if (se.large_shadow && w1 > w0) {
                                         const uint32_t p0 = w0 >> kSsboHashBlockShift;
                                         const uint32_t p1 = (w1 - 1u) >> kSsboHashBlockShift;
@@ -2681,9 +3175,10 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                             const uint32_t pb = p << kSsboHashBlockShift;
                                             const uint32_t lw0 = (w0 > pb) ? (w0 - pb) : 0u;
                                             const uint32_t lw1 = std::min<uint32_t>(pg->word_count, w1 - pb);
-                                            bool dirty_pg = dst_force_all;
+                                            const bool pg_force_all = dst_force_all || (pg->created_frame == cf);
+                                            bool dirty_pg = pg_force_all;
                                             for (uint32_t lw = lw0; lw < lw1; ++lw) {
-                                                if (dst_force_all ||
+                                                if (pg_force_all ||
                                                     (pg->shadow_flags[lw] &
                                                      (kSsboWordCpuWrote | kSsboWordCpuZeroReset)) != 0u) {
                                                     pg->shadow_flags[lw] = static_cast<uint8_t>(
@@ -2994,6 +3489,54 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
     uint32_t cs_bars_emitted = 0u;
     uint32_t cs_bars_total = 0u;
     uint32_t cs_bars_tracked = 0u;
+    auto emit_mid_cpu_rb = [&]() {
+        if (!want_mid_cpu_rb || mid_cpu_rb_emitted) return;
+        if (mid_cpu_rb_cut_cs != UINT32_MAX) {
+            slot_mid_rb_max_cs_[cur_slot_] = mid_cpu_rb_cut_cs;
+        } else if (next_compute_idx > 0u) {
+            slot_mid_rb_max_cs_[cur_slot_] = static_cast<uint32_t>(next_compute_idx - 1u);
+        } else {
+            slot_mid_rb_max_cs_[cur_slot_] = UINT32_MAX;
+        }
+        VkPipelineStageFlags ev_stage =
+            (mid_cpu_rb_cut_pass != UINT32_MAX) ? VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT
+                                                : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        if (HasCpuVisibleSsboReadbacks(cur_slot_)) {
+            ev_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        }
+        bool occ_barrier_emitted = false;
+        if (mid_rb_include_occ && total_occ_qslots_ > 0u && !occ_copied_at_mid_rb) {
+            if (EmitOccQueryResultsCopy()) {
+                // RADV resolves occlusion queries via a compute shader; include COMPUTE_SHADER_BIT
+                // alongside TRANSFER_BIT so CmdSetEvent cannot fire before query results land.
+                ev_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+                occ_barrier_emitted = true;
+                occ_copied_at_mid_rb = true;
+            }
+        }
+        if (!occ_barrier_emitted &&
+            (mid_cpu_rb_cut_cs != UINT32_MAX || HasCpuVisibleSsboReadbacks(cur_slot_))) {
+            const VkMemoryBarrier rb_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                        VK_ACCESS_SHADER_WRITE_BIT,
+                                        VK_ACCESS_HOST_READ_BIT};
+            ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &rb_mb, 0, nullptr, 0, nullptr);
+        }
+#ifndef MARIACHII_PUBLIC_BUILD
+        if (sim_gpu_scale_pct > 100u) {
+            const uint8_t cut_kind = (mid_cpu_rb_cut_cs != UINT32_MAX) ? 1u : 2u;
+            const double cut_frac = (cut_kind == 1u) ? sim_ballast_cut_frac_cs_ : sim_ballast_cut_frac_pass_;
+            sim_pre_copies_emitted = RecordSimGpuBallastFraction(
+                primary_cb_, cur_slot_, sim_gpu_scale_pct, cut_frac,
+                /*is_pre_cut=*/true, &sim_total_copies_planned, cut_kind);
+            if (sim_pre_copies_emitted > 0u) {
+                ev_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+            }
+        }
+#endif
+        ctx_->CmdSetEvent(primary_cb_, cpu_rb_event_[cur_slot_], ev_stage);
+        mid_cpu_rb_emitted = true;
+    };
     auto emit_computes_before = [&](uint32_t pass_limit) {
         if (computes == nullptr || next_compute_idx >= computes->size()) return;
         bool desc_bound = false;
@@ -3056,16 +3599,26 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
         };
         while (next_compute_idx < computes->size() &&
                (*computes)[next_compute_idx].before_pass_index <= pass_limit) {
+            if (want_mid_cpu_rb && !mid_cpu_rb_emitted &&
+                static_cast<uint32_t>(next_compute_idx) > mid_cpu_rb_cut_cs) {
+                emit_mid_cpu_rb();
+            }
             const auto& c = (*computes)[next_compute_idx];
-            if (pend_any && gpu_copies != nullptr && next_gpu_copy_idx < gpu_copies->size() &&
-                ((*gpu_copies)[next_gpu_copy_idx].before_pass_index < c.before_pass_index ||
-                 ((*gpu_copies)[next_gpu_copy_idx].before_pass_index == c.before_pass_index &&
-                  (*gpu_copies)[next_gpu_copy_idx].before_compute_index <= static_cast<uint32_t>(next_compute_idx)))) {
+            if (pend_any &&
+                ((gpu_copies != nullptr && next_gpu_copy_idx < gpu_copies->size() &&
+                  ((*gpu_copies)[next_gpu_copy_idx].before_pass_index < c.before_pass_index ||
+                   ((*gpu_copies)[next_gpu_copy_idx].before_pass_index == c.before_pass_index &&
+                    (*gpu_copies)[next_gpu_copy_idx].before_compute_index <= static_cast<uint32_t>(next_compute_idx)))) ||
+                 (next_cb_splice_idx < pending_cb_splices_.size() &&
+                  (pending_cb_splices_[next_cb_splice_idx].before_pass_index < c.before_pass_index ||
+                   (pending_cb_splices_[next_cb_splice_idx].before_pass_index == c.before_pass_index &&
+                    pending_cb_splices_[next_cb_splice_idx].before_compute_index <= static_cast<uint32_t>(next_compute_idx)))))) {
                 emit_cs_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
             }
             emit_gpu_copies_before(c.before_pass_index, static_cast<uint32_t>(next_compute_idx));
+            emit_cb_splices_before(c.before_pass_index, static_cast<uint32_t>(next_compute_idx));
             FlushPendingBcCopies(primary_cb_, c.before_pass_index);
             const size_t ci = next_compute_idx++;
             if (c.hmma_chain_skip) continue;
@@ -3219,12 +3772,82 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     }
                 }
             }
+            VkImageMemoryBarrier cs_img_bars[32]{};
+            uint32_t cs_img_bar_cnt = 0u;
+            VkPipelineStageFlags cs_img_src_stages = 0u;
+            auto flush_cs_img_bars = [&]() {
+                if (cs_img_bar_cnt == 0u) return;
+                ctx_->CmdPipelineBarrier(primary_cb_,
+                                         cs_img_src_stages ? cs_img_src_stages : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                         0, nullptr, 0, nullptr, cs_img_bar_cnt, cs_img_bars);
+                cs_img_bar_cnt = 0u;
+                cs_img_src_stages = 0u;
+            };
+            auto push_cs_img_bar = [&](VkImage img, VkImageLayout old_l, VkImageLayout new_l,
+                                       const VkImageSubresourceRange& rng) {
+                VkPipelineStageFlags src_st = 0u;
+                VkAccessFlags src_acc = 0u;
+                switch (old_l) {
+                case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+                    src_st = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    src_acc = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                    break;
+                case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+                    src_st = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+                    src_acc = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                    break;
+                case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+                    src_st = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                    src_acc = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    break;
+                case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+                    src_st = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                    src_acc = 0u;
+                    break;
+                case VK_IMAGE_LAYOUT_GENERAL:
+                    src_st = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    src_acc = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                    break;
+                case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+                    src_st = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                    src_acc = 0u;
+                    break;
+                case VK_IMAGE_LAYOUT_UNDEFINED:
+                    src_st = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+                    src_acc = 0u;
+                    break;
+                default:
+                    src_st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                    src_acc = VK_ACCESS_MEMORY_WRITE_BIT;
+                    break;
+                }
+                VkImageMemoryBarrier& bar = cs_img_bars[cs_img_bar_cnt++];
+                bar = {};
+                bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                bar.srcAccessMask = src_acc;
+                bar.dstAccessMask = (new_l == VK_IMAGE_LAYOUT_GENERAL)
+                                        ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
+                                        : VK_ACCESS_SHADER_READ_BIT;
+                bar.oldLayout = old_l;
+                bar.newLayout = new_l;
+                bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bar.image = img;
+                bar.subresourceRange = rng;
+                cs_img_src_stages |= src_st;
+                if (cs_img_bar_cnt == 32u) flush_cs_img_bars();
+            };
             auto transition_cs_slots = [&](bool b_is_storage, int16_t vs, int16_t rs) {
                 const bool vs_is_storage = b_is_storage ||
                                            (vs >= 0 && static_cast<uint32_t>(vs) < 384u &&
                                             ((cs_storage_vol_mask[vs >> 6] >> (vs & 63)) & 1ull) != 0ull);
                 const VkImageLayout want_v = vs_is_storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                if (vs >= 0 && static_cast<uint32_t>(vs) < vol_pool_active_ && vol_pool_[vs].layout != want_v) {
+                if (vs >= 0 && static_cast<uint32_t>(vs) < vol_pool_active_ &&
+                    vol_pool_[vs].image != VK_NULL_HANDLE && vol_pool_[vs].layout != want_v) {
                     const VkImageSubresourceRange vrng = vol_pool_[vs].FullRange();
                     if (vol_pool_[vs].layout == VK_IMAGE_LAYOUT_UNDEFINED && ctx_->CmdClearColorImage != nullptr) {
                         VkImageMemoryBarrier to_clr{};
@@ -3232,32 +3855,18 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                         to_clr.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                         to_clr.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
                         to_clr.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                        to_clr.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        to_clr.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                         to_clr.image = vol_pool_[vs].image;
                         to_clr.subresourceRange = vrng;
                         ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_clr);
                         VkClearColorValue cv{};
-                        if (!tegra::IsIntegerVkFormat(vol_pool_[vs].format)) {
-                            cv.float32[0] = 0.0f; cv.float32[1] = 0.0f; cv.float32[2] = 0.0f; cv.float32[3] = 1.0f;
-                        }
                         ctx_->CmdClearColorImage(primary_cb_, vol_pool_[vs].image,
                                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &vrng);
                         vol_pool_[vs].layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                     }
-                    VkImageMemoryBarrier bar{};
-                    bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                    bar.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-                    bar.dstAccessMask = (want_v == VK_IMAGE_LAYOUT_GENERAL)
-                                            ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
-                                            : VK_ACCESS_SHADER_READ_BIT;
-                    bar.oldLayout = vol_pool_[vs].layout;
-                    bar.newLayout = want_v;
-                    bar.image = vol_pool_[vs].image;
-                    bar.subresourceRange = vrng;
-                    ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                                             0, nullptr, 0, nullptr, 1, &bar);
+                    push_cs_img_bar(vol_pool_[vs].image, vol_pool_[vs].layout, want_v, vrng);
                     vol_pool_[vs].layout = want_v;
                     if (want_v == VK_IMAGE_LAYOUT_GENERAL) mark_dirty_vol(static_cast<uint32_t>(vs));
                 }
@@ -3271,20 +3880,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     if (rt_pool_[rs].layout == VK_IMAGE_LAYOUT_UNDEFINED) {
                         initialize_rt(rt_pool_[rs], true);
                     }
-                    VkImageMemoryBarrier bar{};
-                    bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                    bar.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-                    bar.dstAccessMask = (want == VK_IMAGE_LAYOUT_GENERAL)
-                                            ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
-                                            : VK_ACCESS_SHADER_READ_BIT;
-                    bar.oldLayout = rt_pool_[rs].layout;
-                    bar.newLayout = want;
-                    bar.image = rt_pool_[rs].image;
-                    bar.subresourceRange = rrng;
-                    ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                                             0, nullptr, 0, nullptr, 1, &bar);
+                    push_cs_img_bar(rt_pool_[rs].image, rt_pool_[rs].layout, want, rrng);
                     rt_pool_[rs].layout = want;
                     if (want == VK_IMAGE_LAYOUT_GENERAL) {
                         rt_pool_[rs].used_this_frame = true;
@@ -3304,6 +3900,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     }
                 }
             }
+            flush_cs_img_bars();
 
             if (!desc_bound) {
                 VkDescriptorBufferBindingInfoEXT dbbi{};
@@ -3638,6 +4235,9 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 gpu_prof_spans.push_back({0u, static_cast<uint16_t>(ci), cs_q0, cs_q1, 1u, 0u, 0u,
                                           c.code_va, c.grid[0], c.grid[1], c.grid[2]});
             }
+            if (want_mid_cpu_rb && !mid_cpu_rb_emitted && static_cast<uint32_t>(ci) == mid_cpu_rb_cut_cs) {
+                emit_mid_cpu_rb();
+            }
 
             // Record exact read/write footprint for hazard-driven inter-dispatch barriers (single end-of-batch barrier below)
             pend_any = true;
@@ -3666,9 +4266,18 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     if (img_wr) {
                         add_img(pend_w_img, n_w_img, ir);
                         const int32_t cs_rts = c.bound_rt_slot[bi];
-                        if (cs_rts >= 0 && static_cast<uint32_t>(cs_rts) < rt_pool_active_ &&
-                            rt_pool_[cs_rts].linear_pitch > 0u) {
-                            rt_pool_[cs_rts].linear_dirty = true;
+                        if (cs_rts >= 0 && static_cast<uint32_t>(cs_rts) < rt_pool_active_) {
+                            auto& cs_rt = rt_pool_[cs_rts];
+                            if (cs_rt.linear_pitch > 0u) {
+                                cs_rt.linear_dirty = true;
+                            } else if (!present_wsi && cs_rt.rt_va >= 0x100000ull) {
+                                const uint32_t cbpp = VkFormatTexelBpp(cs_rt.vk_fmt);
+                                const uint32_t cbh = cs_rt.bl_bh_gobs > 0u ? cs_rt.bl_bh_gobs : 1u;
+                                const size_t cbl = (cbpp > 0u) ? BlockLinearSize(cs_rt.width, cs_rt.height, cbpp, cbh) : 0u;
+                                if (cbl > 0u && cbl <= 256u * 1024u) {
+                                    cs_rt.bl_dirty = true;
+                                }
+                            }
                         }
                     } else {
                         add_img(pend_r_img, n_r_img, ir);
@@ -3682,9 +4291,18 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                 if (img_wr) {
                                     add_img(pend_w_img, n_w_img, eir);
                                     const int32_t ecs_rts = elems[e].rt_slot;
-                                    if (ecs_rts >= 0 && static_cast<uint32_t>(ecs_rts) < rt_pool_active_ &&
-                                        rt_pool_[ecs_rts].linear_pitch > 0u) {
-                                        rt_pool_[ecs_rts].linear_dirty = true;
+                                    if (ecs_rts >= 0 && static_cast<uint32_t>(ecs_rts) < rt_pool_active_) {
+                                        auto& ecs_rt = rt_pool_[ecs_rts];
+                                        if (ecs_rt.linear_pitch > 0u) {
+                                            ecs_rt.linear_dirty = true;
+                                        } else if (!present_wsi && ecs_rt.rt_va >= 0x100000ull) {
+                                            const uint32_t cbpp = VkFormatTexelBpp(ecs_rt.vk_fmt);
+                                            const uint32_t cbh = ecs_rt.bl_bh_gobs > 0u ? ecs_rt.bl_bh_gobs : 1u;
+                                            const size_t cbl = (cbpp > 0u) ? BlockLinearSize(ecs_rt.width, ecs_rt.height, cbpp, cbh) : 0u;
+                                            if (cbl > 0u && cbl <= 256u * 1024u) {
+                                                ecs_rt.bl_dirty = true;
+                                            }
+                                        }
                                     }
                                 } else {
                                     add_img(pend_r_img, n_r_img, eir);
@@ -3744,6 +4362,10 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 }
             }
         }
+        if (want_mid_cpu_rb && !mid_cpu_rb_emitted &&
+            static_cast<uint32_t>(next_compute_idx) > mid_cpu_rb_cut_cs) {
+            emit_mid_cpu_rb();
+        }
         if (pend_any) {
             emit_cs_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                                 VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
@@ -3778,6 +4400,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
     for (uint32_t p = 0; p < num_passes; ++p) {
         emit_computes_before(p);
         emit_gpu_copies_before(p, UINT32_MAX);
+        emit_cb_splices_before(p, UINT32_MAX);
         FlushPendingBcCopies(primary_cb_, p);
         if (next_ptr_fill_idx < ptr_list_fills_.size() && ctx_->CmdCopyBuffer != nullptr &&
             ptr_list_fills_[next_ptr_fill_idx].pass_index <= p) {
@@ -3868,9 +4491,6 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_clr);
                     VkClearColorValue cv{};
-                    if (!tegra::IsIntegerVkFormat(vl.format)) {
-                        cv.float32[0] = 0.0f; cv.float32[1] = 0.0f; cv.float32[2] = 0.0f; cv.float32[3] = 1.0f;
-                    }
                     ctx_->CmdClearColorImage(primary_cb_, vl.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &vrng);
                     VkImageMemoryBarrier to_ro{};
                     to_ro.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -3890,77 +4510,116 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 if (vol_pool_[vs].layout == VK_IMAGE_LAYOUT_GENERAL ||
                     vol_pool_[vs].layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
                     auto& vl = vol_pool_[vs];
-                    // Fill any unwritten cubemap tail mips (e.g. 128x128 mip 7 = 1x1 when IBL convolution stops at 2x2)
-                    // so high-roughness diffuse IBL samples never read uninitialized black zeros!
-                    if (vl.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
-                        (vl.tex_type == 3u || vl.tex_type == 8u) && vl.mip_levels > 1u &&
-                        vl.mip_written_mask != 0u && ctx_->CmdBlitImage != nullptr) {
+                    const VkImageLayout orig_lay = vl.layout;
+                    const VkAccessFlags orig_src_acc = (orig_lay == VK_IMAGE_LAYOUT_GENERAL)
+                                                           ? VK_ACCESS_SHADER_WRITE_BIT
+                                                           : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                    const VkPipelineStageFlags orig_stage = (orig_lay == VK_IMAGE_LAYOUT_GENERAL)
+                                                                ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                                                : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    // Fill any unwritten cubemap tail mips per face (e.g. mip 2..7 when convolution or multi-frame
+                    // updates only write upper mips on some faces) so high-roughness IBL samples never read cleared zeros
+                    // and already-written faces are never clobbered.
+                    if ((vl.tex_type == 3u || vl.tex_type == 8u) && vl.mip_levels > 1u &&
+                        vl.AnyEverMipWritten() && ctx_->CmdBlitImage != nullptr) {
+                        const VkFilter blit_filter = tegra::IsIntegerVkFormat(vl.format)
+                                                         ? VK_FILTER_NEAREST
+                                                         : VK_FILTER_LINEAR;
+                        const uint32_t nl = (vl.array_layers < VolSlot::kMaxVolLayerMasks)
+                                                ? vl.array_layers
+                                                : VolSlot::kMaxVolLayerMasks;
                         for (uint32_t m = 1u; m < vl.mip_levels && m < 8u; ++m) {
-                            if ((vl.mip_written_mask & (1u << m)) == 0u &&
-                                (vl.mip_written_mask & (1u << (m - 1u))) != 0u) {
-                                const int32_t sw = static_cast<int32_t>((vl.width >> (m - 1u)) > 0u ? (vl.width >> (m - 1u)) : 1u);
-                                const int32_t sh = static_cast<int32_t>((vl.height >> (m - 1u)) > 0u ? (vl.height >> (m - 1u)) : 1u);
-                                const int32_t dw = static_cast<int32_t>((vl.width >> m) > 0u ? (vl.width >> m) : 1u);
-                                const int32_t dh = static_cast<int32_t>((vl.height >> m) > 0u ? (vl.height >> m) : 1u);
+                            const int32_t sw = static_cast<int32_t>((vl.width >> (m - 1u)) > 0u ? (vl.width >> (m - 1u)) : 1u);
+                            const int32_t sh = static_cast<int32_t>((vl.height >> (m - 1u)) > 0u ? (vl.height >> (m - 1u)) : 1u);
+                            const int32_t dw = static_cast<int32_t>((vl.width >> m) > 0u ? (vl.width >> m) : 1u);
+                            const int32_t dh = static_cast<int32_t>((vl.height >> m) > 0u ? (vl.height >> m) : 1u);
+                            uint32_t l = 0u;
+                            while (l < nl) {
+                                if (vl.IsEverLayerMipWritten(l, m) || !vl.IsEverLayerMipWritten(l, m - 1u)) {
+                                    ++l;
+                                    continue;
+                                }
+                                uint32_t l_end = l + 1u;
+                                while (l_end < nl &&
+                                       !vl.IsEverLayerMipWritten(l_end, m) &&
+                                       vl.IsEverLayerMipWritten(l_end, m - 1u)) {
+                                    ++l_end;
+                                }
+                                const uint32_t l_cnt = l_end - l;
                                 VkImageMemoryBarrier pre[2]{};
                                 pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                                pre[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                                pre[0].srcAccessMask = orig_src_acc;
                                 pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-                                pre[0].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                                pre[0].oldLayout = orig_lay;
                                 pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                                pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                                 pre[0].image = vl.image;
-                                pre[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1u, 1u, 0, vl.array_layers};
+                                pre[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1u, 1u, l, l_cnt};
                                 pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                                pre[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                                pre[1].srcAccessMask = orig_src_acc;
                                 pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                                pre[1].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                                pre[1].oldLayout = orig_lay;
                                 pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                                pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                                 pre[1].image = vl.image;
-                                pre[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m, 1u, 0, vl.array_layers};
-                                ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                pre[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m, 1u, l, l_cnt};
+                                ctx_->CmdPipelineBarrier(primary_cb_, orig_stage,
                                                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, pre);
                                 VkImageBlit ib{};
-                                ib.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1u, 0, vl.array_layers};
+                                ib.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1u, l, l_cnt};
                                 ib.srcOffsets[1] = {sw, sh, 1};
-                                ib.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, vl.array_layers};
+                                ib.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, l, l_cnt};
                                 ib.dstOffsets[1] = {dw, dh, 1};
                                 ctx_->CmdBlitImage(primary_cb_, vl.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                                   vl.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib, VK_FILTER_LINEAR);
+                                                   vl.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib, blit_filter);
+#ifndef MARIACHII_PUBLIC_BUILD
+                                if ((vl.tex_type == 3u || vl.tex_type == 8u) && vl.width == 256u && m >= 2u) {
+                                    static uint32_t s_cube_ablit_log = 0u;
+                                    if (s_cube_ablit_log < 64u) {
+                                        ++s_cube_ablit_log;
+                                        platform::Log("cube_wr: [AUTO_BLIT] slot=%u va=0x%llx tt=%u w=%u l=%u..%u m=%u",
+                                                      vs, static_cast<unsigned long long>(vl.gpu_va), vl.tex_type,
+                                                      vl.width, l, l + l_cnt, m);
+                                    }
+                                }
+#endif
                                 VkImageMemoryBarrier post[2]{};
                                 post[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
                                 post[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-                                post[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                                post[0].dstAccessMask = orig_src_acc;
                                 post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-                                post[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                                post[0].newLayout = orig_lay;
+                                post[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                post[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                                 post[0].image = vl.image;
-                                post[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1u, 1u, 0, vl.array_layers};
+                                post[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1u, 1u, l, l_cnt};
                                 post[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
                                 post[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                                post[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                                post[1].dstAccessMask = orig_src_acc;
                                 post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                                post[1].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                                post[1].newLayout = orig_lay;
+                                post[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                post[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                                 post[1].image = vl.image;
-                                post[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m, 1u, 0, vl.array_layers};
+                                post[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m, 1u, l, l_cnt};
                                 ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 2, post);
-                                vl.mip_written_mask |= static_cast<uint8_t>(1u << m);
+                                                         orig_stage, 0, 0, nullptr, 0, nullptr, 2, post);
+                                vl.MarkLayerRangeMipWritten(l, l_cnt, m);
+                                l = l_end;
                             }
                         }
                     }
                     VkImageMemoryBarrier to_samp{};
                     to_samp.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                    to_samp.srcAccessMask = (vl.layout == VK_IMAGE_LAYOUT_GENERAL)
-                                                ? VK_ACCESS_SHADER_WRITE_BIT
-                                                : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                    to_samp.srcAccessMask = orig_src_acc;
                     to_samp.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                    to_samp.oldLayout = vl.layout;
+                    to_samp.oldLayout = orig_lay;
                     to_samp.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                     to_samp.image = vl.image;
                     to_samp.subresourceRange = vl.FullRange();
-                    ctx_->CmdPipelineBarrier(primary_cb_,
-                                             (vl.layout == VK_IMAGE_LAYOUT_GENERAL)
-                                                 ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                                                 : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    ctx_->CmdPipelineBarrier(primary_cb_, orig_stage,
                                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                                                  VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -4040,14 +4699,27 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_clr);
                 VkClearColorValue cv{};
-                if (!tegra::IsIntegerVkFormat(vl.format)) {
-                    cv.float32[0] = 0.0f; cv.float32[1] = 0.0f; cv.float32[2] = 0.0f; cv.float32[3] = 1.0f;
-                }
                 ctx_->CmdClearColorImage(primary_cb_, vl.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &vrng);
                 vl.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             }
         };
-        if ((pass.self_sample_rt || pass.self_sample_rt_mask != 0u) && ctx_->CmdCopyImage != nullptr) {
+        const uint32_t self_split_draw =
+            (p < pass_first_self_sample_draw_.size()) ? pass_first_self_sample_draw_[p] : UINT32_MAX;
+        bool has_self_split_boundary = false;
+        if (self_split_draw > pass.first_draw && self_split_draw < pass.first_draw + pass.draw_count &&
+            pass_chunk_len_[p] >= 2u) {
+            const uint32_t c0_chk = pass_chunk_first_[p];
+            for (uint32_t ci = c0_chk + 1u; ci < c0_chk + pass_chunk_len_[p]; ++ci) {
+                if (pass_chunks_[ci].first_draw == self_split_draw) {
+                    has_self_split_boundary = true;
+                    break;
+                }
+            }
+        }
+        const bool mid_pass_self_rt =
+            has_self_split_boundary &&
+            (pass.self_sample_rt || pass.self_sample_rt_mask != 0u) && ctx_->CmdCopyImage != nullptr;
+        auto copy_self_sample_rts = [&](bool mid_pass) {
             const uint8_t eff_mask = static_cast<uint8_t>(pass.self_sample_rt_mask | (pass.self_sample_rt ? 1u : 0u));
             for (uint32_t rti = 0u; rti < att_cnt && rti < 8u; ++rti) {
                 if ((eff_mask & (1u << rti)) == 0u) continue;
@@ -4062,8 +4734,6 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                              ? raw_sc
                                              : (kMaxRtSlots - 2u);
                 if (rt_pool_[scratch].image == VK_NULL_HANDLE) continue;
-                // The active attachment can live in the mip/array pool, in
-                // which case there is intentionally no ordinary RT slot.
                 auto& dst = rt_pool_[scratch];
                 auto* vol = vs >= 0 ? &vol_pool_[vs] : nullptr;
                 if (vol) initialize_volume(*vol);
@@ -4078,7 +4748,10 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 VkImageMemoryBarrier cb_in[2]{};
                 cb_in[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
                 cb_in[0].srcAccessMask = layout == VK_IMAGE_LAYOUT_UNDEFINED
-                    ? VkAccessFlags{0} : VkAccessFlags{VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT};
+                    ? VkAccessFlags{0}
+                    : (mid_pass
+                           ? VkAccessFlags{VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT}
+                           : VkAccessFlags{VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT});
                 cb_in[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
                 cb_in[0].oldLayout = layout;
                 cb_in[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -4092,7 +4765,13 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 cb_in[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                 cb_in[1].image = dst.image;
                 cb_in[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                ctx_->CmdPipelineBarrier(primary_cb_,
+                                         mid_pass ? (VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                                     VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                                     VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+                                                  : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, cb_in);
                 ctx_->CmdCopyImage(primary_cb_, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
@@ -4112,13 +4791,21 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 cb_out[1].image = dst.image;
                 cb_out[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                         VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         mid_pass ? (VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                                     VK_PIPELINE_STAGE_VERTEX_SHADER_BIT)
+                                                  : (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
+                                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
                                          0, 0, nullptr, 0, nullptr, 2, cb_out);
                 layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 if (vol) mark_dirty_vol(static_cast<uint32_t>(vs));
                 else mark_dirty_rt(static_cast<uint32_t>(src_s));
                 dst.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             }
+        };
+        if (!mid_pass_self_rt && (pass.self_sample_rt || pass.self_sample_rt_mask != 0u) &&
+            ctx_->CmdCopyImage != nullptr) {
+            copy_self_sample_rts(false);
         }
         VkRenderingAttachmentInfo atts[8]{};
         uint32_t mip_feedback_mask = 0;
@@ -4169,6 +4856,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 const uint32_t mip = vol_mips[r];
                 const uint16_t lbit = static_cast<uint16_t>(1u << (lyr & 15u));
                 const bool want_clr = (r == 0) ? pass.clear_on_load : ((pass.rt_clear_mask & (1u << r)) != 0);
+                uint32_t written_layers = 1u;
                 atts[r].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
                 if (scratch) {
                     atts[r].imageView = rt_pool_[kMaxRtSlots + scratch - 1].view;
@@ -4185,6 +4873,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     const uint32_t total_layers = (vl.tex_type == 2u) ? vl.depth : vl.array_layers;
                     const uint32_t want_layers = (pass.rt_depth >= 2u && pass.rt_depth <= total_layers)
                                                      ? pass.rt_depth : total_layers;
+                    written_layers = want_layers;
                     if (want_layers > ri_layer_count) ri_layer_count = want_layers;
                 } else {
                     if ((vl.tex_type == 8u || vl.tex_type == 3u || vl.tex_type == 5u) && lyr < 24u && mip < 8u &&
@@ -4207,7 +4896,24 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                             ((pass.rt_clear_mask & (1u << r)) != 0u) ? pass.rt_clear_colors[r] : pass.clear_color,
                             sizeof(pass.clear_color));
                 vl.layer_used_mask |= lbit;
-                if (mip < 8u) vl.mip_written_mask |= static_cast<uint8_t>(1u << mip);
+                if (mip < 8u && mip < vl.mip_levels) {
+#ifndef MARIACHII_PUBLIC_BUILD
+                    if ((vl.tex_type == 3u || vl.tex_type == 8u) && vl.width == 256u && mip >= 2u) {
+                        static uint32_t s_cube_rp_log = 0u;
+                        if (s_cube_rp_log < 64u) {
+                            ++s_cube_rp_log;
+                            platform::Log("cube_wr: [BEGIN_RP] slot=%d va=0x%llx tt=%u w=%u lyr=%u cnt=%u mip=%u layered=%u pass=%u",
+                                          vs, static_cast<unsigned long long>(vl.gpu_va), vl.tex_type,
+                                          vl.width, lyr, written_layers, mip, vol_is_layered[r] ? 1u : 0u, pass.pass_index);
+                        }
+                    }
+#endif
+                    if (vol_is_layered[r]) {
+                        vl.MarkLayerRangeMipWritten(lyr, written_layers, mip);
+                    } else {
+                        vl.MarkLayerMipWritten(lyr, mip);
+                    }
+                }
                 const uint32_t mw = (vl.width >> mip) > 0u ? (vl.width >> mip) : 1u;
                 const uint32_t mh = (vl.height >> mip) > 0u ? (vl.height >> mip) : 1u;
                 if (mw < max_w) max_w = mw;
@@ -4482,7 +5188,9 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                          0, 0, nullptr, 0, nullptr, 1, &dbar);
             }
         }
-        if (pass.self_sample_depth && dslot >= 0 && ctx_->CmdCopyImage != nullptr) {
+        const bool mid_pass_self_depth =
+            has_self_split_boundary && pass.self_sample_depth && dslot >= 0 && ctx_->CmdCopyImage != nullptr;
+        auto copy_self_sample_depth = [&](bool mid_pass) {
             constexpr uint32_t kScratchDepthSlot = kMaxDepthSlots - 1u;
             if (depth_pool_[kScratchDepthSlot].image != VK_NULL_HANDLE &&
                 depth_pool_[kScratchDepthSlot].vk_fmt == depth_pool_[dslot].vk_fmt) {
@@ -4490,6 +5198,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                                     ? VK_IMAGE_ASPECT_DEPTH_BIT
                                                     : (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
                 const uint32_t src_lyr = (pass.zeta_layer < depth_pool_[dslot].layers) ? pass.zeta_layer : 0u;
+                const VkImageLayout target_dl = mid_pass ? depth_pool_[dslot].layout : want_dlayout;
                 VkImageMemoryBarrier db_in[2]{};
                 db_in[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
                 db_in[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
@@ -4506,7 +5215,12 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 db_in[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                 db_in[1].image = depth_pool_[kScratchDepthSlot].image;
                 db_in[1].subresourceRange = {dasp, 0, 1, 0, 1};
-                ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                ctx_->CmdPipelineBarrier(primary_cb_,
+                                         mid_pass ? (VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                                     VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+                                                  : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, db_in);
                 VkImageCopy dic{};
                 dic.srcSubresource = {dasp, 0, src_lyr, 1};
@@ -4523,7 +5237,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 db_out[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
                 db_out[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
                 db_out[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-                db_out[0].newLayout = want_dlayout;
+                db_out[0].newLayout = target_dl;
                 db_out[0].image = depth_pool_[dslot].image;
                 db_out[0].subresourceRange = {dasp, 0, depth_pool_[dslot].mip_levels, 0, depth_pool_[dslot].layers};
                 db_out[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -4536,12 +5250,15 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                          VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                          0, 0, nullptr, 0, nullptr, 2, db_out);
-                depth_pool_[dslot].layout = want_dlayout;
-                if (want_dlayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+                depth_pool_[dslot].layout = target_dl;
+                if (target_dl == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
                     mark_dirty_depth(static_cast<uint32_t>(dslot));
                 }
                 depth_pool_[kScratchDepthSlot].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             }
+        };
+        if (!mid_pass_self_depth && pass.self_sample_depth && dslot >= 0 && ctx_->CmdCopyImage != nullptr) {
+            copy_self_sample_depth(false);
         }
         const bool is_persistent_darray =
             (dslot >= 0 && (depth_pool_[dslot].layers > 8u || depth_pool_[dslot].mip_levels > 1u ||
@@ -4704,7 +5421,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 for (size_t bi = 0; bi < cp->bindings.size(); ++bi) {
                     const auto& b = cp->bindings[bi];
                     uint8_t* dst = set_ptr + cp->binding_offsets[bi];
-                    const uint32_t st_idx = (b.stage_mask & 8u) ? 2u : ((b.stage_mask & 2u) ? 1u : 0u);
+                    const uint32_t st_idx = shader::StageMaskToCbufStage(b.stage_mask);
                     if (b.type == 0u) {
                         uint64_t uva = safe_va_m;
                         uint32_t usz = 256u;
@@ -5178,7 +5895,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                   dr0->vb_valid_mask, st0->vb_stride[0], st0->vb_stride[1]);
                     for (size_t bi = 0; bi < cp0->bindings.size() && bi < 12u; ++bi) {
                         if (cp0->bindings[bi].type == 0u && (p == 35u || p == 36u || p == 37u || p == 53u)) {
-                            const uint32_t st_i = (cp0->bindings[bi].stage_mask & 8u) ? 2u : ((cp0->bindings[bi].stage_mask & 2u) ? 1u : 0u);
+                            const uint32_t st_i = shader::StageMaskToCbufStage(cp0->bindings[bi].stage_mask);
                             const uint32_t cb_i = cp0->bindings[bi].cbuf_index;
                             const uint64_t uva = (cb_i < 18u) ? dr0->CbufGpuVa(st_i, cb_i) : 0ull;
                             if (uva >= ubo_ring_.GpuBase() && uva + 32u <= ubo_ring_.GpuBase() + ubo_ring_.Capacity()) {
@@ -5380,6 +6097,23 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                         FrameSpinOrBackoff(chunk_spins, 16384u);
                     } while (pass_chunk_ready_[ci].load(std::memory_order_acquire) == 0u);
                 }
+                const bool need_mid_self_copy =
+                    (mid_pass_self_rt || mid_pass_self_depth) && ci > c0 &&
+                    pass_chunks_[ci].first_draw == self_split_draw;
+                if (need_mid_self_copy) {
+                    flush_valid_cbs();
+                    ctx_->CmdEndRendering(primary_cb_);
+                    if (mid_pass_self_rt) copy_self_sample_rts(true);
+                    if (mid_pass_self_depth) copy_self_sample_depth(true);
+                    for (uint32_t ai = 0u; ai < att_cnt; ++ai) atts[ai].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                    datt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                    satt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                    if (dslot >= 0) {
+                        datt.imageLayout = depth_pool_[dslot].layout;
+                        satt.imageLayout = depth_pool_[dslot].layout;
+                    }
+                    ctx_->CmdBeginRendering(primary_cb_, &ri);
+                }
                 const uint8_t chunk_ro = depth_ro_pass ? 1u : pass_chunks_[ci].depth_ro;
                 if (dslot >= 0 && chunk_ro != cur_chunk_ro) {
                     flush_valid_cbs();
@@ -5508,6 +6242,54 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 }
             }
         }
+        // Track compact/offscreen block-linear color RTs for direct CPU UMA readback (e.g. baked LUTs and probes
+        // read via nvnTextureReadTexels / mapped pool pointers after an offscreen sync flush or frame fence).
+        // Require pass.draw_count > 0 so clear-only scratch RTs (and aliased GPU-written SSBOs) are never clobbered.
+        if (!depth_only && pass.draw_count > 0u && pass.rt_depth <= 1u && !pass.rt_is_volume &&
+            pass.rt_base_layer == 0u) {
+            const uint32_t raw_bh = (pass.rt_tile_info & 0x08u)
+                                        ? (1u << std::min<uint32_t>(pass.rt_tile_info & 0x07u, 4u))
+                                        : 16u;
+            const bool is_mw_gob = ((pass.rt_tile_info & 0x10u) != 0u);
+            const uint64_t cur_f = gpu_submit_seq_ + 1ull;
+            auto overlaps_gw_ssbo = [&](uint64_t lo_va, uint64_t hi_va) -> bool {
+                if (lo_va < 0x100000ull || hi_va <= lo_va || gpu_written_ranges_.empty()) return false;
+                size_t lo = 0u, hi = gpu_written_ranges_.size();
+                while (lo < hi) {
+                    const size_t mid = (lo + hi) >> 1;
+                    if (gpu_written_ranges_[mid].prefix_max_end <= lo_va) lo = mid + 1u;
+                    else hi = mid;
+                }
+                for (size_t idx = lo; idx < gpu_written_ranges_.size(); ++idx) {
+                    const auto& r = gpu_written_ranges_[idx];
+                    if (r.gva >= hi_va) break;
+                    if (lo_va < r.end) return true;
+                }
+                return false;
+            };
+            for (uint32_t r = 0u; r < att_cnt && r < 8u; ++r) {
+                if (((pass.rt_linear_mask >> r) & 1u) != 0u || slots[r] < 0 || vol_slots[r] >= 0) continue;
+                auto& brt = rt_pool_[slots[r]];
+                if (brt.rt_va < 0x100000ull || brt.width == 0u || brt.height == 0u) continue;
+                const uint32_t bpp = VkFormatTexelBpp(brt.vk_fmt);
+                if (bpp == 0u) continue;
+                uint32_t eff_bh = raw_bh;
+                while (eff_bh > 1u && brt.height <= (eff_bh >> 1) * 8u) eff_bh >>= 1;
+                const uint64_t lin_bytes = static_cast<uint64_t>(brt.width) * brt.height * bpp;
+                const size_t bl_bytes = BlockLinearSize(brt.width, brt.height, bpp, eff_bh);
+                const bool eligible = !present_wsi
+                                          ? (bl_bytes > 0u && bl_bytes <= 256u * 1024u)
+                                          : (lin_bytes <= 16ull * 1024u && bl_bytes > 0u && bl_bytes <= 32u * 1024u &&
+                                             brt.last_sampled_frame != cur_f);
+                if (eligible &&
+                    !overlaps_gw_ssbo(brt.rt_va, brt.rt_va + bl_bytes) &&
+                    !overlaps_gw_ssbo(brt.rt_cpu_va, brt.rt_cpu_va + bl_bytes)) {
+                    brt.bl_dirty = true;
+                    brt.bl_bh_gobs = static_cast<uint8_t>(eff_bh);
+                    brt.bl_maxwell_gob = is_mw_gob;
+                }
+            }
+        }
         if (prof_rp) {
             ctx_->CmdWriteTimestamp(primary_cb_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_, rp_q1);
             uint64_t fs0 = (pass.draw_count > 0 && pass.first_draw < draws.size()) ? draws[pass.first_draw].fs_gpu_va : 0ull;
@@ -5554,15 +6336,22 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 gmb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
                                     VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
                                     VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+                const VkPipelineStageFlags tess_stages =
+                    ctx_->has_tessellation_shader
+                        ? (VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
+                           VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT)
+                        : 0u;
                 ctx_->CmdPipelineBarrier(
                     primary_cb_,
-                    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT |
+                    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | tess_stages |
+                        VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT |
                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                         (use_xfb_bar
                              ? static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT)
                              : 0u),
                     VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
-                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT |
+                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | tess_stages |
+                        VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT |
                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     0, 1, &gmb, 0, nullptr, 0, nullptr);
             }
@@ -5709,21 +6498,47 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 pass_probes.push_back({p, rt_pool_[slot].is_srgb ? 998u : 0u, pass.rt_va, pw, ph, poff, false});
             }
         }
+        if (want_mid_cpu_rb && !mid_cpu_rb_emitted && p == mid_cpu_rb_cut_pass) {
+            emit_mid_cpu_rb();
+        }
     }
     emit_computes_before(UINT32_MAX);
     emit_gpu_copies_before(UINT32_MAX, UINT32_MAX);
     FlushPendingBcCopies(primary_cb_, UINT32_MAX);
-    // Read back any pitch-linear RenderTargets or Compute StorageImages written this frame into guest RAM.
+    // Read back pitch-linear RTs/StorageImages and compact/offscreen block-linear RTs written this frame.
+    uint32_t bl_rb_budget = present_wsi ? (128u * 1024u) : (2u * 1024u * 1024u);
     for (uint32_t s = 1u; s < rt_pool_active_; ++s) {
         auto& lrt = rt_pool_[s];
-        if (!lrt.linear_dirty || lrt.linear_pitch == 0u || lrt.image == VK_NULL_HANDLE ||
-            lrt.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        if (lrt.linear_dirty) {
+            lrt.linear_dirty = false;
+            lrt.bl_dirty = false;
+            if (lrt.linear_pitch != 0u && lrt.image != VK_NULL_HANDLE &&
+                lrt.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                (void)enqueue_image_readback(lrt.image, lrt.layout, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                                             lrt.vk_fmt, 0u, false, 0, 0, lrt.width, lrt.height,
+                                             lrt.rt_va, static_cast<int32_t>(lrt.linear_pitch), 0, 0,
+                                             /*already_transfer_src=*/false, 0u, false, /*gpu_rb_mark_only=*/true);
+            }
             continue;
         }
-        (void)enqueue_image_readback(lrt.image, lrt.layout, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-                                     lrt.vk_fmt, 0u, false, 0, 0, lrt.width, lrt.height,
-                                     lrt.rt_va, lrt.linear_pitch, 0, 0, /*already_transfer_src=*/false);
-        lrt.linear_dirty = false;
+        if (lrt.bl_dirty) {
+            lrt.bl_dirty = false;
+            if (lrt.image == VK_NULL_HANDLE || lrt.layout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                lrt.rt_va < 0x100000ull || lrt.rt_va == present_rt_va_ || lrt.rt_va == swapchain_rt_va_) {
+                continue;
+            }
+            const uint32_t bpp = VkFormatTexelBpp(lrt.vk_fmt);
+            const uint32_t lin_bytes = lrt.width * lrt.height * bpp;
+            if (bpp == 0u || lin_bytes == 0u || lin_bytes > bl_rb_budget) continue;
+            const uint8_t eff_bh = (lrt.bl_bh_gobs > 0u) ? lrt.bl_bh_gobs : 1u;
+            if (enqueue_image_readback(lrt.image, lrt.layout, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                                       lrt.vk_fmt, 0u, false, 0, 0, lrt.width, lrt.height,
+                                       lrt.rt_va, static_cast<int32_t>(lrt.width * bpp), 0, 0,
+                                       /*already_transfer_src=*/false, eff_bh, lrt.bl_maxwell_gob,
+                                       /*gpu_rb_mark_only=*/true)) {
+                bl_rb_budget -= lin_bytes;
+            }
+        }
     }
     if (!pending_copy_readback_[cur_slot_].empty()) {
         VkMemoryBarrier rb_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
@@ -5895,53 +6710,8 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
     }
     join_trace.Finish();
 
-    if (total_occ_qslots_ > 0u && occ_query_pool_ != VK_NULL_HANDLE &&
-        ctx_->CmdCopyQueryPoolResults != nullptr && occ_readback_buf_.Handle() != VK_NULL_HANDLE) {
-        uint8_t qexec[kMaxOccQueries]{};
-        uint32_t exec_cnt = 0u;
-        for (uint32_t ci = 0u; ci < pass_chunk_count_; ++ci) {
-            if (chunk_submitted_[ci] == 0u || chunk_occ_cnt_[ci] == 0u) continue;
-            const uint32_t f0 = chunk_occ_first_[ci];
-            const uint32_t cnt = chunk_occ_cnt_[ci];
-            for (uint32_t k = 0u; k < cnt; ++k) {
-                const uint32_t qs = chunk_occ_spans_[f0 + k].qslot;
-                if (qs >= total_occ_qslots_) continue;
-                const uint8_t st = occ_qslot_state_[qs].load(std::memory_order_acquire);
-                if ((st & 1u) != 0u) {
-                    qexec[qs] = 1u;
-                    ++exec_cnt;
-                    // Mark valid for exact 0-pixel culling only when zero draws in the span were skipped.
-                    occ_qslot_valid_[cur_slot_][qs] = ((st & 2u) == 0u) ? 1u : 0u;
-                }
-            }
-        }
-        if (exec_cnt > 0u) {
-            VkMemoryBarrier omb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
-            ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
-                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &omb, 0, nullptr, 0, nullptr);
-            const VkDeviceSize slot_off = static_cast<VkDeviceSize>(cur_slot_) * kOccReadbackSlotBytes;
-            uint32_t qs = 0u;
-            while (qs < total_occ_qslots_) {
-                if (qexec[qs] == 0u) { ++qs; continue; }
-                uint32_t qe = qs + 1u;
-                while (qe < total_occ_qslots_ && qexec[qe] != 0u) ++qe;
-                ctx_->CmdCopyQueryPoolResults(
-                    primary_cb_, occ_query_pool_, qs, qe - qs,
-                    occ_readback_buf_.Handle(),
-                    slot_off + static_cast<VkDeviceSize>(qs) * 16u,
-                    16u, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-                qs = qe;
-            }
-            VkMemoryBarrier post_omb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                     VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                                     VK_ACCESS_HOST_READ_BIT};
-            ctx_->CmdPipelineBarrier(primary_cb_,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                     VK_PIPELINE_STAGE_HOST_BIT,
-                                     0, 1, &post_omb, 0, nullptr, 0, nullptr);
-        }
+    if (!occ_copied_at_mid_rb) {
+        (void)EmitOccQueryResultsCopy();
     }
 
     ssbo_hash_meta_[cur_slot_].clear();
@@ -6050,7 +6820,15 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
     }
 
 #ifndef MARIACHII_PUBLIC_BUILD
-    RecordSimGpuBallast(primary_cb_, cur_slot_, sim_gpu_scale_pct);
+    if (sim_total_copies_planned > 0u) {
+        const uint32_t sim_post_copies = (sim_total_copies_planned > sim_pre_copies_emitted)
+                                             ? (sim_total_copies_planned - sim_pre_copies_emitted)
+                                             : 0u;
+        RecordSimGpuBallastRemainder(primary_cb_, cur_slot_, sim_gpu_scale_pct,
+                                     sim_total_copies_planned, sim_post_copies);
+    } else {
+        RecordSimGpuBallast(primary_cb_, cur_slot_, sim_gpu_scale_pct);
+    }
 #endif
 
     // One terminal checkpoint covers all guest passes, compute, DMA copies,
@@ -6127,6 +6905,10 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                      present_crop_w_ <= sr.width && present_crop_h_ <= sr.height) {
                 fg_src_w = present_crop_w_; fg_src_h = present_crop_h_;
             }
+#ifndef MARIACHII_HOST_BUILD
+            if (use_wsi) keyboard_surface_ = {swap_slot, sr.image, sr.rt_va, sr.last_render_frame,
+                                              fg_src_w, fg_src_h, present_flip_v_};
+#endif
             if (fg_decoupled) {
                 // Record pure game-end GPU timestamp BEFORE FrameGen compute/blit so
                 // last_gpu_busy_ms_ (fed to FrameGenManager::ReportGameGpuBusyMs) never
@@ -6148,7 +6930,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                                          fg_capture_slot, fg_ready_sem)) {
                 sr.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 blitted_to_wsi = true;
-            } else {
+            } else if (!fg_decoupled && target_image != VK_NULL_HANDLE) {
             VkImageMemoryBarrier pre[2]{};
             pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             pre[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
@@ -6425,6 +7207,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
         ctx_->LockQueue();
         ctx_->WaitDevice();
         ctx_->UnlockQueue();
+        FlushDeferredPrevDrain();
         tex_cache_.ReapAllRetired();
         restore_unsubmitted_layouts();
         flush_pending_upload();
@@ -6432,16 +7215,36 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
         return out;
     }
 
+    // Complete deferred Frame F-1 GPU fence + readback drain + staged SSBO delta commit
+    // NOW that Stage 2 secondary+primary CB recording overlapped with Frame F-1's GPU tail,
+    // strictly before flushing ssbo_pool_ and submitting cur_slot_.
+    FlushDeferredPrevDrain();
+
     ubo_ring_.FlushWritten();
     vtx_ring_.FlushWritten();
     desc_buf_.FlushWritten();
     ssbo_pool_.FlushAll();
     if (ind_clamp_cursor_ > 0u) ind_clamp_buf_.FlushAll();
-    if (total_occ_qslots_ > 0u) occ_readback_buf_.FlushAll();
-    if (ssbo_hash_job_count_[cur_slot_] > 0u) ssbo_hash_buf_.FlushAll();
+    if (total_occ_qslots_ > 0u) {
+        occ_readback_buf_.FlushCpuRange(
+            static_cast<size_t>(cur_slot_) * kOccReadbackSlotBytes,
+            static_cast<size_t>(total_occ_qslots_) * 16u);
+    }
+    if (ssbo_hash_job_count_[cur_slot_] > 0u) {
+        ssbo_hash_buf_.FlushCpuRange(
+            static_cast<size_t>(cur_slot_) * kSsboHashSlotBytes + kSsboHashJobsBase,
+            static_cast<size_t>(ssbo_hash_job_count_[cur_slot_]) * sizeof(SsboHashJob));
+    }
 
     const uint64_t t1 = platform::NowNs();
     (void)t_wjoin;
+
+    if (mid_cpu_rb_emitted) {
+        slot_occ_ready_at_mid_rb_[cur_slot_].store(
+            occ_copied_at_mid_rb || total_occ_qslots_ == 0u, std::memory_order_release);
+        cpu_rb_event_armed_[cur_slot_].store(true, std::memory_order_release);
+        slot_has_mid_frame_cpu_rb_[cur_slot_].store(true, std::memory_order_release);
+    }
 
     {
         std::lock_guard<std::mutex> flk(fence_wait_mtx_[cur_slot_]);
@@ -6479,6 +7282,43 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
         si.pSignalSemaphores = &pres_sem;
     }
 
+#ifndef MARIACHII_PUBLIC_BUILD
+    if (dbg_state_ != nullptr) {
+        const uint32_t tr_seq = dbg_state_->exp[7].load(std::memory_order_relaxed);
+        const uint64_t next_seq = gpu_submit_seq_ + 1ull;
+        if (tr_seq != 0u && next_seq >= tr_seq && next_seq <= static_cast<uint64_t>(tr_seq) + 12ull) {
+            const size_t n_comp = computes ? computes->size() : 0u;
+            platform::Log("gpu_sub_trace: seq=%llu frame=%llu passes=%u draws=%zu comps=%zu mid_rb=%u occ=%u ind_c=%u upl=%u",
+                          static_cast<unsigned long long>(next_seq), static_cast<unsigned long long>(frame_seq),
+                          num_passes, draws.size(), n_comp, mid_cpu_rb_emitted ? 1u : 0u,
+                          total_occ_qslots_, ind_clamp_cursor_, si.commandBufferCount > 1u ? 1u : 0u);
+            for (uint32_t tp = 0u; tp < num_passes && tp < 96u; ++tp) {
+                const auto& pk = passes[tp];
+                uint64_t vs0 = 0ull, fs0 = 0ull;
+                uint32_t ind_n = 0u, mesh_n = 0u;
+                for (uint32_t di = pk.first_draw; di < pk.first_draw + pk.draw_count && di < draws.size(); ++di) {
+                    if (vs0 == 0ull) vs0 = draws[di].vs_gpu_va;
+                    if (fs0 == 0ull) fs0 = draws[di].fs_gpu_va;
+                    if (draw_res != nullptr && di < draw_res->size()) {
+                        if ((*draw_res)[di].indirect_gpu_va != 0ull) ++ind_n;
+                        if ((*draw_res)[di].is_mesh_draw) ++mesh_n;
+                    }
+                }
+                platform::Log("gpu_sub_trace:  P[%u] %ux%u d=%u dOnly=%u ind=%u mesh=%u vs=0x%llx fs=0x%llx",
+                              tp, pk.width, pk.height, pk.draw_count, pk.rt_count == 0u ? 1u : 0u,
+                              ind_n, mesh_n, static_cast<unsigned long long>(vs0), static_cast<unsigned long long>(fs0));
+            }
+            if (computes) {
+                for (size_t ci = 0u; ci < n_comp && ci < 96u; ++ci) {
+                    const auto& c = (*computes)[ci];
+                    platform::Log("gpu_sub_trace:  CS[%zu] va=0x%llx grid=(%u,%u,%u) ind=%u",
+                                  ci, static_cast<unsigned long long>(c.code_va),
+                                  c.grid[0], c.grid[1], c.grid[2], c.indirect_gpu_va != 0ull ? 1u : 0u);
+                }
+            }
+        }
+    }
+#endif
     timeline::Set(frame_seq, timeline::SubmitBegin, platform::NowNs());
     cpu_trace::Span submission(cpu_trace::Work::Submit);
     ctx_->LockQueue();
@@ -6489,10 +7329,15 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
     timeline::Set(frame_seq, timeline::SubmitOk, ok);
     if (ok) out.submit_serial = gpu_submit_seq_ + 1;
     fence_seq_[cur_slot_] = ok ? frame_seq : 0;
+    fence_submit_serial_[cur_slot_] = ok ? gpu_submit_seq_ + 1 : 0;
     // Presentation may fail independently. A successful submit always owns its fence.
     __atomic_store_n(&fence_submitted_[cur_slot_], ok, __ATOMIC_RELEASE);
     if (ok) {
         fence_submit_gen_[cur_slot_].fetch_add(1ull, std::memory_order_release);
+    } else if (mid_cpu_rb_emitted) {
+        slot_occ_ready_at_mid_rb_[cur_slot_].store(false, std::memory_order_release);
+        cpu_rb_event_armed_[cur_slot_].store(false, std::memory_order_release);
+        slot_has_mid_frame_cpu_rb_[cur_slot_].store(false, std::memory_order_release);
     }
     if (!ok && use_wsi) {
         FlushPendingPresents();
@@ -6529,7 +7374,10 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 }
             }
         } else if (fg_decoupled) {
-            if (EnqueueAsyncPresent(UINT32_MAX, fg_ready_sem, pace_tick, pres_seq,
+            if (!blitted_to_wsi || fg_capture_slot == UINT32_MAX || fg_ready_sem == VK_NULL_HANDLE) {
+                platform::Log("gpu_rec: fg_decoupled skipped present (capture failed, blitted=%d slot=%u)",
+                              blitted_to_wsi ? 1 : 0, fg_capture_slot);
+            } else if (EnqueueAsyncPresent(UINT32_MAX, fg_ready_sem, pace_tick, pres_seq,
                                     fg_capture_slot, kFgOverlaySlot, fg_dst_w, fg_dst_h)) {
                 out.present_ms = 0.0;
                 ++wsi_frames_presented_;
@@ -6871,10 +7719,18 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                         if ((b.type == 1u && (b.is_written || key_cs) && c.bound_ssbo_va[bi] != 0) ||
                             (key_cs && b.type == 2u && c.bound_tex[bi] != nullptr)) {
                             uint64_t ssbo_gva = 0;
+                            uint64_t ssbo_off = 0;
                             if (b.type == 1u) {
+                                const uint64_t bva = c.bound_ssbo_va[bi];
                                 for (const auto& se : ssbo_entries_) {
-                                    if (se.host_va[0] == c.bound_ssbo_va[bi] || se.host_va[1] == c.bound_ssbo_va[bi]) {
+                                    if (se.host_va[0] != 0ull && bva >= se.host_va[0] && bva < se.host_va[0] + se.size) {
                                         ssbo_gva = se.guest_va;
+                                        ssbo_off = bva - se.host_va[0];
+                                        break;
+                                    }
+                                    if (se.host_va[1] != 0ull && bva >= se.host_va[1] && bva < se.host_va[1] + se.size) {
+                                        ssbo_gva = se.guest_va;
+                                        ssbo_off = bva - se.host_va[1];
                                         break;
                                     }
                                 }
@@ -6889,10 +7745,11 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                     }
                                 }
                             }
-                            platform::Log("gpu_scan:   CS_WR[%zu] cs=0x%llx grid=%ux%ux%u before_p=%u bi=%zu t=%u wr=%d gva=0x%llx hva=0x%llx sz=%u tex0=0x%llx",
+                            platform::Log("gpu_scan:   CS_WR[%zu] cs=0x%llx grid=%ux%ux%u before_p=%u bi=%zu t=%u wr=%d gva=0x%llx+0x%llx hva=0x%llx sz=%u tex0=0x%llx",
                                           ci, static_cast<unsigned long long>(c.code_va),
                                           c.grid[0], c.grid[1], c.grid[2], c.before_pass_index, bi, b.type,
                                           b.is_written ? 1 : 0, static_cast<unsigned long long>(ssbo_gva),
+                                          static_cast<unsigned long long>(ssbo_off),
                                           static_cast<unsigned long long>(c.bound_ssbo_va[bi]),
                                           c.bound_ssbo_sz[bi], static_cast<unsigned long long>(t0_gva));
                             ++wr_logged;
@@ -6980,7 +7837,8 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     for (uint32_t dd = 0; dd < pb.draw_count && (pb.first_draw + dd) < draws.size() && seen_ovl.size() < 48u; ++dd) {
                         const uint32_t di = pb.first_draw + dd;
                         const auto& dr = (*draw_res)[di];
-                        for (uint32_t st = 0; st < 3u; ++st) {
+                        const uint32_t st_end_ovl = dr.tess ? 5u : 3u;
+                        for (uint32_t st = 0; st < st_end_ovl; ++st) {
                             uint32_t m = dr.GuestCbufMask(st);
                             while (m != 0) {
                                 const uint32_t sl = static_cast<uint32_t>(__builtin_ctz(m));
@@ -7129,7 +7987,8 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                           sc.index, pb.draw_count, pb.clear_on_load ? 1 : 0,
                                           pb.clear_color[0], pb.clear_color[1], pb.clear_color[2], pb.clear_color[3],
                                           pb.clear_depth_on_load ? 1 : 0, pb.clear_stencil_on_load ? 1 : 0,
-                                          pb.clear_stencil, pb.self_sample_rt ? 1 : 0,
+                                          pb.clear_stencil,
+                                          (pb.self_sample_rt || pb.self_sample_rt_mask != 0u) ? 1 : 0,
                                           pb.rt_count, pb.rt_depth, pb.rt_is_volume ? 1 : 0, pb.rt_fmts[0],
                                           static_cast<unsigned long long>(pb.zeta_va));
                             const uint32_t max_d = pb.draw_count < 4u ? pb.draw_count : 4u;
@@ -7162,7 +8021,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                                               d.fs_gpu_va == 0x1473a7c00ull || d.fs_gpu_va == 0x147431900ull ||
                                                               d.fs_gpu_va == 0x147465300ull)) ||
                                                 (d.fs_gpu_va == 0x14a521900ull)) {
-                                                const uint32_t st_idx = (b.stage_mask & 8u) ? 2u : ((b.stage_mask & 2u) ? 1u : 0u);
+                                                const uint32_t st_idx = shader::StageMaskToCbufStage(b.stage_mask);
                                                 const uint64_t uva = (b.cbuf_index < 18u) ? dr->CbufGpuVa(st_idx, b.cbuf_index) : 0ull;
                                                 const uint64_t gva = (b.cbuf_index < 18u) ? dr->GuestCbufVa(st_idx, b.cbuf_index) : 0ull;
                                                 const uint32_t usz = (b.cbuf_index < 18u) ? dr->CbufSize(st_idx, b.cbuf_index) : 0u;
@@ -7719,7 +8578,8 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
             // Uniform buffers of the pass's first draw (snapshots in ubo_ring_), up to 512 bytes each.
             const DrawResources* dr0 = (draw_res && pb.draw_count > 0 && pb.first_draw < draw_res->size())
                                            ? &(*draw_res)[pb.first_draw] : nullptr;
-            for (uint32_t st = 0; dr0 != nullptr && st < 3u; ++st) {
+            const uint32_t dr0_st_end = (dr0 != nullptr && dr0->tess != nullptr) ? 5u : 3u;
+            for (uint32_t st = 0; dr0 != nullptr && st < dr0_st_end; ++st) {
                 for (uint32_t cb = 0; cb < 18u; ++cb) {
                     const uint64_t va = dr0->CbufGpuVa(st, cb);
                     const uint32_t sz = dr0->CbufSize(st, cb);
@@ -7754,8 +8614,15 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                           qcnt * sizeof(uint64_t), ts.data(), sizeof(uint64_t),
                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
                 const double scale_ms = static_cast<double>(ctx_->timestamp_period_ns) / 1e6;
-                out.gpu_busy_ms = static_cast<double>(ts[1] - ts[0]) * scale_ms;
+                const uint64_t busy_ns = (ts[1] > ts[0])
+                    ? static_cast<uint64_t>(static_cast<double>(ts[1] - ts[0]) * static_cast<double>(ctx_->timestamp_period_ns))
+                    : 0ull;
+                out.gpu_busy_ms = static_cast<double>(busy_ns) / 1e6;
                 last_gpu_busy_ms_ = out.gpu_busy_ms;
+                last_known_gpu_busy_ns_.store(busy_ns, std::memory_order_relaxed);
+                slot_gpu_busy_ns_[cur_slot_ & 1u].store(busy_ns, std::memory_order_relaxed);
+                last_known_game_gpu_busy_ns_.store(busy_ns, std::memory_order_relaxed);
+                slot_game_gpu_busy_ns_[cur_slot_ & 1u].store(busy_ns, std::memory_order_relaxed);
                 if (framegen_ != nullptr) framegen_->ReportGameGpuBusyMs(last_gpu_busy_ms_);
 #ifndef MARIACHII_PUBLIC_BUILD
                 UpdateSimGpuBallastFromSlot(cur_slot_, ts[0]);
@@ -7802,8 +8669,15 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
             uint64_t ts[2]{0, 0};
             if (ctx_->GetQueryPoolResults(ctx_->device, query_pool_, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-                out.gpu_busy_ms = static_cast<double>(ts[1] - ts[0]) * static_cast<double>(ctx_->timestamp_period_ns) / 1e6;
+                const uint64_t busy_ns = (ts[1] > ts[0])
+                    ? static_cast<uint64_t>(static_cast<double>(ts[1] - ts[0]) * static_cast<double>(ctx_->timestamp_period_ns))
+                    : 0ull;
+                out.gpu_busy_ms = static_cast<double>(busy_ns) / 1e6;
                 last_gpu_busy_ms_ = out.gpu_busy_ms;
+                last_known_gpu_busy_ns_.store(busy_ns, std::memory_order_relaxed);
+                slot_gpu_busy_ns_[cur_slot_ & 1u].store(busy_ns, std::memory_order_relaxed);
+                last_known_game_gpu_busy_ns_.store(busy_ns, std::memory_order_relaxed);
+                slot_game_gpu_busy_ns_[cur_slot_ & 1u].store(busy_ns, std::memory_order_relaxed);
                 if (framegen_ != nullptr) framegen_->ReportGameGpuBusyMs(last_gpu_busy_ms_);
 #ifndef MARIACHII_PUBLIC_BUILD
                 UpdateSimGpuBallastFromSlot(cur_slot_, ts[0]);
@@ -7817,11 +8691,16 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
         out.gpu_busy_ms = last_gpu_busy_ms_;
     }
 
-    const double rec_raw_ms = static_cast<double>(t1 - t0) / 1e6;
+    const uint64_t rec_raw_ns = (t1 > t0 + deferred_prev_fence_wait_ns_)
+                                    ? (t1 - t0 - deferred_prev_fence_wait_ns_)
+                                    : 0ull;
+    const double rec_raw_ms = static_cast<double>(rec_raw_ns) / 1e6;
     out.cpu_record_ms = (use_wsi && blit_wsi_early && rec_raw_ms > out.acquire_ms)
                             ? (rec_raw_ms - out.acquire_ms)
                             : rec_raw_ms;
-    out.cpu_submit_wait_ms = static_cast<double>((t2 - t1 > pace_wait_ns) ? (t2 - t1 - pace_wait_ns) : 0ull) / 1e6;
+    const uint64_t sub_wait_ns = ((t2 - t1 > pace_wait_ns) ? (t2 - t1 - pace_wait_ns) : 0ull) +
+                                 deferred_prev_fence_wait_ns_;
+    out.cpu_submit_wait_ms = static_cast<double>(sub_wait_ns) / 1e6;
     out.draws_recorded = static_cast<uint32_t>(draws.size());
     out.passes_recorded = num_passes;
     out.ok = ok;

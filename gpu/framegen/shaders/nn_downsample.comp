@@ -3,7 +3,7 @@
 // size by averaging a grid of bilinear taps across each output pixel's footprint
 // (a box filter, as the training scenes' area averaging).
 //
-// Copyright (C) 2026 Mihawk
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-or-later
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const int TAPS_X = 4;   // taps per footprint, per axis (a bilinear tap averages two texels)

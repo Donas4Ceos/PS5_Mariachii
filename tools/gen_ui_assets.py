@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
 """Generate self-contained C++ headers for PS5_Mariachii's native Vulkan frontend:
   1. ui/generated/ui_shaders_spv.h  (compiled SPIR-V from ui/shaders/*.{vert,frag})
   2. ui/generated/font_atlas.h      (zstd-compressed NotoSans Black 86px + Bold 44px + Medium 26px R8 atlas + glyph metrics)
-  3. ui/generated/mariachii_logo.h  (zstd-compressed 256x161 RGBA8 sticker from ui/sources/launcher-logo.png)
+  3. ui/generated/mariachii_logo.h  (zstd-compressed RGBA8 sticker from ui/sources/launcher-logo.png)
 """
 import os, struct, subprocess, sys
 import numpy as np
@@ -194,13 +196,13 @@ def build_logo():
     bbox = im_clean.getbbox()
     if bbox:
         im_clean = im_clean.crop(bbox)
-    # Resize to crisp 256x176 aspect-preserving logo
+    # Preserve the source proportions at the standard texture width.
     target_w = 256
     target_h = max(64, int(round(im_clean.height * (target_w / im_clean.width))))
     im_clean = im_clean.resize((target_w, target_h), Image.Resampling.LANCZOS)
     raw = im_clean.tobytes()
     comp = zstd_compress(raw)
-    print(f"  mariachii logo {target_w}x{target_h} RGBA8: {len(raw)} -> {len(comp)} bytes (zstd-19)")
+    print(f"  Mariachii logo {target_w}x{target_h} RGBA8: {len(raw)} -> {len(comp)} bytes (zstd-19)")
 
     out = [
         "#pragma once",

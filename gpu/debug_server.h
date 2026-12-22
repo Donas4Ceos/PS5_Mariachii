@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "gpu/draw_packet.h"
@@ -365,6 +368,12 @@ struct DebugControlState {
     uint32_t capture_sequence = 0;
     uint64_t capture_at = 0; // Optional present selector set before the headless runner starts.
     uint32_t capture_width = 0, capture_height = 0;
+    uint32_t capture_seq_frames = 1u; // 1 = single .mframe, 2..8 = multi-frame .mseq
+    uint32_t capture_seq_index = 0u;
+    bool capture_trigger_pass_delta = false;
+    uint32_t capture_prev_passes = 0u;
+    bool capture_prev_passes_valid = false;
+    uint32_t capture_stage1_wait = 0u;
     bool capture_started = false;
     static bool SendCaptureChunk(void* ctx, uint32_t request, const uint8_t* data, size_t n);
 
@@ -534,10 +543,34 @@ struct DebugControlState {
 
     // Select the producing frame while the guest is still parked. A later
     // frame may only sample the result and have no record of the producer.
-    uint32_t SelectMframe(uint64_t present, const std::vector<PassBatch>& passes) {
+    uint32_t SelectMframe(uint64_t present, const std::vector<PassBatch>& passes,
+                          bool has_stage1 = true, uint32_t* out_seq_index = nullptr,
+                          uint32_t* out_seq_total = nullptr, bool* out_triggered_delta = nullptr) {
         const uint32_t request = req_mframe.load(std::memory_order_acquire);
         if (!request || present < capture_at) return 0;
         pthread_mutex_lock(&mtx);
+        if (req_mframe.load(std::memory_order_relaxed) != request) {
+            pthread_mutex_unlock(&mtx);
+            return 0;
+        }
+        const uint32_t seq_total = capture_seq_frames >= 1u ? capture_seq_frames : 1u;
+        if (capture_started) {
+            if (seq_total <= 1u || capture_seq_index >= seq_total) {
+                pthread_mutex_unlock(&mtx);
+                return 0;
+            }
+            const uint32_t idx = capture_seq_index++;
+            if (out_seq_index) *out_seq_index = idx;
+            if (out_seq_total) *out_seq_total = seq_total;
+            if (out_triggered_delta) *out_triggered_delta = capture_trigger_pass_delta;
+            pthread_mutex_unlock(&mtx);
+            return request;
+        }
+        if (!has_stage1 && capture_at == 0ull && capture_stage1_wait < 2u) {
+            ++capture_stage1_wait;
+            pthread_mutex_unlock(&mtx);
+            return 0;
+        }
         bool match = !capture_width && !capture_height;
         if (!match) {
             for (const auto& pass : passes) {
@@ -549,9 +582,24 @@ struct DebugControlState {
                 }
             }
         }
+        if (match && capture_trigger_pass_delta) {
+            const uint32_t cur_passes = static_cast<uint32_t>(passes.size());
+            if (!capture_prev_passes_valid) {
+                capture_prev_passes = cur_passes;
+                capture_prev_passes_valid = true;
+                match = false;
+            } else {
+                match = (cur_passes != capture_prev_passes);
+                capture_prev_passes = cur_passes;
+            }
+        }
         const bool selected = match && !capture_started && req_mframe.load(std::memory_order_relaxed) == request;
         if (selected) {
             capture_started = true;
+            capture_seq_index = 1u;
+            if (out_seq_index) *out_seq_index = 0u;
+            if (out_seq_total) *out_seq_total = seq_total;
+            if (out_triggered_delta) *out_triggered_delta = capture_trigger_pass_delta;
             pthread_cond_broadcast(&cv);
         }
         pthread_mutex_unlock(&mtx);

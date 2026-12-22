@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Minimal host shim providing the Common symbols referenced by Lichii's
 // shader_recompiler, sirit, and video_core/textures/{astc,workers}.cpp without pulling in
 // libcommon.a (Boost::filesystem/context, OpenSSL, httplib, xbyak).

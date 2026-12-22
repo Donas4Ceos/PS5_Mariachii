@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
 """Compiles a real Clang -O2 AArch64 Switch NSO0 binary (with LZ4-compressed .text)
 that exercises Phase 2c Horizon OS primitives:
   - SVC 0x01 SetHeapSize (2 MiB) + heap read/write

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
 # PS5 Mariachii - link ELF and package dist/<titleId>/ (eboot.bin, sce_sys, sce_module/libc.prx)
 # using PS5_Vulkan's open RADV link recipe and native tool.
 set -euo pipefail
@@ -65,6 +67,7 @@ radv_link_flags+=(
     --wrap=clock_gettime
     --wrap=sceKernelAllocateDirectMemory
     --wrap=sceKernelReleaseDirectMemory
+    --wrap=radv_ps5_memory_alloc
     --wrap=ps5_memory_query
     --wrap=sceVideoOutSubmitFlip
     --wrap=linear_context_with_opts
@@ -90,6 +93,7 @@ cat > "$work/mariachii-local.map" <<'EOF'
         __wrap_clock_gettime;
         __wrap_sceKernelAllocateDirectMemory;
         __wrap_sceKernelReleaseDirectMemory;
+        __wrap_radv_ps5_memory_alloc;
         __wrap_ps5_memory_query;
         __wrap_sceVideoOutSubmitFlip;
         __wrap_linear_context_with_opts;

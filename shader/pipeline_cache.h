@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "gpu/vk_context.h"
@@ -18,9 +21,12 @@ namespace mariachii::shader {
 struct CompiledPipeline {
     uint64_t key = 0;
     uint64_t vs_gpu_va = 0;
+    uint64_t tcs_gpu_va = 0;
+    uint64_t tes_gpu_va = 0;
     uint64_t gs_gpu_va = 0;
     uint64_t fs_gpu_va = 0;
     uint64_t cs_gpu_va = 0;
+    bool has_tess = false;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout desc_layout = VK_NULL_HANDLE;
@@ -46,21 +52,24 @@ struct CompiledPipeline {
     std::vector<uint8_t> tex_binding_indices;     // subset of resolve_binding_indices where type in {2,4,5}
     uint16_t extra_array_slot_count = 0;          // extra DrawBoundSlot entries for type 2/3 bindings with count > 1
     std::vector<uint16_t> binding_array_base;     // empty if extra_array_slot_count == 0; else base slot for elements 1..count-1
-    uint32_t binding_cbuf_mask[3]{0u, 0u, 0u};    // cbuf banks read to resolve all type != 0 bindings
-    uint32_t ssbo_cbuf_mask[3]{0u, 0u, 0u};       // cbuf banks read to resolve type == 1 SSBO bindings
-    uint32_t tex_cbuf_mask[3]{0u, 0u, 0u};        // cbuf banks read to resolve type in {2,4,5} texture bindings
-    bool has_ssbo_handle_program = false;         // true if any tex handle program reads Op::Storage
+    uint32_t binding_cbuf_mask[5]{0u, 0u, 0u, 0u, 0u};    // cbuf banks read to resolve all type != 0 bindings
+    uint32_t ssbo_cbuf_mask[5]{0u, 0u, 0u, 0u, 0u};       // cbuf banks read to resolve type == 1 SSBO bindings
+    uint32_t tex_cbuf_mask[5]{0u, 0u, 0u, 0u, 0u};        // cbuf banks read to resolve type in {2,4,5} texture bindings
+    bool has_ssbo_handle_program = false;                 // true if any tex handle program reads Op::Storage
     std::vector<std::vector<uint32_t>> handle_programs;
-    uint32_t cbuf_need_mask[3]{0x3FFFFu, 0x3FFFFu, 0x3FFFFu};
-    uint32_t cbuf_need_sizes[3][18]{};
+    uint32_t cbuf_need_mask[5]{0x3FFFFu, 0x3FFFFu, 0x3FFFFu, 0x3FFFFu, 0x3FFFFu};
+    uint32_t cbuf_need_sizes[5][18]{};
     bool uses_render_area = false;
     bool uses_rescaling = false;
     bool has_ssbo_write = false;
+    bool has_wr_ssbo = false;
     bool uses_vertex_id = false;
     PtrListFillDesc ptr_list_fill{};
+    BatchTransferSpec batch_transfer{};
     // Switch 2 Compute-Mesh Emulation (RDNA2-safe Task/Mesh path)
     bool is_compute = false;
     bool uses_hmma = false;
+    bool aco_deferred_hmma = false;
     bool is_mesh_emul = false;
     bool mesh_has_task = false;
     VkPipeline mesh_cs_pipeline = VK_NULL_HANDLE;
@@ -103,7 +112,9 @@ public:
                                                 const uint32_t* rt_blend = nullptr,
                                                 uint32_t stencil_state = 0u,
                                                 VkFormat depth_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT,
-                                                uint64_t gs_gpu_va = 0ull, bool* out_transient_oom = nullptr);
+                                                uint64_t gs_gpu_va = 0ull, bool* out_transient_oom = nullptr,
+                                                uint64_t tcs_gpu_va = 0ull, uint64_t tes_gpu_va = 0ull,
+                                                uint32_t tess_params = 0u, uint32_t patch_vertices = 0u);
     const CompiledPipeline* GetOrCompileSwitch2Compute(uint64_t cs_gpu_va,
                                                        const Switch2SpirvOutput& cs_out,
                                                        const uint32_t workgroup[3]);
@@ -122,14 +133,20 @@ public:
     size_t EntryCount() const { return entries_.size(); }
     uint64_t CollectCompileTime() { return compile_ns_.exchange(0, std::memory_order_relaxed); }
     bool HasAnyPtrListFill() const { return has_ptr_list_fill_; }
+    bool HasAnyBatchTransfer() const { return has_batch_transfer_; }
+    bool HasAnyGraphicsSsboWrite() const { return has_any_gfx_ssbo_write_.load(std::memory_order_acquire); }
 
     enum class PendingAcoKind : uint8_t { Graphics = 0, Mesh = 1, Compute = 2 };
     struct PendingAcoJob {
         PendingAcoKind kind = PendingAcoKind::Graphics;
         uint32_t pipeline_id = 0;
         uint64_t vs_gpu_va = 0;
+        uint64_t tcs_gpu_va = 0;
+        uint64_t tes_gpu_va = 0;
         uint64_t gs_gpu_va = 0;
         uint64_t fs_gpu_va = 0;
+        uint32_t tess_params = 0;
+        uint32_t patch_vertices = 0;
         bool async_tag = false;
         bool is_swapchain = false;
         Switch2GraphicsSpirvPair gfx_pair{};
@@ -152,6 +169,14 @@ public:
         uint32_t stencil_state = 0;
         VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
         uint32_t workgroup[3]{1, 1, 1};
+
+        // Publication only needs identity, layout and timing information.
+        // A transient failure retains the full program for a later retry.
+        void ReleaseCompiledInputs() {
+            if (kind == PendingAcoKind::Graphics) gfx_pair = {};
+            else if (kind == PendingAcoKind::Mesh) mesh_bundle = {};
+            else cs_out = {};
+        }
     };
 
     // Stage A (pre-wake, zero Vulkan/ACO): pure SPIR-V reflection into CompiledPipeline + PendingAcoJob.
@@ -172,7 +197,11 @@ public:
                                 uint64_t gs_gpu_va,
                                 bool async_tag,
                                 CompiledPipeline* out_cp,
-                                PendingAcoJob* out_job) const;
+                                PendingAcoJob* out_job,
+                                uint64_t tcs_gpu_va = 0ull,
+                                uint64_t tes_gpu_va = 0ull,
+                                uint32_t tess_params = 0u,
+                                uint32_t patch_vertices = 0u) const;
     bool ReflectSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh_gpu_va,
                                     uint64_t fs_gpu_va,
                                     Switch2MeshSpirvBundle&& bundle,
@@ -197,12 +226,16 @@ public:
                                      bool* out_transient_oom = nullptr) const;
     void EnqueuePendingAco(PendingAcoJob&& job) { pending_aco_.push_back(std::move(job)); }
     bool HasPendingAco() const { return !pending_aco_.empty(); }
+    // Only the render thread can mutate the pending list. Move an early
+    // prefix out in place so the remaining jobs need no second allocation.
+    std::vector<PendingAcoJob>& EarlyAcoQueue() { return pending_aco_; }
     size_t PendingAcoCount() const { return pending_aco_.size(); }
     std::vector<PendingAcoJob> TakePendingAcoJobs() {
         std::vector<PendingAcoJob> out;
         out.swap(pending_aco_);
         return out;
     }
+    bool CancelPendingAcoForPipeline(uint32_t pipeline_id);
     // Stage B (post-wake, thread-safe across 4 CCX-1 workers): compile PendingAcoJob via RADV ACO.
     bool CompilePendingAco(const PendingAcoJob& job, CompiledPipeline* out_vk,
                            bool* out_transient_oom = nullptr) const;
@@ -229,7 +262,11 @@ public:
                               VkFormat depth_fmt,
                               uint64_t gs_gpu_va,
                               CompiledPipeline* out_cp,
-                              bool* out_transient_oom = nullptr) const;
+                              bool* out_transient_oom = nullptr,
+                              uint64_t tcs_gpu_va = 0ull,
+                              uint64_t tes_gpu_va = 0ull,
+                              uint32_t tess_params = 0u,
+                              uint32_t patch_vertices = 0u) const;
     bool BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh_gpu_va,
                                   uint64_t fs_gpu_va,
                                   const Switch2MeshSpirvBundle& bundle,
@@ -246,7 +283,8 @@ public:
     // Main-thread publish & cleanup helpers for async compiled pipelines.
     const CompiledPipeline* PublishCompiledPipeline(CompiledPipeline&& cp, uint64_t vs_gpu_va = 0,
                                                     uint64_t gs_gpu_va = 0, uint64_t fs_gpu_va = 0,
-                                                    bool async_tag = false, bool* out_is_new = nullptr);
+                                                    bool async_tag = false, bool* out_is_new = nullptr,
+                                                    uint64_t tcs_gpu_va = 0ull, uint64_t tes_gpu_va = 0ull);
     void DestroyCompiledPipeline(CompiledPipeline& e) const;
     // Invalidates cached pipelines matching `gpu_va` (or all pipelines if `gpu_va == UINT64_MAX`).
     // Caller must drain in-flight GPU fences and background ACO workers before calling.
@@ -269,7 +307,11 @@ private:
                                const uint32_t* rt_blend,
                                uint32_t stencil_state,
                                VkFormat depth_fmt,
-                               uint64_t gs_gpu_va) const;
+                               uint64_t gs_gpu_va,
+                               uint64_t tcs_gpu_va = 0ull,
+                               uint64_t tes_gpu_va = 0ull,
+                               uint32_t tess_params = 0u,
+                               uint32_t patch_vertices = 0u) const;
     uint64_t ComputeSwitch2MeshKey(uint64_t task_gpu_va, uint64_t mesh_gpu_va,
                                    uint64_t fs_gpu_va,
                                    uint32_t draw_flags,
@@ -336,6 +378,8 @@ private:
     std::vector<CompiledPipeline> entries_;
     std::vector<PendingAcoJob> pending_aco_;
     bool has_ptr_list_fill_ = false;
+    bool has_batch_transfer_ = false;
+    std::atomic<bool> has_any_gfx_ssbo_write_{false};
 
     mutable pthread_mutex_t gpl_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     mutable pthread_cond_t gpl_cv_ = PTHREAD_COND_INITIALIZER;

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-only
 // Rebuild the four input labels on the adapted M3D4 gamepad. No texture edits.
 // Model attribution and modification history are in ui/assets/Controllers.txt.

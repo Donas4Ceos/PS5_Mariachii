@@ -24,6 +24,14 @@ The launcher and controller viewer run directly on the application's Vulkan devi
 
 The launcher uses `launch.txt` and automated input overrides in the same order as before. The in-game shortcut defaults to Touchpad + L1. It returns to the launcher.
 
+## Performance overlay
+
+Open **Settings → Performance Overlay** to choose **Jardín** or **Sol**. Each player starts with Jardín at **80%**, the smallest size. Size goes up to 130% in 5% steps. Changing the size keeps the same counters, and changing the overlay theme leaves Home untouched. The overlay and its controls use English regardless of the interface or game language.
+
+Press **L3 + R3** during play to cycle through Off, FPS, Compact and Full. You can change the shortcut to Touchpad or disable it. Full shows the build version next to **Mariachii** and the last 120 frames as bars, newest on the right. Green bars take up to 17.5 ms, amber up to 24 ms and red longer. The guide marks 16.7 ms.
+
+The shader row turns amber while compiling and shows queued work, accumulated compile time and the cache count. It holds the result for 750 ms, then turns green and keeps the last batch time visible. Frame generation adds the base rate, output rate and target.
+
 ## Home and the play diary
 
 The first button press skips the opening flourish. Moving through the shelf changes the focus ring, artwork tint and musical note. Menu navigation never vibrates the controller. Home keeps the selected game in view when switching layouts. Circle can cancel a launch while the cover is moving. Motion uses one built-in timing profile. Older animation preferences are ignored.
@@ -48,7 +56,9 @@ Each profile that opens Home with the pack installed from December 1 through Jan
 
 When Home has no games, it displays setup instructions on a plain background. Put supported game files in `/data/mariachii/roms` and press Cross to refresh the library. The recommended format is `.nup`. Homebrew applications in `.nro` format are also supported. These formats require no separate system files.
 
-Open **Settings → Interface Language** or press Triangle on empty Home. Use the directional buttons to highlight a language. Cross applies it to menus and available game titles together. Circle cancels. English is the default. The grid follows the 20 most common gaming languages in the November 2026 [Steam survey](https://store.steampowered.com/hwsurvey/?l=english). Each language has a native name, an English label and a regional flag.
+Open **Settings → Interface Language** or press Triangle on empty Home. Use the directional buttons to highlight a language. Cross applies it to menus and available game titles together. Circle cancels. English is the default. All 32 options fit on one screen in four columns and eight rows. Each card shows the local name, an English label and a flag. The check mark stays on your saved language as you browse. In Arabic the menus start on the right and the directional buttons follow the visible layout. File paths, numbers and controller symbols keep their usual order.
+
+Library titles use your interface language when available. For languages outside the title catalog, Mariachii requests English titles and keeps the game’s own name when no match is available. The performance overlay stays in English. See [font and catalog credits](assets/LICENSE-GameDB.txt).
 
 Open **Settings → System/Game Language** to choose the preferred language for games on this profile. The 18 options include regional variants, Polish and Thai. Cross saves your choice for the next launch. Circle cancels. The default is English (US). New profiles inherit both language choices and can change them independently.
 
@@ -70,6 +80,28 @@ Select **Settings → Controllers → Explore controllers**. L1 and R1 switch mo
 - Press Triangle to test live buttons, triggers and sticks. The side panels show physical trigger travel and stick movement even after remapping. Hold Options to inspect it, then release it to end the test.
 - Press Square to edit the 16 game bindings. Choose a row and press Cross, then press the physical button you want. The previous binding swaps places. Touchpad cancels a pending assignment. L2 and R2 cycle through choices and Square restores the default layout.
 - Menu navigation and system shortcuts always use the physical buttons. The two guest models preview the game's bindings. Extra controls on those models can be inspected independently.
+
+## In-game typing
+
+Jardín opens when a game asks for text. The counter uses the limit supplied by that field. Games that request inline typing receive each edit and cursor movement. Full-screen requests return the text when you confirm. A game can ask you to correct or confirm a name without losing what you typed. Home keeps its own keyboard.
+
+Use **Switch A** to press a key or confirm a prompt and **Switch B** to go back or cancel. Both follow your active profile. The shortcut bar shows the buttons to use, including any shortcuts moved to make room for A or B.
+
+| Default control | Action |
+| --- | --- |
+| D-pad or left stick | Move between keys |
+| Circle (Switch A) | Press the selected key or confirm |
+| Shift or L2 | Press once for the next letter, twice for Caps Lock, and again for lowercase |
+| L1 / R1 | Change pages between letters, symbols, accented letters and Cyrillic |
+| Right stick left / right | Move the text cursor |
+| Square / Triangle | Delete before the cursor / insert a space |
+| R3 | Insert a line break when allowed |
+| R2 or Options | Submit |
+| Cross (Switch B) | Go back or cancel when allowed |
+
+For a native preview, run `build-host/mariachii-menu-test /path/to/existing/output/folder --keyboard`. Build `tests/ounce/keyboard` with `tools/build_ounce_roms.sh keyboard` before running `ctest --test-dir build-host -R keyboard`. The interactive test lights one guest-drawn marker per character, then pauses presentation for a second field with a four-character limit and a confirmation prompt.
+
+The full-screen applet implementation builds on [Donas4Ceos’ contribution in PR #17](https://github.com/mihawk-99/PS5_Mariachii/pull/17).
 
 ## Mariachii GameDB
 
@@ -117,19 +149,23 @@ A dialog keeps the underlying scene at 1920 × 1080 until the renderer averages 
 
 ## Build and validation
 
+The overlay gets its Alpha label from the PS5 package at build time. For example, `01.000.004` follows Alpha 1.2 as **Alpha 1.3**. If the [release notes](../docs/releases/) call that package **Alpha 2**, the next package will show **Alpha 2.1**. Incremental builds pick up both changes automatically. Run `python3 tools/package_homebrew.py --display-version` from the project root to check the label offline.
+
+The [overlay artwork](sources/overlay.svg) is shared by the menu and the in-game display. Rebuild it with `rsvg-convert ui/sources/overlay.svg -o ui/assets/overlay.png` using librsvg 2.63.4. For native previews, create a local output directory and run `./build-host/mariachii-menu-test /path/to/output --overlay` from the project root.
+
 `./tools/build.sh` copies the models, music, images, CA bundle and notices into the title's `ui/` directory. The [credits](../NOTICE.md) and `LICENSES/` also ship at the title root. Keep all of these files together. Open **About Mariachii** and press **Square** for **Licenses**. The model attribution is in [Controllers.txt](assets/Controllers.txt). The package includes notices for [Octicons](assets/LICENSE-octicons.txt), [flag-icons](assets/LICENSE-flag-icons.txt) and [Bootstrap Icons](assets/LICENSE-bootstrap-icons.txt).
 
-The [in-app logo source](sources/launcher-logo.png) is the original artwork used for the header at revision `397dc3a`. It stays independent of the PS5 tile. Run `python3 -B tools/gen_ui_assets.py` with NumPy, Pillow, zstd and glslc to regenerate the logo, font atlas and UI shader arrays. In a standalone source archive this uses the included Noto Sans 2.015 weights. The developer checkout reads the same fonts from `/usr/share/fonts/noto/`.
+The [in-app sticker](sources/launcher-logo.png) keeps its own design. The [PS5 tile](../platform/ps5/sce_sys/icon0.png) and [README banner](../docs/artwork/mariachii.webp) use the Sol design. All three spell the name **Mariachii**. Run `python3 -B tools/gen_ui_assets.py` with NumPy, Pillow, zstd and glslc to regenerate the logo, font atlas and UI shader arrays. In a standalone source archive this uses the included Noto Sans 2.015 weights. The developer checkout reads the same fonts from `/usr/share/fonts/noto/`.
 
 The [interface glyphs](sources/glyphs.svg) include the GitHub mark under the [Octicons license](assets/LICENSE-octicons.txt). The reference rasterizer is librsvg 2.63.4. Run `rsvg-convert ui/sources/glyphs.svg -o ui/assets/glyphs.png` from the project root.
 
-Run `tools/gen_locale_flags.sh /path/to/flag-icons-7.9.0.tgz` to regenerate the grid from the verified SVGs. The X mark is the [Bootstrap Icons 1.13.1 vector](https://github.com/twbs/icons/blob/v1.13.1/icons/twitter-x.svg) rendered at 96 × 96 in white for tinting by the UI.
+Run `tools/gen_locale_flags.sh /path/to/flag-icons-7.9.0.tgz` to regenerate the flag atlas from the verified SVGs in interface language order. To regenerate the Arabic font asset, run `zstd -q -19 -c /usr/share/fonts/noto/NotoSansArabicUI-Medium.ttf > ui/assets/titles-arabic.zst` with the pinned font, or use the copy under `sources/fonts/` in a source archive. The X mark is the [Bootstrap Icons 1.13.1 vector](https://github.com/twbs/icons/blob/v1.13.1/icons/twitter-x.svg) rendered at 96 × 96 in white for tinting by the UI.
 
 Every build creates `dist/Mariachii-PS5.zip` from a fixed list of application files. The only bundled game records are CC0 labels and identifiers. Downloaded indexes, provider archives, game images and user files are excluded. Run `python3 -B tools/package_homebrew.py --check` to compare the ZIP with the staged release. The offline catalog's provenance and font licenses ship as [GameDB.txt](assets/GameDB.txt) and [LICENSE-GameDB.txt](assets/LICENSE-GameDB.txt).
 
 To refresh the CC0 snapshot, use `python3 -B tools/gamedb_seed.py --candidate /tmp/gamedb-candidate.cc0`. Review the source, tag coverage, conflicting IDs and size before replacing `ui/assets/gamedb.cc0`. Update the retrieval date in the notice and the pinned SHA-256 in the generator. A normal build never downloads game records.
 
-- The [standalone source package](../docs/releasing.md) builds Expat, MiniZip, FreeType, libpng and bzip2 from source. Developer builds reuse the shared SDK ports. `tools/build-artwork-http.sh` builds curl and mbedTLS in `build/artwork-http/` for the console. It reuses matching source archives and a CA bundle from local or sibling RetroArch download caches where available. Otherwise it fetches the pinned sources and bundle over HTTPS and checks their SHA-256 digests. Set `MARIACHII_CA_BUNDLE` to provide an updated PEM trust store.
+- The [standalone source package](../docs/releasing.md) builds Expat, MiniZip, FreeType, FriBidi, libpng and bzip2 from source. The native Linux menu tests also need the FriBidi development package (`fribidi` via pkg-config). Developer builds reuse the shared SDK ports. `tools/build-artwork-http.sh` builds curl and mbedTLS in `build/artwork-http/` for the console. It reuses matching source archives and a CA bundle from local or sibling RetroArch download caches where available. Otherwise it fetches the pinned sources and bundle over HTTPS and checks their SHA-256 digests. Set `MARIACHII_CA_BUNDLE` to provide an updated PEM trust store.
 - Regenerate the controller shaders with `python3 tools/gen_studio_shaders.py`. Use `python3 -c 'from tools.gen_ui_assets import build_shaders; build_shaders()'` for the shared UI shaders.
 - The Linux test uses Vulkan, libpng, libopus, curl, Expat, MiniZip, FreeType and zlib. The artwork tests use generated metadata and a local transport. Run `ctest --test-dir build-host -R 'menu_native|gamedb_package' --output-on-failure`. To save full-resolution test images, run `./build-host/mariachii-menu-test /tmp/menu-preview` from the repository root after creating the output directory.
 - For a console test, the existing `/data/mariachii/frontend_test.flag` accepts the single line `menu-only`. This runs a navigation and rotation sequence, captures `ui_export_*.ppm`, and exits without saving preferences or launching a game. Use `menu-art` to also exercise the real downloader, capture progress when available, inspect the first frame and settled artwork of up to thirteen selections, capture two follow-up frames and time a separate 30-move carousel run. It also renders the first-launch screen using an empty in-memory library, selects Japanese in a private configuration, captures the library after localization and restores the original language. The log reports first-frame misses separately from presentation timing. An empty flag still runs the launch test. Remove the test flag and retrieve and remove the captures afterwards.

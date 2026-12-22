@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "kernel/frame_timeline.h"
 #include "kernel/cpu_trace.h"
 #if !defined(MARIACHII_PUBLIC_BUILD) && !defined(MARIACHII_HOST_BUILD)
@@ -578,16 +581,27 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
             }
         }
         auto& rp = state_.remote_pads[player_idx];
-        rp.btns.store(btn_mask, std::memory_order_relaxed);
-        rp.lx.store(lx, std::memory_order_relaxed);
-        rp.ly.store(ly, std::memory_order_relaxed);
-        rp.rx.store(rx, std::memory_order_relaxed);
-        rp.ry.store(ry, std::memory_order_relaxed);
+        const bool is_clear = (dur_ms == 0 || (btn_mask == 0ull && lx == 0 && ly == 0 && rx == 0 && ry == 0));
         const uint64_t now_ns = platform::NowNs();
-        const uint64_t until_ns =
-            (dur_ms == 0 || (btn_mask == 0ull && lx == 0 && ly == 0 && rx == 0 && ry == 0))
-                ? 0ull
-                : (now_ns + static_cast<uint64_t>(dur_ms) * 1'000'000ull);
+        uint64_t until_ns = 0ull;
+        if (is_clear) {
+            rp.btns.store(0ull, std::memory_order_relaxed);
+            rp.lx.store(0, std::memory_order_relaxed);
+            rp.ly.store(0, std::memory_order_relaxed);
+            rp.rx.store(0, std::memory_order_relaxed);
+            rp.ry.store(0, std::memory_order_relaxed);
+        } else {
+            rp.btns.store(btn_mask, std::memory_order_relaxed);
+            rp.lx.store(lx, std::memory_order_relaxed);
+            rp.ly.store(ly, std::memory_order_relaxed);
+            rp.rx.store(rx, std::memory_order_relaxed);
+            rp.ry.store(ry, std::memory_order_relaxed);
+            until_ns = now_ns + static_cast<uint64_t>(dur_ms) * 1'000'000ull;
+            // Ensure back-to-back presses always publish a distinct release token so IpcHle's
+            // low-FPS latch (min 2 guest Presents, max 2.5 s) recognizes every new press.
+            const uint64_t prev_until = rp.until_ns.load(std::memory_order_relaxed);
+            if (until_ns == 0ull || until_ns == prev_until) ++until_ns;
+        }
         rp.until_ns.store(until_ns, std::memory_order_release);
         char buf[192];
         std::snprintf(buf, sizeof(buf), "pad p%u btn=0x%llx ms=%ld ls=(%d,%d) rs=(%d,%d) ns=%llu\n",
@@ -1270,6 +1284,12 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
         state_.capture_started = false;
         state_.capture_width = width;
         state_.capture_height = height;
+        state_.capture_seq_frames = 1u;
+        state_.capture_seq_index = 0u;
+        state_.capture_trigger_pass_delta = false;
+        state_.capture_prev_passes = 0u;
+        state_.capture_prev_passes_valid = false;
+        state_.capture_stage1_wait = 0u;
         state_.capture_fd = fd;
         if (++state_.capture_sequence == 0) ++state_.capture_sequence;
         state_.req_mframe.store(state_.capture_sequence, std::memory_order_release);
@@ -1278,11 +1298,55 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
         const bool ok = matched && WaitCondTimeout(&state_.cv, &state_.mtx, &state_.mframe_done, stop_, 360) &&
                         state_.mframe_ok;
         state_.capture_fd = -1;
+        state_.capture_seq_frames = 1u;
+        state_.capture_trigger_pass_delta = false;
         state_.req_mframe.store(0u, std::memory_order_release);
         pthread_mutex_unlock(&state_.mtx);
         if (ok) SendAll(fd, "END\n", 4);
         else if (!matched) SendErr(fd, "no matching render target within 8 seconds");
         else SendErr(fd, "capture_mframe timed out or incomplete");
+        return;
+    }
+
+    if (std::strcmp(cmd, "capture_mseq") == 0) {
+        unsigned frames = 4u;
+        unsigned trigger_delta = 0u;
+        char extra;
+        if (nargs >= 2) {
+            const int parsed = std::sscanf(line.c_str(), "%*63s %3u %2u %c", &frames, &trigger_delta, &extra);
+            if ((nargs == 2 && parsed != 1) || (nargs == 3 && parsed != 2) || nargs > 3 ||
+                frames < 2u || frames > 8u || trigger_delta > 1u) {
+                SendErr(fd, "invalid capture_mseq args (expected: capture_mseq [frames=2..8] [trigger_pass_delta=0|1])");
+                return;
+            }
+        }
+        if (!SendAll(fd, "STREAM\n", 7)) return;
+        pthread_mutex_lock(&state_.mtx);
+        state_.mframe_done = false;
+        state_.capture_started = false;
+        state_.capture_width = 0u;
+        state_.capture_height = 0u;
+        state_.capture_seq_frames = frames;
+        state_.capture_seq_index = 0u;
+        state_.capture_trigger_pass_delta = (trigger_delta != 0u);
+        state_.capture_prev_passes = 0u;
+        state_.capture_prev_passes_valid = false;
+        state_.capture_stage1_wait = 0u;
+        state_.capture_fd = fd;
+        if (++state_.capture_sequence == 0) ++state_.capture_sequence;
+        state_.req_mframe.store(state_.capture_sequence, std::memory_order_release);
+        const bool matched = (trigger_delta == 0u) ||
+            WaitCondTimeout(&state_.cv, &state_.mtx, &state_.capture_started, stop_, 12);
+        const bool ok = matched && WaitCondTimeout(&state_.cv, &state_.mtx, &state_.mframe_done, stop_, 480) &&
+                        state_.mframe_ok;
+        state_.capture_fd = -1;
+        state_.capture_seq_frames = 1u;
+        state_.capture_trigger_pass_delta = false;
+        state_.req_mframe.store(0u, std::memory_order_release);
+        pthread_mutex_unlock(&state_.mtx);
+        if (ok) SendAll(fd, "END\n", 4);
+        else if (!matched) SendErr(fd, "no pass count transition within 12 seconds");
+        else SendErr(fd, "capture_mseq timed out or incomplete");
         return;
     }
 

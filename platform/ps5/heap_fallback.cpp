@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 // PS5 large-allocation resilience wrappers:
 // 1. Cap Mesa RADV's linear_context_with_opts min_buffer_size to 2 MiB chained slabs so multi-MB
 //    compute SPIR-V shaders (300k-1M+ IDs) never demand a single 42-144 MiB contiguous slab.
@@ -27,7 +30,7 @@ constexpr size_t kPageSize = 65536u; // 64 KiB Direct Memory unit
 constexpr size_t kMinPiecewiseBytes = 256u * 1024u;
 constexpr size_t kDirectBypassBytes = 512u * 1024u; // Route >= 512 KiB allocs outside dlmalloc mspaces (prevents 32 MiB threshold segment pinning)
 constexpr size_t kMaxPiecewiseBytes = 1024ull * 1024u * 1024u;
-constexpr size_t kMaxPwSlots = 2048u;
+constexpr size_t kMaxPwSlots = 8192u;
 constexpr int64_t kGpuDmReserve = 5632ll * 1024 * 1024;
 constexpr unsigned kMaxRadvLinearSlab = 2u * 1024u * 1024u;
 
@@ -96,9 +99,12 @@ bool AllocDmChunk(int64_t dm_size, size_t len, bool upper_only, int64_t* out_phy
     return false;
 }
 
-void* PwAlloc(size_t bytes, bool zero) {
-    if (bytes < kMinPiecewiseBytes || bytes > kMaxPiecewiseBytes) return nullptr;
-    const size_t payload_bytes = (bytes + (kPageSize - 1u)) & ~(kPageSize - 1u);
+void* PwAlloc(size_t bytes, bool zero, bool allow_small = false) {
+    if (bytes == 0u || bytes > kMaxPiecewiseBytes) return nullptr;
+    if (!allow_small && bytes < kMinPiecewiseBytes) return nullptr;
+    const bool small_oom = (bytes < kMinPiecewiseBytes);
+    const size_t align_unit = small_oom ? kOsPageSize : kPageSize;
+    const size_t payload_bytes = (bytes + (align_unit - 1u)) & ~(align_unit - 1u);
     if (payload_bytes < bytes) return nullptr;
     const size_t total_bytes = kPageSize + payload_bytes;
     if (total_bytes < payload_bytes) return nullptr;
@@ -142,10 +148,12 @@ void* PwAlloc(size_t bytes, bool zero) {
         return rva;
     };
 
-    // Fast single-contiguous path for direct bypass (>= 1 MiB) and unfragmented DM:
+    // Fast single-contiguous path for direct bypass (>= 512 KiB) and unfragmented DM:
     // zero 64 KiB header overhead, 1 DM alloc + 1 map, immediately unmapped & released on free().
+    // For small emergency OOM fallbacks (< 256 KiB), skip fragmented DM first and serve directly
+    // from anonymous flexible memory (16 KiB granularity) to avoid draining DM or failing on 1 MiB fragments.
     const int64_t dm_size = sceKernelGetDirectMemorySize();
-    {
+    if (!small_oom) {
         int64_t single_phys = -1;
         if (AllocDmChunk(dm_size, payload_bytes, true, &single_phys) ||
             AllocDmChunk(dm_size, payload_bytes, false, &single_phys)) {
@@ -183,7 +191,6 @@ void* PwAlloc(size_t bytes, bool zero) {
         void* fva = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (fva == MAP_FAILED || fva == nullptr) {
-            release_placeholder();
             return nullptr;
         }
         auto* fhdr = static_cast<PwHeader*>(fva);
@@ -208,10 +215,52 @@ void* PwAlloc(size_t bytes, bool zero) {
         return fuser;
     };
 
+    if (small_oom) {
+        void* fuser = alloc_flex_anon();
+        if (fuser != nullptr) return fuser;
+        // Flex pool exhausted too; fall through to 64 KiB DM single-chunk fallback if possible.
+        const size_t dm_payload = (bytes + (kPageSize - 1u)) & ~(kPageSize - 1u);
+        int64_t single_phys = -1;
+        if (AllocDmChunk(dm_size, dm_payload, true, &single_phys) ||
+            AllocDmChunk(dm_size, dm_payload, false, &single_phys)) {
+            void* sva = alloc_va_in_pw_range(dm_payload);
+            if (sva != nullptr) {
+                void* mva = sva;
+                if (sceKernelMapDirectMemory(&mva, dm_payload,
+                                             PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                                             PS5_KERNEL_MAP_FIXED, single_phys, kPageSize) == 0) {
+                    if (zero) std::memset(sva, 0, dm_payload);
+                    const uintptr_t saddr = reinterpret_cast<uintptr_t>(sva);
+                    LockPw();
+                    g_pw_slots[slot_idx].user_ptr = sva;
+                    g_pw_slots[slot_idx].usable_bytes = dm_payload;
+                    g_pw_slots[slot_idx].single_phys = single_phys;
+                    if (saddr < g_pw_min_addr.load(std::memory_order_relaxed)) {
+                        g_pw_min_addr.store(saddr, std::memory_order_release);
+                    }
+                    if (saddr > g_pw_max_addr.load(std::memory_order_relaxed)) {
+                        g_pw_max_addr.store(saddr, std::memory_order_release);
+                    }
+                    g_pw_active.fetch_add(1u, std::memory_order_release);
+                    UnlockPw();
+                    mariachii::platform::MemoryAccount::AddPoolBytes(
+                        mariachii::platform::MemPool::HeapPw, static_cast<int64_t>(dm_payload));
+                    return sva;
+                }
+                sceKernelMunmap(sva, dm_payload);
+            }
+            sceKernelReleaseDirectMemory(single_phys, dm_payload);
+        }
+        release_placeholder();
+        return nullptr;
+    }
+
     int64_t hdr_phys = -1;
     if (!AllocDmChunk(dm_size, kPageSize, true, &hdr_phys) &&
         !AllocDmChunk(dm_size, kPageSize, false, &hdr_phys)) {
-        return alloc_flex_anon();
+        void* fuser = alloc_flex_anon();
+        if (fuser == nullptr) release_placeholder();
+        return fuser;
     }
 
     void* va = alloc_va_in_pw_range(total_bytes);
@@ -322,7 +371,9 @@ void* PwAlloc(size_t bytes, bool zero) {
         }
         sceKernelMunmap(va, kPageSize);
         sceKernelReleaseDirectMemory(hdr_phys, kPageSize);
-        return alloc_flex_anon();
+        void* fuser = alloc_flex_anon();
+        if (fuser == nullptr) release_placeholder();
+        return fuser;
     }
 
     void* user_ptr = base_u8 + kPageSize;
@@ -463,11 +514,11 @@ void* __wrap_ps5_heap_malloc(size_t bytes) {
         if (dp != nullptr) return dp;
     }
     void* p = __real_ps5_heap_malloc(bytes);
-    if (p != nullptr || bytes < kMinPiecewiseBytes) return p;
+    if (p != nullptr || bytes == 0u) return p;
     ps5_heap_trim();
     p = __real_ps5_heap_malloc(bytes);
     if (p != nullptr) return p;
-    return PwAlloc(bytes, false);
+    return PwAlloc(bytes, false, /*allow_small=*/true);
 }
 
 void* __wrap_ps5_heap_calloc(size_t count, size_t bytes) {
@@ -482,11 +533,10 @@ void* __wrap_ps5_heap_calloc(size_t count, size_t bytes) {
     if (p != nullptr || count == 0u || bytes == 0u) return p;
     if (count > SIZE_MAX / bytes) return nullptr;
     const size_t total = count * bytes;
-    if (total < kMinPiecewiseBytes) return nullptr;
     ps5_heap_trim();
     p = __real_ps5_heap_calloc(count, bytes);
     if (p != nullptr) return p;
-    return PwAlloc(total, true);
+    return PwAlloc(total, true, /*allow_small=*/true);
 }
 
 void* __wrap_ps5_heap_memalign(size_t alignment, size_t bytes) {
@@ -495,11 +545,11 @@ void* __wrap_ps5_heap_memalign(size_t alignment, size_t bytes) {
         if (dp != nullptr) return dp;
     }
     void* p = __real_ps5_heap_memalign(alignment, bytes);
-    if (p != nullptr || bytes < kMinPiecewiseBytes || alignment > kPageSize) return p;
+    if (p != nullptr || bytes == 0u || alignment > kPageSize) return p;
     ps5_heap_trim();
     p = __real_ps5_heap_memalign(alignment, bytes);
     if (p != nullptr) return p;
-    return PwAlloc(bytes, false);
+    return PwAlloc(bytes, false, /*allow_small=*/true);
 }
 
 void* __wrap_ps5_heap_realloc(void* pointer, size_t bytes) {
@@ -531,13 +581,13 @@ void* __wrap_ps5_heap_realloc(void* pointer, size_t bytes) {
         }
     }
     void* p = __real_ps5_heap_realloc(pointer, bytes);
-    if (p != nullptr || bytes < kMinPiecewiseBytes) return p;
+    if (p != nullptr || bytes == 0u) return p;
     ps5_heap_trim();
     p = __real_ps5_heap_realloc(pointer, bytes);
     if (p != nullptr) return p;
     if (!__real_ps5_heap_owns(pointer)) return nullptr;
     const size_t old_sz = __real_ps5_heap_usable_size(pointer);
-    void* np = PwAlloc(bytes, false);
+    void* np = PwAlloc(bytes, false, /*allow_small=*/true);
     if (np == nullptr) return nullptr;
     const size_t copy_n = (old_sz < bytes) ? old_sz : bytes;
     if (copy_n > 0u) std::memcpy(np, pointer, copy_n);

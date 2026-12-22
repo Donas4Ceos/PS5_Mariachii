@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "cpu/a64_jit.h"
@@ -6,6 +9,7 @@
 #include "kernel/deadline_sched.h"
 #include "gpu/ssbo_read_watch.h"
 #include "kernel/ipc_hle.h"
+#include "loader/multi_nso_loader.h"
 #include "memory/guest_memory.h"
 
 #include <atomic>
@@ -126,6 +130,21 @@ public:
     // TotalMemorySize reported to the guest (GetInfo 6; GetInfo 21 = this minus 128 MiB system part).
     static constexpr uint64_t kDefaultGuestTotalMem = 9809ull * 1024 * 1024; // Switch 2 app pool
     static constexpr uint64_t HeapBaseVa() { return kHeapBaseVa; }
+    static constexpr uint64_t kStackRegionVa = loader::MultiNsoLoader::kStackRegionVa;
+    static constexpr uint64_t kStackRegionSize = loader::MultiNsoLoader::kStackRegionSize;
+    static constexpr uint64_t kUserExceptionCtxVa = loader::MultiNsoLoader::kUserExceptionCtxVa;
+    static constexpr uint64_t kThreadTlsBaseVa = loader::MultiNsoLoader::kThreadTlsBaseVa;
+    static constexpr size_t kMaxGuestThreads = loader::MultiNsoLoader::kMaxGuestThreads;
+    static constexpr size_t kThreadTlsUnits = loader::MultiNsoLoader::kThreadTlsUnits;
+    static constexpr size_t kDefaultThreadTlsFirstUnit = 40940;
+    static constexpr size_t kDefaultPhysFirstUnit = 40960;
+    static constexpr size_t kHeapFirstUnit = 229376;             // 14 GiB mapped pool + 10.0 GiB lazy heap
+    // Advances thread TLS and physical backing unit cursors past large loaded NSO chains.
+    // Must be called after Init() and before any CreateThread or guest memory map SVC.
+    bool ConfigureBackingLayout(size_t next_free_unit);
+    size_t ThreadTlsFirstUnit() const { return thread_tls_first_unit_; }
+    size_t PhysFirstUnit() const { return phys_first_unit_; }
+    size_t HeapFirstUnit() const { return kHeapFirstUnit; }
     bool ConfigureHeapOverride(uint64_t bytes);
     bool GuestExitedProcess() const { return guest_exited_process_.load(std::memory_order_acquire); }
     void SetGuestTotalMemory(uint64_t bytes) { guest_total_mem_ = bytes; }
@@ -214,7 +233,11 @@ public:
         }
     }
     void LogCoreProfile(uint64_t pres_delta);
-    void DumpStallState(const cpu::CpuState* main_st);
+    void DumpStallState(const cpu::CpuState* main_st, bool force = false);
+#ifndef MARIACHII_PUBLIC_BUILD
+    // Dev-build Layer 1C invariant telemetry (0 overhead & 0 symbols in MARIACHII_PUBLIC_BUILD=1).
+    static uint64_t DevCondBindingViolations();
+#endif
 
 private:
     struct alignas(64) ArbBucket {
@@ -281,14 +304,18 @@ private:
     static constexpr uint64_t kAliasRegionSize = 0x1000000000ull; // 64 GiB (upper 32 GiB = NX2 VAMM)
     static constexpr uint64_t kHeapBaseVa = 0x1200000000ull;      // 72 GiB (non-overlapping, inside 256 GiB fastmem)
     static constexpr uint64_t kHeapRegionSize = 0x280000000ull;   // 10 GiB (fits Switch 2 9809 MiB titles)
-    static constexpr uint64_t kThreadTlsBaseVa = 0x40210000ull;  // 1 MiB (256 x 4 KiB TLS slots)
-    static constexpr size_t kThreadTlsFirstUnit = 40940;
-    static constexpr size_t kPhysFirstUnit = 40960;
-    static constexpr size_t kHeapFirstUnit = 229376;             // 11.5 GiB mapped pool + 10.0 GiB lazy heap
-    static constexpr size_t kMaxGuestThreads = 256;
+    static_assert(loader::MultiNsoLoader::kCodeRegionEndVa <= kAliasBaseVa);
+    static_assert(kAliasBaseVa + kAliasRegionSize <= kHeapBaseVa);
+    static_assert(kHeapBaseVa + kHeapRegionSize <= kStackRegionVa);
+    static_assert(kStackRegionVa + kStackRegionSize <= memory::kFastmemSize);
+    static_assert(kDefaultPhysFirstUnit >= kDefaultThreadTlsFirstUnit + kThreadTlsUnits);
+    static_assert(kDefaultPhysFirstUnit < kHeapFirstUnit);
+    static_assert(kHeapFirstUnit + (kHeapRegionSize / memory::kUnitSize) <= memory::kTotalUnits);
+    size_t thread_tls_first_unit_ = kDefaultThreadTlsFirstUnit;
+    size_t phys_first_unit_ = kDefaultPhysFirstUnit;
     size_t heap_mapped_units_ = 0;
     size_t lazy_phys_mapped_units_ = 0;
-    size_t phys_next_unit_ = kPhysFirstUnit;
+    size_t phys_next_unit_ = kDefaultPhysFirstUnit;
     bool tls_pool_mapped_ = false;
     uint32_t next_tmem_handle_ = 0x40000u;
     struct TransferMemEntry {
@@ -302,6 +329,8 @@ private:
     int32_t main_thread_inherited_prio_ = 64;
     uint32_t main_waiting_mutex_owner_ = 0;
     pthread_cond_t main_sched_cv_ = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t main_mutex_cv_ = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t main_addr_cv_ = PTHREAD_COND_INITIALIZER;
     uint64_t program_id_ = 0x0100000000010000ull;
     uint64_t guest_total_mem_ = kDefaultGuestTotalMem;
     uint64_t system_resource_size_ = 0x8000000ull;
@@ -359,11 +388,12 @@ private:
     void WakeCoresInMask(uint64_t core_mask);
     bool AnyCoreIdleInMask(uint64_t mask) const;
     bool ShouldPreemptCoreLocked(uint32_t c) const;
-    pthread_cond_t* PrivateWaitCv(const cpu::CpuState& state);
+    enum class PrivateCvKind { Mutex, Addr };
+    pthread_cond_t* PrivateWaitCv(const cpu::CpuState& state, PrivateCvKind kind);
     bool PollQueuedGrant(pthread_mutex_t& lock, uint32_t core, bool& polling,
                          const std::atomic<bool>& granted);
-    void AcquireGuestMutex(uint64_t addr, uint32_t tag, const cpu::CpuState& state,
-                           uint32_t expected_owner = UINT32_MAX);
+    uint64_t AcquireGuestMutex(uint64_t addr, uint32_t tag, const cpu::CpuState& state,
+                               uint32_t expected_owner = UINT32_MAX);
     void ReleaseGuestMutex(uint64_t addr, const cpu::CpuState* caller_state = nullptr);
     void SignalProcessWideKeyImpl(uint64_t cv_addr, int32_t count);
     struct alignas(64) CoreSched {
@@ -444,8 +474,12 @@ private:
         bool joined = false;
         bool closed = false; // guest closed the handle; slot is freed once the host thread has finished
         uint8_t gen = 0;     // handle generation counter (0x30000 | (gen << 8) | slot) to prevent ABA (F19)
+        // Lock-free mirror of active open handle (0x30000 | (gen << 8) | slot when used && !closed, else 0).
+        uint32_t open_handle = 0;
         GuestThreadHandle handle{};
         pthread_cond_t sched_cv = PTHREAD_COND_INITIALIZER;
+        pthread_cond_t mutex_cv = PTHREAD_COND_INITIALIZER;
+        pthread_cond_t addr_cv = PTHREAD_COND_INITIALIZER;
         uint64_t entry_pc = 0;
         uint64_t arg0 = 0;
         uint64_t sp = 0;
@@ -461,7 +495,41 @@ private:
         uint64_t prof_svc_wait_ns = 0;
         uint64_t prof_svc_mtx_ns = 0;
         uint64_t prof_svc_ipc_ns = 0;
+        uint32_t last_break_reason = 0;
+        uint32_t last_break_res = 0;
+        bool hit_break = false;
+        bool hit_exit_svc = false;
     };
+    struct ExitedThreadRecord {
+        uint32_t slot = 0;
+        uint32_t handle_tag = 0;
+        uint32_t exit_reason = 0; // cpu::HaltReason
+        uint32_t svc_num = 0;
+        uint64_t pc = 0;
+        uint64_t lr = 0;
+        uint64_t sp = 0;
+        uint32_t break_reason = 0;
+        uint32_t break_res = 0;
+        uint8_t hit_break = 0;
+        uint8_t hit_exit_svc = 0;
+        uint16_t pad = 0;
+        uint64_t ts_ms = 0;
+#ifndef MARIACHII_PUBLIC_BUILD
+        uint32_t bad_insn = 0;
+        char x0_ascii[48]{};
+#endif
+    };
+    static constexpr size_t kMaxExitedThreadLogs = 32;
+    pthread_mutex_t exited_log_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    ExitedThreadRecord exited_threads_[kMaxExitedThreadLogs]{};
+    uint32_t exited_thread_write_idx_ = 0;
+    uint32_t exited_thread_count_ = 0;
+    uint64_t last_stall_dump_sig_ = 0;
+    uint64_t last_stall_dump_ns_ = 0;
+    uint32_t last_stall_dump_suppressed_ = 0;
+    void RecordExitedThread(uint32_t slot, uint32_t handle_tag, const GuestThreadHandle& h,
+                            uint32_t break_reason, uint32_t break_res,
+                            bool hit_break, bool hit_exit_svc);
     ManagedThread guest_threads_[kMaxGuestThreads]{};
     static bool IsThreadHandle(uint32_t h) { return (h & 0xFFFF0000u) == 0x30000u; }
     int DecodeThreadHandle(uint32_t h) const;
@@ -499,9 +567,9 @@ private:
     uint64_t ro_next_va_ = 0x20000000ull; // inside ASLR low region [0x20000000..0x3F000000), fallback [0x60000000..0xF0000000)
     std::vector<LazyPhysRange> lazy_phys_ranges_;
     std::vector<LazyPhysSpan> lazy_phys_free_;
-    // Units [kPhysFirstUnit, kHeapFirstUnit) back MapMemory / MapPhysicalMemory / MapSharedMemory.
+    // Units [phys_first_unit_, kHeapFirstUnit) back MapMemory / MapPhysicalMemory / MapSharedMemory.
     // Unmap returns them here; EnsureFastmemRangeMapped takes from this list before bumping phys_next_unit_.
-    static constexpr size_t kPhysUnitCount = kHeapFirstUnit - kPhysFirstUnit;
+    static constexpr size_t kPhysUnitCount = kHeapFirstUnit - kDefaultPhysFirstUnit;
     uint32_t* phys_free_units_ = nullptr;
     size_t phys_free_count_ = 0;
     bool EnsureFastmemRangeMappedLocked(uint64_t va, size_t size, bool zero_if_already = false);
@@ -573,6 +641,24 @@ private:
     std::atomic<uint64_t> main_lock_ns_{0};
     std::atomic<uint64_t> svc_prof_cnt_[128]{};
     std::atomic<uint64_t> svc_prof_ns_[128]{};
+#ifndef MARIACHII_PUBLIC_BUILD
+    // Dev-build single-mutex condvar binding checker (POSIX / FreeBSD libthr umtx guard).
+    // Compiled out completely when MARIACHII_PUBLIC_BUILD=1.
+    struct ScopedCondMutexBinding {
+        void* slot = nullptr;
+        bool active = false;
+        ScopedCondMutexBinding(void* s, bool a) : slot(s), active(a) {}
+        ~ScopedCondMutexBinding();
+        ScopedCondMutexBinding(const ScopedCondMutexBinding&) = delete;
+        ScopedCondMutexBinding& operator=(const ScopedCondMutexBinding&) = delete;
+    };
+    ScopedCondMutexBinding AssertCondMutexBinding(pthread_cond_t* cv, pthread_mutex_t* mtx,
+                                                  const char* site);
+    void ClearCondMutexBinding(pthread_cond_t* cv);
+    int CondWaitChecked(pthread_cond_t* cv, pthread_mutex_t* mtx, const char* site);
+    int CondTimedWaitChecked(pthread_cond_t* cv, pthread_mutex_t* mtx,
+                             const struct timespec* ts, const char* site);
+#endif
     std::unique_ptr<gpu::SsboReadWatcher> ssbo_read_watcher_;
     gpu::ParallelRecorder* bound_recorder_ = nullptr;
     bool initialized_ = false;

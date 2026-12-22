@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "shader/constant_footprint.h"
 #include "shader/lichii_sass_bridge.h"
 #include "shader_recompiler/shader_info.h"
@@ -72,16 +75,17 @@ static bool CheckMeshRanges() {
         {.type = 2, .stage_mask = 8, .handle_program = 0},
         {.type = 0, .stage_mask = 8, .cbuf_index = 9},
     };
-    uint32_t masks[3]{0x3ffff, 0x3ffff, 0x3ffff};
-    uint32_t sizes[3][18]{{65536}};
+    uint32_t masks[5]{0x3ffff, 0x3ffff, 0x3ffff, 0x3ffff, 0x3ffff};
+    uint32_t sizes[5][18]{{65536}};
     bundle.ResolveConstantRanges(masks, sizes);
-    if (masks[0] != 2 || masks[1] != 24 || masks[2] != (2 | 64 | 128 | 512) ||
+    if (masks[0] != 2 || masks[1] != 24 || masks[2] != (2 | 64 | 128 | 512) || masks[3] != 0 || masks[4] != 0 ||
         sizes[0][0] != 0 || sizes[0][1] != 80 || sizes[1][3] != 12 || sizes[1][4] != 32 ||
         sizes[2][1] != 1024 || sizes[2][6] != 16 || sizes[2][7] != 65536 || sizes[2][9] != 65536) return false;
     bundle.has_task = false;
     bundle.bindings.resize(1);
     bundle.ResolveConstantRanges(masks, sizes);
-    return masks[0] == 2 && sizes[0][1] == 48 && masks[1] == 0 && masks[2] == 0 && sizes[2][1] == 0;
+    return masks[0] == 2 && sizes[0][1] == 48 && masks[1] == 0 && masks[2] == 0 &&
+           masks[3] == 0 && masks[4] == 0 && sizes[2][1] == 0;
 }
 
 int main() {

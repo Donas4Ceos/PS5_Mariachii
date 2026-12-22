@@ -16,8 +16,11 @@ From the Mariachii directory in the source package, run `./tools/build-media.sh 
 
 ## Graphics and system software
 
+Mariachii adapted the Host1x video definitions and codec handling on 22 December 2026 from PS5_Lichii revision `e1965a896c635da36e8e59dc4b2bb1f863859ba5`. The VP9 probability table, CDMA, NVDEC and VIC layouts include work copyright 2020 yuzu Emulator Project. The H.264 reference includes work copyright 2023 yuzu Emulator Project. Those contributions are GPL-2.0-or-later. The later contributions are copyright 2026 Eden Emulator Project, GPL-3.0-or-later.
+
 | Component | Credits and terms |
 | --- | --- |
+| [GNU FriBidi](https://github.com/fribidi/fribidi) | Bidirectional text and Arabic shaping. Copyright © 1999–2000, 2017–2019 Dov Grobgeld, 2001–2002, 2004–2005 Behdad Esfahbod, and 2004 Sharif FarsiWeb, Inc. [LGPL 2.1 or later](LICENSES/LGPL-2.1.txt). The matching source kit contains the library. Edit `build/ports/src/fribidi/` after the initial build, then run `./tools/build-ports.sh` and `MARIACHII_PUBLIC_BUILD=1 ./tools/build.sh` to relink. |
 | PS5_Lichii, Eden and yuzu | Shader compiler, texture helpers, compression wrapper and adapted texture shaders. Copyright 2018–2023 yuzu Emulator Project and 2025–2026 Eden Emulator Project. GPL-3.0-or-later with earlier GPL-2.0-or-later contributions and the notices below. See the [per-file credits and origin](LICENSES/Lichii-history.txt) and the license identifiers in each source file. Mariachii restored historical credits on 20 December 2026. |
 | Shared code in Lichii | Copyright 2005–2012 Gekko Emulator, 2012–2014 Dolphin Emulator Project, 2012 PPSSPP Project and 2014–2015 Citra Emulator Project. Additional contributions by Tony Wasserka under the [BSD terms](LICENSES/BSD-3-Clause.txt) and GPL, Daniel James and Austin Appleby under [Boost 1.0](LICENSES/BSL-1.0.txt), and Jannik Vogel under [CC0](LICENSES/CC0-1.0.txt). See the respective source headers. |
 | ASTC | CPU texture decoding includes work copyright 2016 The University of North Carolina at Chapel Hill, [Apache 2.0](LICENSES/Apache-2.0.txt). Mariachii adapted the GPU decoder and BC encoder for batched atlas layers on 19 December 2026. The editable shaders carry the original notices. |
@@ -41,6 +44,8 @@ See the [media notices](LICENSES/Media-components.txt) for individual dav1d, FFm
 - `ui/ca-bundle.crt` is the editable PEM bundle derived from [Mozilla certificate data](https://curl.se/docs/caextract.html), under the [Mozilla Public License 2.0](LICENSES/MPL-2.0.txt). The standard package uses the [unmodified bundle](https://gitlab.com/es-de/emulationstation-de/-/raw/50e4b600ae533d772bae3ff880d11a09b05dbe84/resources/certificates/curl-ca-bundle.crt) dated 13 August 2026. The source package includes that same file.
 
 ## Interface, artwork and data
+
+The Jardín keyboard adapts full-screen applet handling, text conversion and tests from [Donas4Ceos’ contribution in PR #17](https://github.com/mihawk-99/PS5_Mariachii/pull/17/commits/896a2f5fe56c43878192ce0c20ec880826733ee7) under Mariachii’s GPL v3 terms. On 22 December 2026, Mariachii integrated these changes with its own renderer, inline editing and profile-based controls. The editable sources are in `kernel/software_keyboard.cpp`, `ui/jardin_keyboard*.cpp` and `host/multipad_test.cpp`.
 
 The following notices are in `ui/` in the PS5 package and `ui/assets/` in the source tree.
 

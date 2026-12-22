@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "ui/frontend.h"
 #ifndef MARIACHII_PUBLIC_BUILD
 #include "ui/tests/home_preview.h"
@@ -793,7 +796,7 @@ bool MariachiiFrontend::BackUpAfterPlay(UiRenderer* renderer, const MariachiiCon
             ::usleep(2000);
             continue;
         }
-        renderer->BeginBuild();
+        renderer->BeginBuild(IsRtl(cfg.interface_language));
         renderer->DrawGradientRect(0, 0, 1920, 1080, 0, Color::Hex(colors.base), Color::Hex(colors.paper), 2);
         renderer->DrawIcon(UiIcon::Spinner, 960, 464, 86, Color::Hex(colors.primary),
                            Color::Hex(colors.soft), elapsed * 4.f);
@@ -814,7 +817,7 @@ void MariachiiFrontend::PresentLoadingFrame(UiRenderer* r, const LaunchSelection
     const auto muted = Color::Hex(dark ? 0xc1d1e9 : 0x4b617f);
     const auto a = sel.accent_a, b = sel.accent_b;
     const auto p = std::clamp(progress, 0.f, 1.f);
-    r->BeginBuild();
+    r->BeginBuild(IsRtl(sel.interface_language));
     DrawLaunchPlate(*r, dark, sel.cover_tex_id, sel.fanart, sel.wheel, sel.title.c_str(), sel.monogram, a, b);
     r->DrawRect(584, 705, 752, 10, 5, ink.WithAlpha(.12f));
     r->DrawGradientRect(584, 705, std::max(12.f, p * 752), 10, 5, Color::Hex(0xff913b), Color::Hex(0xff4665),

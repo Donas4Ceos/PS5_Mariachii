@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Based on PS5 Payload SDK v0.45 libcxx.sh, Copyright (C) 2024 John Törnblom.
 # Mariachii (2026-12-20) builds offline into a separate prefix and adds the

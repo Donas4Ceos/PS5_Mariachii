@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
 """Hot-Swap Lab CLI & Python library for PS5_Mariachii live parameter & ELF module experiments.
 
 Talks to the console's :6546 debug server (via tools/debug_client.py) so developers and agents

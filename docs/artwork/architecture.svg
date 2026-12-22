@@ -261,7 +261,7 @@
     </g>
     <g text-anchor="middle">
       <use xlink:href="#floret" transform="translate(355 46) scale(.76)"/>
-      <text x="600" y="53" class="eyebrow">MARIACHII ARCHITECTURE</text>
+      <text x="600" y="53" class="eyebrow">Mariachii Architecture</text>
       <use xlink:href="#floret" transform="translate(845 46) scale(.76)"/>
     </g>
     <g id="runtime" transform="translate(600 0)">

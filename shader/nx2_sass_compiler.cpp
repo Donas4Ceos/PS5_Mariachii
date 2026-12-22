@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "shader/nx2_sass_compiler.h"
 #include "shader/spirv_builder.h"
 #include "platform/ps5/log.h"

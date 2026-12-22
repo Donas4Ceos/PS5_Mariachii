@@ -1,4 +1,6 @@
 #version 450
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
 #extension GL_EXT_control_flow_attributes : require
 // PS5_FrameGen - neural method: a 3x3 convolution, stride 1, zero padding, over feature
 // maps stored as arrays of rgba16f (four channels a layer), with a leaky ReLU (slope

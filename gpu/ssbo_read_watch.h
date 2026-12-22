@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "cpu/cpu_state.h"
@@ -66,8 +69,13 @@ public:
         observed_count_.store(0u, std::memory_order_relaxed);
         observed_overflow_.store(false, std::memory_order_relaxed);
         overflow_.store(false, std::memory_order_relaxed);
+        latest_active_frame_.store(0u, std::memory_order_relaxed);
         last_geo_hash_ = 0ull;
         last_full_hash_ = 0ull;
+        last_raw_hash0_ = 0ull;
+        last_raw_hash1_ = 0ull;
+        last_raw_count_ = UINT32_MAX;
+        last_raw_overflow_ = false;
         log_count_.store(0u, std::memory_order_relaxed);
     }
 
@@ -103,20 +111,41 @@ public:
     }
 
     bool IsSameFrameRecent(uint64_t guest_va, uint32_t cur_frame, uint32_t window = 60u) const {
-        if (observed_overflow_.load(std::memory_order_acquire)) return true;
-        if (guest_va == 0ull || observed_count_.load(std::memory_order_acquire) == 0u) return false;
+        bool recent = false;
+        (void)GetTierAndRecent(guest_va, cur_frame, window, &recent);
+        return recent;
+    }
+
+    uint8_t GetTierAndRecent(uint64_t guest_va, uint32_t cur_frame, uint32_t window,
+                             bool* out_sf_recent) const {
+        if (observed_overflow_.load(std::memory_order_acquire)) {
+            if (out_sf_recent) *out_sf_recent = true;
+            return kTierSameFrame;
+        }
+        if (guest_va == 0ull || observed_count_.load(std::memory_order_acquire) == 0u) {
+            if (out_sf_recent) *out_sf_recent = false;
+            return 0u;
+        }
         size_t sl = HashVa(guest_va);
         for (size_t pr = 0; pr < kMaxObservedProbes; ++pr) {
             const uint64_t cur = observed_[sl].gva.load(std::memory_order_acquire);
             if (cur == guest_va) {
-                if ((observed_[sl].tier.load(std::memory_order_acquire) & kTierSameFrame) == 0u) return false;
-                const uint32_t lf = observed_[sl].last_sf_frame.load(std::memory_order_acquire);
-                return (lf != 0u && cur_frame <= lf + window);
+                const uint8_t tier = observed_[sl].tier.load(std::memory_order_acquire);
+                if (out_sf_recent) {
+                    if ((tier & kTierSameFrame) == 0u) {
+                        *out_sf_recent = false;
+                    } else {
+                        const uint32_t lf = observed_[sl].last_sf_frame.load(std::memory_order_acquire);
+                        *out_sf_recent = (lf != 0u && cur_frame <= lf + window);
+                    }
+                }
+                return tier;
             }
-            if (cur == 0ull) return false;
+            if (cur == 0ull) break;
             sl = (sl + 1u) & (kObservedSlots - 1u);
         }
-        return false;
+        if (out_sf_recent) *out_sf_recent = false;
+        return 0u;
     }
 
     bool IsObserved(uint64_t guest_va, uint64_t /*cpu_va*/ = 0ull) const {
@@ -127,8 +156,31 @@ public:
     // and the current in-flight frame number `active_frame`.
     // Rebuilds the 512 KiB bloom table ONLY when (cpu_lo, cpu_hi) geometry changes (0 writes in steady state).
     void Publish(const WatchedRange* items, size_t n, bool did_overflow, uint32_t active_frame = 0u) {
-        overflow_.store(did_overflow || n > kMaxWatched, std::memory_order_release);
+        const bool is_ovf = did_overflow || n > kMaxWatched;
+        overflow_.store(is_ovf, std::memory_order_release);
         const size_t use_n = (n <= kMaxWatched) ? n : kMaxWatched;
+
+        // Quick unsorted 128-bit digest of (cpu_lo, cpu_hi, guest_va, byte_off, rel_age):
+        // when identical to the prior frame (and not overflowed), skip memcpy, std::sort,
+        // and the 512 KiB bloom rebuild while keeping latest_active_frame_ fresh for timestamps.
+        uint64_t raw_h0 = 14695981039346656037ull ^ static_cast<uint64_t>(use_n);
+        uint64_t raw_h1 = 0x9e3779b97f4a7c15ull ^ (static_cast<uint64_t>(use_n) * 0xbf58476d1ce4e5b9ull);
+        for (size_t i = 0; i < use_n; ++i) {
+            const auto& it = items[i];
+            const uint32_t rel_age = (active_frame >= it.write_frame) ? (active_frame - it.write_frame) : 0u;
+            const uint64_t k0 = it.cpu_lo ^ (static_cast<uint64_t>(rel_age) << 48);
+            const uint64_t k1 = it.cpu_hi ^ (static_cast<uint64_t>(it.byte_off) << 32);
+            raw_h0 = (raw_h0 ^ k0) * 1099511628211ull;
+            raw_h0 = (raw_h0 ^ k1) * 1099511628211ull;
+            raw_h1 ^= it.guest_va + 0x9e3779b97f4a7c15ull + (raw_h1 << 6) + (raw_h1 >> 2);
+            raw_h1 ^= (k0 ^ (k1 * 0x94d049bb133111ebull));
+            raw_h1 *= 0xbf58476d1ce4e5b9ull;
+        }
+        if (!is_ovf && !last_raw_overflow_ && static_cast<uint32_t>(use_n) == last_raw_count_ &&
+            raw_h0 == last_raw_hash0_ && raw_h1 == last_raw_hash1_) {
+            latest_active_frame_.store(active_frame, std::memory_order_release);
+            return;
+        }
 
         const uint32_t cur = active_buf_.load(std::memory_order_relaxed) & 1u;
         const uint32_t nxt = cur ^ 1u;
@@ -162,6 +214,12 @@ public:
         }
         if (geo_h == 0ull) geo_h = 1ull;
         if (full_h == 0ull) full_h = 1ull;
+
+        latest_active_frame_.store(active_frame, std::memory_order_release);
+        last_raw_hash0_ = raw_h0;
+        last_raw_hash1_ = raw_h1;
+        last_raw_count_ = static_cast<uint32_t>(use_n);
+        last_raw_overflow_ = is_ovf;
 
         const bool geo_changed = (geo_h != last_geo_hash_ || count_[cur] != static_cast<uint32_t>(use_n));
         if (!geo_changed && full_h == last_full_hash_ && buf_frame_[cur] == active_frame) {
@@ -227,10 +285,12 @@ public:
                 if (r.cpu_lo < stop_lo) break;
                 if (cpu_va < r.cpu_hi && probe_hi > r.cpu_lo) {
                     const uint32_t age = (act_f >= r.write_frame) ? (act_f - r.write_frame) : 0u;
+                    const uint32_t latest_f = latest_active_frame_.load(std::memory_order_acquire);
+                    const uint32_t stamp_f = (latest_f >= act_f) ? latest_f : act_f;
                     const uint8_t tier = (age == 0u) ? kTierSameFrame
                                        : (age == 1u) ? kTierPrevFrame
                                                      : kTierAsyncRing;
-                    if (RecordTier(r.guest_va, tier, act_f)) {
+                    if (RecordTier(r.guest_va, tier, stamp_f)) {
                         const uint32_t lc = log_count_.fetch_add(1u, std::memory_order_relaxed);
                         if (lc < 32u) {
                             const uint64_t rel_off = (cpu_va >= r.cpu_lo)
@@ -240,7 +300,7 @@ public:
                                           static_cast<unsigned long long>(r.guest_va),
                                           static_cast<unsigned long long>(rel_off),
                                           static_cast<unsigned long long>(r.cpu_hi - r.cpu_lo),
-                                          age, r.write_frame, act_f, static_cast<unsigned>(tier));
+                                          age, r.write_frame, stamp_f, static_cast<unsigned>(tier));
                         }
                     }
                 }
@@ -311,9 +371,14 @@ private:
     std::atomic<uint32_t> observed_count_{0u};
     std::atomic<bool> observed_overflow_{false};
     std::atomic<bool> overflow_{false};
+    std::atomic<uint32_t> latest_active_frame_{0u};
     std::atomic<uint32_t> log_count_{0u};
     uint64_t last_geo_hash_ = 0ull;
     uint64_t last_full_hash_ = 0ull;
+    uint64_t last_raw_hash0_ = 0ull;
+    uint64_t last_raw_hash1_ = 0ull;
+    uint32_t last_raw_count_ = UINT32_MAX;
+    bool last_raw_overflow_ = false;
 };
 
 } // namespace mariachii::gpu

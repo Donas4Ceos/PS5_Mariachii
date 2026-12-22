@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
 """Select the LLVM runtime sources used by the PS5 release link."""
 from hashlib import file_digest, sha256

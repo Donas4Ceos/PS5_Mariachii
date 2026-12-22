@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include <atomic>
@@ -9,7 +12,7 @@ namespace mariachii::shader {
 struct DescriptorBindingSpec {
     uint32_t binding = 0;
     uint32_t type = 0; // 0=UBO, 1=SSBO, 2=SampledImage, 3=StorageImage, 4=UniformTexelBuf, 5=StorageTexelBuf
-    uint32_t stage_mask = 0; // 1=VS/Task, 2=FS, 4=CS, 8=Mesh(TE)
+    uint32_t stage_mask = 0; // 1=VS/Task, 2=FS, 4=CS, 8=GS/Mesh(TE), 16=TCS, 32=TES
     uint32_t count = 1;
     uint32_t cbuf_index = 0;
     uint32_t cbuf_offset = 0;
@@ -23,11 +26,20 @@ struct DescriptorBindingSpec {
     bool has_secondary = false;
     uint8_t tex_type = 0;   // Shader::TextureType for type 2 (2=Color2D, 3=ColorArray2D, ...)
     bool is_read = false;   // Shader::ImageDescriptor::is_read for type 3 (StorageImage)
+    bool has_adj_cbuf_binding = false; // Precomputed: another direct binding sits at cbuf_offset +4/+8
     uint32_t sec_cbuf_index = 0;
     uint32_t sec_cbuf_offset = 0;
     uint32_t sec_shift_left = 0;
 };
 static_assert(sizeof(DescriptorBindingSpec) == 56);
+
+inline constexpr uint32_t StageMaskToCbufStage(uint32_t stage_mask) {
+    if (stage_mask & 32u) return 4u; // TES
+    if (stage_mask & 16u) return 3u; // TCS
+    if (stage_mask & 8u) return 2u;  // GS / Mesh(TE)
+    if (stage_mask & 2u) return 1u;  // FS
+    return 0u;                       // VS / Task
+}
 
 inline constexpr uint32_t DescriptorArrayElementOffset(uint32_t cbuf_offset, uint32_t element, uint8_t size_shift) {
     return cbuf_offset + (element << (size_shift & 31u));
@@ -91,6 +103,26 @@ struct PtrListFillDesc {
     uint32_t words[16]{};
 };
 
+// Generic IR-detected compute descriptor-table batch copy/fill kernel:
+// Each workgroup `wg` reads a fixed-stride descriptor from c[base_cbuf][wg * stride_bytes]
+// (optionally overflowing to c[overflow_cbuf][(wg - overflow_wg) * stride_bytes] when
+// wg >= overflow_wg): dst_va (u64), src_va_or_fill_u32 (u64), count (u32), op (u32).
+struct BatchTransferSpec {
+    bool valid = false;
+    uint8_t base_cbuf = 0;
+    uint8_t overflow_cbuf = 0xFFu;
+    uint8_t stride_bytes = 32u;
+    uint16_t overflow_wg = 0u;
+    uint8_t dst_offset = 0u;
+    uint8_t src_offset = 8u;
+    uint8_t count_offset = 16u;
+    uint8_t op_offset = 20u;
+    uint8_t vec_bit = 0u;
+    uint8_t fill_bit = 1u;
+    uint8_t tail_shift = 0u;
+    uint32_t tail_mask = 0u;
+};
+
 struct UnboundSsboSlot {
     uint16_t cbuf_index = 0;
     uint32_t cbuf_offset = 0;
@@ -111,10 +143,12 @@ struct Switch2SpirvOutput {
     uint32_t image_count = 0;
     uint32_t native_insns = 0;
     uint32_t lowered_insns = 0;
+    uint32_t invocations = 0;
     bool uses_render_area = false;
     bool uses_rescaling = false;
     bool uses_hmma = false;
     PtrListFillDesc ptr_list_fill{};
+    BatchTransferSpec batch_transfer{};
     char error[128]{};
 };
 
@@ -122,14 +156,21 @@ struct Switch2GraphicsSpirvPair {
     bool ok = false;
     bool f2i_nan_indefinite = false;
     std::vector<uint32_t> vs_spirv;
+    std::vector<uint32_t> tcs_spirv;
+    std::vector<uint32_t> tes_spirv;
     std::vector<uint32_t> gs_spirv;
     std::vector<uint32_t> fs_spirv;
     std::vector<DescriptorBindingSpec> bindings;
     std::vector<std::vector<uint32_t>> handle_programs;
+    uint32_t tcs_invocations = 0;
     uint32_t vs_cbuf_mask = 0;
+    uint32_t tcs_cbuf_mask = 0;
+    uint32_t tes_cbuf_mask = 0;
     uint32_t gs_cbuf_mask = 0;
     uint32_t fs_cbuf_mask = 0;
     uint32_t vs_cbuf_sizes[18]{};
+    uint32_t tcs_cbuf_sizes[18]{};
+    uint32_t tes_cbuf_sizes[18]{};
     uint32_t gs_cbuf_sizes[18]{};
     uint32_t fs_cbuf_sizes[18]{};
     uint32_t frag_color_mask = 0xFFFFFFFFu; // 4-bit RGBA written mask per RT0..RT7
@@ -160,7 +201,7 @@ struct Switch2MeshSpirvBundle {
     uint32_t topology = 4; // 0=Points, 1=Lines, 4=Triangles
     uint32_t payload_stride = 2;
     uint32_t cbuf_sizes[3][18]{}; // Task or standalone mesh, fragment, mesh after task
-    void ResolveConstantRanges(uint32_t (&masks)[3], uint32_t (&sizes)[3][18]) const;
+    void ResolveConstantRanges(uint32_t (&masks)[5], uint32_t (&sizes)[5][18]) const;
     uint32_t frag_color_mask = 0xFFFFFFFFu;
     bool uses_render_area = false;
     bool uses_rescaling = false;
@@ -309,8 +350,10 @@ struct ShaderEnvContext {
     void* translate_user = nullptr;
     const uint8_t* tic_pool_ptr = nullptr;
     uint64_t tic_pool_gpu_va = 0;
-    const uint8_t* cbuf_ptrs[3][18]{}; // [0=VS/Task, 1=FS, 2=Mesh(TE)]
-    uint32_t cbuf_sizes[3][18]{};
+    const uint8_t* cbuf_ptrs[5][18]{}; // [0=VS/Task, 1=FS, 2=GS/Mesh(TE), 3=TCS, 4=TES]
+    uint32_t cbuf_sizes[5][18]{};
+    uint32_t tess_params = 0u;         // Maxwell3D method 0x0C8: Domain[1:0], Spacing[5:4], OutputPrim[9:8]
+    uint32_t patch_vertices = 0u;      // Maxwell3D method 0x373: input patch control points
     uint32_t workgroup_size[3]{64, 1, 1};
     uint32_t shared_mem_size = 0xC000;
     uint32_t local_mem_size = 0;
@@ -318,6 +361,7 @@ struct ShaderEnvContext {
     const uint8_t* mesh_prim_hdr_ptr = nullptr; // 80-byte SPH of geometry passthrough header
     bool depth_zero_to_one = false;
     bool y_negate = false;
+    bool viewport_scale_offset_enabled = true;
     bool has_vtx_attribs = false;
     bool has_hle_draw_params = false;
     uint32_t hle_cb_bank = 0u;
@@ -343,12 +387,14 @@ struct ShaderEnvContext {
     uint32_t xfb_layout[4][32]{};
 };
 
-// Compiles a Switch 2 (VS, [GS], FS) graphics pipeline with unified non-overlapping set 0 descriptor bindings.
+// Compiles a Switch 2 (VS, [TCS, TES], [GS], [FS]) graphics pipeline with unified non-overlapping descriptor bindings.
 Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastmem_base,
                                                            uint64_t vs_cpu_va, uint64_t vs_gpu_va,
                                                            uint64_t fs_cpu_va, uint64_t fs_gpu_va,
                                                            const ShaderEnvContext* env_ctx = nullptr,
-                                                           uint64_t gs_cpu_va = 0, uint64_t gs_gpu_va = 0);
+                                                           uint64_t gs_cpu_va = 0, uint64_t gs_gpu_va = 0,
+                                                           uint64_t tcs_cpu_va = 0, uint64_t tcs_gpu_va = 0,
+                                                           uint64_t tes_cpu_va = 0, uint64_t tes_gpu_va = 0);
 
 // Compiles a Switch 2 ([Task], Mesh, Fragment) pipeline using Compute-Mesh Emulation (RDNA2-safe!).
 Switch2MeshSpirvBundle CompileSwitch2MeshBundleToSpirv(const uint8_t* fastmem_base,

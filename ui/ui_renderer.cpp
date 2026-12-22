@@ -1,8 +1,12 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "ui/ui_renderer.h"
 #include "ui/assets.h"
 #include "ui/avatars.h"
 #include "ui/creator.h"
 #include "ui/library.h"
+#include "ui/jardin_keyboard.h"
 #include "platform/ps5/log.h"
 #include "ui/generated/font_atlas.h"
 #include "ui/generated/mariachii_logo.h"
@@ -380,6 +384,8 @@ bool UiRenderer::Init(gpu::VkContext* ctx) {
     // The loader and optional full overlay share this mark after menu images are released.
     std::vector<uint8_t> mark;
     if (ReadAsset(kXMark, mark)) DecodeAndUpload(mark.data(), mark.size(), nullptr, 96, kXMarkTexId);
+    // The settings picker and the in-game HUD share a single resident sprite sheet.
+    if (ReadAsset("overlay.png", mark)) DecodeAndUpload(mark.data(), mark.size(), nullptr, 640, kOverlayTexId);
     platform::Log("ui_ren: init OK | RADV 1.4 SDF UI engine ready (font=%ux%u logo=%ux%u)",
                   gen::kFontAtlasW, gen::kFontAtlasH, logo_w_, logo_h_);
     return true;
@@ -469,7 +475,8 @@ void UiRenderer::ClearDynamicTextures(int32_t keep, int32_t wheel, int32_t backg
         textures_[i] = {};
     }
     tex_cache_.clear();
-    first_cover_ = next_free_tex_ = keep > kXMarkTexId ? static_cast<uint32_t>(keep + 1) : kFirstDynamic;
+    first_cover_ = next_free_tex_ = keep >= static_cast<int32_t>(kFirstDynamic)
+                                      ? static_cast<uint32_t>(keep + 1) : kFirstDynamic;
 }
 
 bool UiRenderer::CreateTexture(int32_t slot_id, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage) {
@@ -855,7 +862,8 @@ void UiRenderer::CloseStudio() {
     draw_studio_ = studio_loaded_ = false;
 }
 
-void UiRenderer::BeginBuild() {
+void UiRenderer::BeginBuild(bool rtl) {
+    rtl_ = rtl;
     draw_studio_ = false;
     blur_ = false;
     queued_.clear();
@@ -874,9 +882,12 @@ void UiRenderer::SetBackground(float time_sec, const float accent_a[3], const fl
     bg_push_[7] = intensity;
 }
 
-void UiRenderer::PushQuad(int32_t tex_id, const UiInstance& inst) {
+void UiRenderer::PushQuad(int32_t tex_id, const UiInstance& inst, bool glyph) {
     if (queued_.size() >= kMaxInstances) return;
     queued_.push_back({tex_id, inst});
+    // Move whole elements, keeping the pixels in flags, logos and artwork intact.
+    // Glyph positions have already been resolved together as one text run.
+    if (rtl_ && !glyph) queued_.back().inst.rect[0] = LayoutX(inst.rect[0] + inst.rect[2]);
 }
 
 void UiRenderer::DrawRect(float x, float y, float w, float h, float radius, Color fill, Color border, float border_px) {
@@ -893,6 +904,7 @@ void UiRenderer::DrawRect(float x, float y, float w, float h, float radius, Colo
 
 void UiRenderer::DrawGradientRect(float x, float y, float w, float h, float radius, Color c0, Color c1,
                                   float dir, float stop) {
+    if (rtl_ && dir == 1.f) std::swap(c0, c1);
     UiInstance q{};
     q.rect[0] = x; q.rect[1] = y; q.rect[2] = w; q.rect[3] = h;
     q.color0[0] = c0.r; q.color0[1] = c0.g; q.color0[2] = c0.b; q.color0[3] = c0.a;
@@ -937,6 +949,10 @@ Color UiRenderer::Dominant(int32_t id) const {
 }
 
 void UiRenderer::TransformFrom(size_t mark, float alpha, float dx, float dy, float scale, float cx, float cy) {
+    if (rtl_) {
+        cx = LayoutX(cx);
+        dx = -dx;
+    }
     alpha = std::clamp(alpha, 0.f, 1.f);
     if (!alpha) {
         if (mark < queued_.size()) queued_.resize(mark);
@@ -967,6 +983,28 @@ void UiRenderer::DrawPetal(float x, float y, float size, float angle, Color colo
     q.params[1] = angle;
     q.params[3] = 10.f;
     PushQuad(kFontTexId, q);
+}
+
+void UiRenderer::DrawGardenEdges(float time, float first_y, int count, Color leaf, Color bud, Color gold) {
+    for (int side = 0; side < 2; ++side) {
+        const float edge = side ? 1920 : 0, dir = side ? -1 : 1;
+        for (int i = 0; i < count; ++i) {
+            const float y = first_y + i * 48;
+            const float phase = std::sin(i * .63f + time * .34f);
+            const float x = edge + dir * (12 + 15 * phase);
+            if (i % 4) {
+                DrawPetal(x, y, 107, dir * (i % 2 ? .84f : 1.84f) + phase * .12f,
+                          leaf.WithAlpha(.28f + .05f * (i % 3)), true);
+            } else {
+                for (int j = 0; j < 6; ++j) {
+                    const float a = j * 1.0472f + .05f * phase;
+                    DrawRect(x + 19 * std::cos(a) - 12.5f, y + 19 * std::sin(a) - 12.5f,
+                             25, 25, 12.5f, bud.WithAlpha(.56f));
+                }
+                DrawRect(x - 9.5f, y - 9.5f, 19, 19, 9.5f, gold);
+            }
+        }
+    }
 }
 
 void UiRenderer::DrawHills(float x, float y, float w, float h, Color far, Color near) {
@@ -1088,6 +1126,8 @@ bool UiRenderer::HasTitleGlyph(uint32_t codepoint) const {
 }
 
 bool UiRenderer::HasGlyphs(const char* text) const {
+    VisualLine line;
+    text = title_font_.Layout(text, line);
     while (*text) {
         const auto glyph = NextGlyph(text);
         if (glyph >= 0x10000 && !title_font_.glyphs.contains(glyph - 0x10000)) return false;
@@ -1103,7 +1143,22 @@ void UiRenderer::PrepareTitles(const GameLibrary& lib, unsigned interface_langua
     const auto cjk = [](unsigned n) { return n == 2 || (n >= 12 && n <= 14); };
     next.language = cjk(ui) ? ui : 0;
     std::bitset<65536> seen;
-    auto collect = [&](const char* p) {
+    // An ellipsis can change a medial letter to a final form, even when
+    // only the library title is Arabic and the menus use another language.
+    bool arabic_forms = false;
+    auto include_arabic = [&] {
+        arabic_forms = true;
+        for (uint32_t cp = 0xfe80; cp <= 0xfefc && next.codes.size() < 4096; ++cp) {
+            if (seen[cp]) continue;
+            seen[cp] = true;
+            next.codes.push_back(cp);
+        }
+    };
+    if (IsRtl(interface_language)) include_arabic();
+    auto collect = [&](const char* text, bool permanent = false) {
+        VisualLine line;
+        const char* p = line.Layout(text);
+        const bool cache = permanent && p != text;
         while (*p && next.codes.size() < 4096) {
             auto glyph = NextGlyph(p);
             if (glyph < 0x10000) continue;
@@ -1112,14 +1167,26 @@ void UiRenderer::PrepareTitles(const GameLibrary& lib, unsigned interface_langua
                 seen[cp] = true;
                 next.codes.push_back(cp);
             }
+            if (!permanent && !arabic_forms && cp >= 0xfe80 && cp <= 0xfefc) include_arabic();
         }
+        if (cache) next.labels.emplace(text, std::move(line));
     };
-    collect(locale.native);
-    collect(GameChoice(game_language).native);
-    EachLabel(interface_language, collect);
+    collect(locale.native, true);
+    // Pre-bake the keyboard with the library. Opening it during gameplay must
+    // never wait for a font upload or depend on the interface's language.
+    JardinKeyboard keys;
+    std::u16string alphabet;
+    for (keys.page = 0; keys.page < JardinKeyboard::Pages; ++keys.page) {
+        for (auto shift : {JardinKeyboard::Shift::Off, JardinKeyboard::Shift::Locked}) {
+            keys.shift = shift;
+            for (int i = 0; i < JardinKeyboard::ShiftKey; ++i) alphabet += keys.Character(i);
+        }
+    }
+    collect(KeyboardUtf8(alphabet).c_str());
+    collect(GameChoice(game_language).native, true);
+    EachLabel(interface_language, [&](const char* label) { collect(label, true); });
     if (show_language_picker) {
-        for (const auto& lang : kInterfaceLanguages) collect(lang.native);
-        for (unsigned i = 0; i < loader::kControlSlots; ++i) collect(GameChoice(i).native);
+        for (const auto& lang : kInterfaceLanguages) collect(lang.native, true);
     }
     for (const auto& t : lib.Entries()) collect(t.title.c_str());
     for (const auto& t : lib.Entries()) {
@@ -1129,7 +1196,10 @@ void UiRenderer::PrepareTitles(const GameLibrary& lib, unsigned interface_langua
         collect(t.details.overview.c_str());
     }
     std::sort(next.codes.begin(), next.codes.end());
-    if (next.codes == title_font_.codes && next.language == title_font_.language) return;
+    if (next.codes == title_font_.codes && next.language == title_font_.language) {
+        title_font_.labels = std::move(next.labels);
+        return;
+    }
     std::vector<uint8_t> pixels;
     if (next.codes.empty()) {
         ReleaseImage(kTitleFontTexId);
@@ -1146,6 +1216,8 @@ void UiRenderer::PrepareTitles(const GameLibrary& lib, unsigned interface_langua
 
 float UiRenderer::MeasureText(const char* text, float px_size, bool bold) const {
     if (!text || !text[0]) return 0.0f;
+    VisualLine line;
+    text = title_font_.Layout(text, line);
     const auto font = SelectFont(px_size, bold);
     const float scale = px_size / font.size;
     float w = 0.0f;
@@ -1161,13 +1233,45 @@ void UiRenderer::DrawText(float x, float y, const char* text, float px_size, Col
     const float inv_w = 1.0f / static_cast<float>(gen::kFontAtlasW);
     const float inv_h = 1.0f / static_cast<float>(gen::kFontAtlasH);
 
-    // Optional ellipsis truncation when max_w > 0
+    if (rtl_) {
+        x = LayoutX(x);
+        if (align != TextAlign::Center)
+            align = align == TextAlign::Left ? TextAlign::Right : TextAlign::Left;
+    }
+    VisualLine line;
     std::string truncated;
-    const char* s = text;
-    if (max_w > 0.0f && MeasureText(text, px_size, bold) > max_w) {
+    const char* s = title_font_.Layout(text, line);
+    auto measure = [&](const char* p) {
+        float width = 0;
+        while (*p) width += Advance(p, font, title_font_, scale, px_size);
+        return width;
+    };
+    float tw = max_w > 0 || align != TextAlign::Left ? measure(s) : 0;
+    if (max_w > 0 && tw > max_w && line.rtl) {
+        // Shorten the logical text, then rejoin its letters. Cropping the
+        // visual string leaves a broken join and can split a mixed run.
+        std::vector<size_t> ends{0};
+        for (const char* p = text; *p;) {
+            NextGlyph(p);
+            ends.push_back(p - text);
+        }
+        auto prefix = [&](size_t count) {
+            truncated.assign(text, ends[count]);
+            truncated += "...";
+            return line.Layout(truncated.c_str());
+        };
+        size_t first = 0, last = ends.size() - 1;
+        while (first < last) {
+            const auto mid = (first + last + 1) / 2;
+            if (measure(prefix(mid)) <= max_w) first = mid;
+            else last = mid - 1;
+        }
+        s = prefix(first);
+        tw = measure(s);
+    } else if (max_w > 0.0f && tw > max_w) {
         const float ell_w = MeasureText("...", px_size, bold);
         float cur = 0.0f;
-        for (const char* p = text; *p;) {
+        for (const char* p = s; *p;) {
             const char* begin = p;
             const float adv = Advance(p, font, title_font_, scale, px_size);
             if (cur + adv + ell_w > max_w) break;
@@ -1176,11 +1280,11 @@ void UiRenderer::DrawText(float x, float y, const char* text, float px_size, Col
         }
         truncated += "...";
         s = truncated.c_str();
+        tw = measure(s);
     }
 
     float pen_x = x;
     if (align != TextAlign::Left) {
-        const float tw = MeasureText(s, px_size, bold);
         if (align == TextAlign::Center) pen_x -= tw * 0.5f;
         else if (align == TextAlign::Right) pen_x -= tw;
     }
@@ -1198,7 +1302,7 @@ void UiRenderer::DrawText(float x, float y, const char* text, float px_size, Col
                 q.uv[0] = ext->u0; q.uv[1] = ext->v0; q.uv[2] = ext->u1; q.uv[3] = ext->v1;
                 q.color0[0] = color.r; q.color0[1] = color.g; q.color0[2] = color.b; q.color0[3] = color.a;
                 q.params[3] = 3.f;
-                PushQuad(kTitleFontTexId, q);
+                PushQuad(kTitleFontTexId, q, true);
             }
             pen_x += ext->advance * px_size;
             continue;
@@ -1216,7 +1320,7 @@ void UiRenderer::DrawText(float x, float y, const char* text, float px_size, Col
             q.uv[3] = static_cast<float>(g.y1) * inv_h;
             q.color0[0] = color.r; q.color0[1] = color.g; q.color0[2] = color.b; q.color0[3] = color.a;
             q.params[3] = 3.0f; // mode 3: font glyph
-            PushQuad(kFontTexId, q);
+            PushQuad(kFontTexId, q, true);
         }
         pen_x += g.advance * scale;
     }
@@ -1313,7 +1417,7 @@ void UiRenderer::DrawCoverBackground(int32_t id, float center_x) {
     UiInstance q{};
     q.rect[2] = kVirtualW;
     q.rect[3] = 840;
-    q.uv[0] = .5f - center_x / w;
+    q.uv[0] = .5f - LayoutX(center_x) / w;
     q.uv[1] = .5f - 342.f / h;
     q.uv[2] = q.uv[0] + q.rect[2] / w;
     q.uv[3] = q.uv[1] + q.rect[3] / h;
@@ -1433,7 +1537,47 @@ void UiRenderer::RecordMenu(VkCommandBuffer cb, VkImageView swap_view, uint32_t 
     paint(swap_view, ctx_->swapchain_extent.width, ctx_->swapchain_extent.height, first, runs.end());
 }
 
-bool UiRenderer::PresentStandaloneFrame(const char* capture_ppm_path) {
+void UiRenderer::RecordGameBackdrop(VkCommandBuffer cb, VkImage target, const GameBackdrop& game) {
+    const auto extent = ctx_->swapchain_extent;
+    VkImageMemoryBarrier barriers[2]{};
+    for (auto& b : barriers) {
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    auto& src = barriers[0];
+    src.image = game.image;
+    src.oldLayout = game.layout;
+    src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    src.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    auto& dst = barriers[1];
+    dst.image = target;
+    dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 2, barriers);
+    VkImageBlit blit{};
+    blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    const int height = static_cast<int>(game.height);
+    blit.srcOffsets[0] = {0, game.flip ? height : 0, 0};
+    blit.srcOffsets[1] = {static_cast<int>(game.width), game.flip ? 0 : height, 1};
+    blit.dstOffsets[1] = {static_cast<int>(extent.width), static_cast<int>(extent.height), 1};
+    ctx_->CmdBlitImage(cb, game.image, src.newLayout, target, dst.newLayout, 1, &blit, VK_FILTER_LINEAR);
+    std::swap(src.oldLayout, src.newLayout);
+    src.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    src.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    dst.oldLayout = dst.newLayout;
+    dst.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    dst.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    dst.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 0, nullptr, 0, nullptr, 2, barriers);
+}
+
+bool UiRenderer::PresentStandaloneFrame(const char* capture_ppm_path, const GameBackdrop* backdrop,
+                                        std::vector<uint8_t>* capture, uint32_t scale) {
     if (!initialized_ || !ctx_ || !ctx_->has_swapchain) return false;
     const uint32_t slot = standalone_slot_;
     standalone_slot_ = (standalone_slot_ + 1u) % kFrameSlots;
@@ -1459,32 +1603,36 @@ bool UiRenderer::PresentStandaloneFrame(const char* capture_ppm_path) {
     const uint32_t W = ctx_->swapchain_extent.width;
     const uint32_t H = ctx_->swapchain_extent.height;
 
-    VkImageMemoryBarrier to_att{}; to_att.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    to_att.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    to_att.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    to_att.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    to_att.image = swap_img;
-    to_att.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &to_att);
-
-    RecordMenu(cb, swap_view, slot);
+    if (backdrop && backdrop->image) {
+        RecordGameBackdrop(cb, swap_img, *backdrop);
+        RecordOverlayPass(cb, swap_view, W, H, slot);
+    } else {
+        VkImageMemoryBarrier to_att{}; to_att.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_att.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        to_att.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        to_att.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        to_att.image = swap_img;
+        to_att.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &to_att);
+        RecordMenu(cb, swap_view, slot);
+    }
 
     gpu::DeviceBumpBuffer rb_buf;
 #ifdef MARIACHII_PUBLIC_BUILD
     constexpr bool do_cap = false;
 #else
-    const bool do_cap = (capture_ppm_path != nullptr && capture_ppm_path[0] != '\0');
+    const bool do_cap = capture || (capture_ppm_path != nullptr && capture_ppm_path[0] != '\0');
 #endif
     if (do_cap && rb_buf.Init(ctx_, static_cast<size_t>(W) * H * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
         VkImageMemoryBarrier to_src{}; to_src.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        to_src.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        to_src.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         to_src.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         to_src.image = swap_img;
         to_src.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0, 0, nullptr, 0, nullptr, 1, &to_src);
 
         VkBufferImageCopy cp{};
@@ -1502,12 +1650,12 @@ bool UiRenderer::PresentStandaloneFrame(const char* capture_ppm_path) {
                                  0, 0, nullptr, 0, nullptr, 1, &to_pres);
     } else {
         VkImageMemoryBarrier to_pres{}; to_pres.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        to_pres.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        to_pres.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         to_pres.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         to_pres.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         to_pres.image = swap_img;
         to_pres.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                                  0, 0, nullptr, 0, nullptr, 1, &to_pres);
     }
 
@@ -1525,7 +1673,9 @@ bool UiRenderer::PresentStandaloneFrame(const char* capture_ppm_path) {
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &pres_sem;
 
+    ctx_->LockQueue();
     if (ctx_->QueueSubmit(ctx_->graphics_queue, 1, &si, fences_[slot]) != VK_SUCCESS) {
+        ctx_->UnlockQueue();
         rb_buf.Shutdown();
         return false;
     }
@@ -1538,15 +1688,16 @@ bool UiRenderer::PresentStandaloneFrame(const char* capture_ppm_path) {
     pi.pImageIndices = &swap_idx;
 
 #ifndef MARIACHII_HOST_BUILD
-    if (!flip_thread_pinned_) {
+    if (!flip_thread_pinned_ && !backdrop) {
         // Ensure wsi_common_videoout's flip thread spawns on CPU 5 at realtime priority 350!
         scePthreadSetaffinity(pthread_self(), 1ull << 5);
         scePthreadSetprio(pthread_self(), 350);
     }
 #endif
     const bool ok = (ctx_->QueuePresentKHR(ctx_->graphics_queue, &pi) == VK_SUCCESS);
+    ctx_->UnlockQueue();
 #ifndef MARIACHII_HOST_BUILD
-    if (!flip_thread_pinned_) {
+    if (!flip_thread_pinned_ && !backdrop) {
         scePthreadSetaffinity(pthread_self(), 0x1FFFull);
         scePthreadSetprio(pthread_self(), 700);
         flip_thread_pinned_ = true;
@@ -1555,17 +1706,24 @@ bool UiRenderer::PresentStandaloneFrame(const char* capture_ppm_path) {
 
     if (do_cap && rb_buf.MappedBase() != nullptr) {
         ctx_->WaitFence(fences_[slot]);
-        if (FILE* f = std::fopen(capture_ppm_path, "wb")) {
-            const uint32_t sw = W / 2u;
-            const uint32_t sh = H / 2u;
-            std::fprintf(f, "P6\n%u %u\n255\n", sw, sh);
+        FILE* f = capture_ppm_path ? std::fopen(capture_ppm_path, "wb") : nullptr;
+        if (capture || f) {
+            const uint32_t step = std::clamp(scale, 1u, 3u);
+            const uint32_t sw = W / step, sh = H / step;
+            char header[64];
+            const int len = std::snprintf(header, sizeof(header), "P6\n%u %u\n255\n", sw, sh);
+            if (f) std::fwrite(header, 1, len, f);
+            if (capture) {
+                capture->reserve(len + sw * sh * 3u);
+                capture->assign(header, header + len);
+            }
             const auto* px = reinterpret_cast<const uint32_t*>(rb_buf.MappedBase());
             const bool is_bgra = (ctx_->swapchain_format == VK_FORMAT_B8G8R8A8_UNORM ||
                                   ctx_->swapchain_format == VK_FORMAT_B8G8R8A8_SRGB);
             std::vector<uint8_t> row(sw * 3u);
             for (uint32_t y = 0; y < sh; ++y) {
                 for (uint32_t x = 0; x < sw; ++x) {
-                    const uint32_t v = px[static_cast<size_t>(y * 2u) * W + (x * 2u)];
+                    const uint32_t v = px[static_cast<size_t>(y * step) * W + x * step];
                     const uint8_t c0 = static_cast<uint8_t>(v & 0xFFu);
                     const uint8_t c1 = static_cast<uint8_t>((v >> 8) & 0xFFu);
                     const uint8_t c2 = static_cast<uint8_t>((v >> 16) & 0xFFu);
@@ -1573,10 +1731,13 @@ bool UiRenderer::PresentStandaloneFrame(const char* capture_ppm_path) {
                     row[x * 3u + 1u] = c1;
                     row[x * 3u + 2u] = is_bgra ? c0 : c2;
                 }
-                std::fwrite(row.data(), 1, row.size(), f);
+                if (f) std::fwrite(row.data(), 1, row.size(), f);
+                if (capture) capture->insert(capture->end(), row.begin(), row.end());
             }
-            std::fclose(f);
-            platform::Log("ui_ren: captured %s (%ux%u)", capture_ppm_path, sw, sh);
+            if (f) {
+                std::fclose(f);
+                platform::Log("ui_ren: captured %s (%ux%u)", capture_ppm_path, sw, sh);
+            }
         }
         rb_buf.Shutdown();
         fence_submitted_[slot] = false;

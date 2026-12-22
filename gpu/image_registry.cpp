@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "gpu/image_registry.h"
 #include "gpu/tegra_regs.h"
 
@@ -103,10 +106,40 @@ bool IsIntegerVkFormat(VkFormat fmt) {
     }
 }
 
+bool Is32BitMutableColorFormat(VkFormat fmt) {
+    switch (fmt) {
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SNORM:
+    case VK_FORMAT_R8G8B8A8_USCALED: case VK_FORMAT_R8G8B8A8_SSCALED:
+    case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SNORM:
+    case VK_FORMAT_B8G8R8A8_USCALED: case VK_FORMAT_B8G8R8A8_SSCALED:
+    case VK_FORMAT_B8G8R8A8_UINT: case VK_FORMAT_B8G8R8A8_SINT: case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_A8B8G8R8_UNORM_PACK32: case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+    case VK_FORMAT_A8B8G8R8_USCALED_PACK32: case VK_FORMAT_A8B8G8R8_SSCALED_PACK32:
+    case VK_FORMAT_A8B8G8R8_UINT_PACK32: case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+    case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UINT_PACK32:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_SNORM_PACK32:
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_A2B10G10R10_SINT_PACK32:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+    case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SNORM:
+    case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16_SFLOAT:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool SurfaceFmtCompatible(VkFormat slot_fmt, bool slot_is_srgb, VkFormat want_fmt,
                           uint32_t tic_fmt, bool for_storage,
-                          bool has_r32_uint, bool has_e5b9g9r9) {
+                          bool has_r32_uint, bool has_e5b9g9r9,
+                          bool has_mutable_4bpp) {
     if (want_fmt == VK_FORMAT_R32_UINT && has_r32_uint && SurfaceFormatBpp(slot_fmt) == 4u) {
+        return true;
+    }
+    if (has_mutable_4bpp && !for_storage && want_fmt != VK_FORMAT_UNDEFINED &&
+        Is32BitMutableColorFormat(slot_fmt) && Is32BitMutableColorFormat(want_fmt)) {
         return true;
     }
     if (slot_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
@@ -122,17 +155,20 @@ bool SurfaceFmtCompatible(VkFormat slot_fmt, bool slot_is_srgb, VkFormat want_fm
 void ImageRegistry::Clear() {
     entries_.clear();
     std::memset(va_bloom_, 0, sizeof(va_bloom_));
+    std::memset(cpu_va_bloom_, 0, sizeof(cpu_va_bloom_));
     min_va_ = 0;
     max_end_ = 0;
+    has_cpu_va_ = false;
 }
 
 void ImageRegistry::AddRt(uint16_t slot, uint64_t gpu_va, uint32_t width, uint32_t height,
                           VkFormat vk_fmt, bool is_srgb, uint64_t last_used_frame,
                           bool has_unorm, bool has_e5b9g9r9, bool has_r32_uint, bool supports_storage,
-                          uint64_t last_render_frame) {
+                          uint64_t last_render_frame, uint64_t cpu_va) {
     if (gpu_va < 0x100000ull || width == 0u || height == 0u) return;
     Entry e{};
     e.gpu_va = gpu_va;
+    e.cpu_va = cpu_va;
     const uint32_t bpp = SurfaceFormatBpp(vk_fmt);
     const uint64_t bytes = ComputeBlockLinearSurfaceBytes(width, height, 1u, 1u, 1u, bpp, 16u, 1u, 0ull);
     e.end_va = gpu_va + bytes;
@@ -190,10 +226,11 @@ void ImageRegistry::AddVol(uint16_t slot, uint64_t gpu_va, uint32_t width, uint3
                            uint32_t tex_type, uint64_t layer_stride, uint64_t face_bytes,
                            VkFormat vk_fmt, uint64_t last_used_frame,
                            bool has_cube_view, bool has_cube_array_view, uint8_t mip_view_mask,
-                           const uint32_t* mip_offsets) {
+                           const uint32_t* mip_offsets, uint64_t cpu_va, bool is_4bpp_mutable) {
     if (gpu_va < 0x100000ull || width == 0u || height == 0u) return;
     Entry e{};
     e.gpu_va = gpu_va;
+    e.cpu_va = cpu_va;
     const uint32_t bpp = SurfaceFormatBpp(vk_fmt);
     const uint32_t d = (tex_type == 2u) ? ((depth > 0u) ? depth : 1u) : 1u;
     const uint32_t lyr = (array_layers > 0u) ? array_layers : 1u;
@@ -230,6 +267,7 @@ void ImageRegistry::AddVol(uint16_t slot, uint64_t gpu_va, uint32_t width, uint3
     e.kind = SurfaceKind::Vol;
     e.flags = (has_cube_view ? kFlagHasCube : 0u) |
               (has_cube_array_view ? kFlagHasCubeArray : 0u) |
+              (is_4bpp_mutable ? kFlagHasMutable4Bpp : 0u) |
               kFlagSupportsStorage;
     e.mip_view_mask = mip_view_mask;
     entries_.push_back(e);
@@ -237,6 +275,8 @@ void ImageRegistry::AddVol(uint16_t slot, uint64_t gpu_va, uint32_t width, uint3
 
 void ImageRegistry::Finalize() {
     std::memset(va_bloom_, 0, sizeof(va_bloom_));
+    std::memset(cpu_va_bloom_, 0, sizeof(cpu_va_bloom_));
+    has_cpu_va_ = false;
     if (entries_.empty()) {
         min_va_ = 0;
         max_end_ = 0;
@@ -252,6 +292,10 @@ void ImageRegistry::Finalize() {
         if (e.end_va > running_max) running_max = e.end_va;
         e.prefix_max_end = running_max;
         BloomAdd(va_bloom_, e.gpu_va);
+        if (e.cpu_va >= 0x100000ull) {
+            BloomAdd(cpu_va_bloom_, e.cpu_va);
+            has_cpu_va_ = true;
+        }
         if (e.kind == SurfaceKind::Vol) {
             if (e.tex_type == 8u && e.array_layers == 12u) {
                 BloomAdd(va_bloom_, e.gpu_va + 0x84000ull);
@@ -346,14 +390,26 @@ SurfaceMatch ImageRegistry::Find(const SurfaceQuery& q) const {
                     vv = SurfaceViewVariant::VolMip;
                     vm = static_cast<uint8_t>(q.single_mip);
                 }
+                // Never allow compressed TICs (non-zero tic_fmt whose TicFormatToRtVk is UNDEFINED)
+                // to falsely alias an uncompressed 2D volume slot.
+                if (e_is_2d && q.want_vk_fmt == VK_FORMAT_UNDEFINED && q.tic_fmt != 0u) {
+                    continue;
+                }
+                const bool has_mut4 = (e.flags & kFlagHasMutable4Bpp) != 0u;
                 const bool vfmt_ok = SurfaceFmtCompatible(e.vk_fmt, (e.flags & kFlagIsSrgb) != 0u,
                                                           q.want_vk_fmt, q.tic_fmt, false,
                                                           (e.flags & kFlagHasR32Uint) != 0u,
-                                                          (e.flags & kFlagHasE5B9G9R9) != 0u);
+                                                          (e.flags & kFlagHasE5B9G9R9) != 0u,
+                                                          has_mut4);
                 if (e_is_2d && !vfmt_ok && q.want_vk_fmt != VK_FORMAT_UNDEFINED &&
                     (IsIntegerVkFormat(e.vk_fmt) != IsIntegerVkFormat(q.want_vk_fmt) ||
                      SurfaceFormatBpp(e.vk_fmt) != SurfaceFormatBpp(q.want_vk_fmt))) {
                     continue;
+                }
+                if (vv == SurfaceViewVariant::Default && has_mut4 &&
+                    q.want_vk_fmt != VK_FORMAT_UNDEFINED && q.want_vk_fmt != e.vk_fmt &&
+                    Is32BitMutableColorFormat(e.vk_fmt) && Is32BitMutableColorFormat(q.want_vk_fmt)) {
+                    vv = SurfaceViewVariant::FormatAlias;
                 }
                 if (!e_is_2d || (e.width == q.width && e.height == q.height)) {
                     const bool better = (best_vol_primary < 0) ||
@@ -381,11 +437,17 @@ SurfaceMatch ImageRegistry::Find(const SurfaceQuery& q) const {
             } else if (e.mip_levels > 1u && e.mip_view_mask != 0u && e.tex_type != 2u &&
                        ((e.tex_type == 1u || e.tex_type == 7u) ? (q.tex_type == 1u || q.tex_type == 7u) : (q.tex_type == 5u))) {
                 const uint64_t rel = q.gpu_va - e.gpu_va;
+                const bool e_sub_is_2d = (e.tex_type == 1u || e.tex_type == 7u);
+                if (e_sub_is_2d && q.want_vk_fmt == VK_FORMAT_UNDEFINED && q.tic_fmt != 0u) {
+                    continue;
+                }
+                const bool has_mut4 = (e.flags & kFlagHasMutable4Bpp) != 0u;
                 const bool vfmt_ok = SurfaceFmtCompatible(e.vk_fmt, (e.flags & kFlagIsSrgb) != 0u,
                                                           q.want_vk_fmt, q.tic_fmt, false,
                                                           (e.flags & kFlagHasR32Uint) != 0u,
-                                                          (e.flags & kFlagHasE5B9G9R9) != 0u);
-                if ((e.tex_type == 1u || e.tex_type == 7u) && !vfmt_ok && q.want_vk_fmt != VK_FORMAT_UNDEFINED &&
+                                                          (e.flags & kFlagHasE5B9G9R9) != 0u,
+                                                          has_mut4);
+                if (e_sub_is_2d && !vfmt_ok && q.want_vk_fmt != VK_FORMAT_UNDEFINED &&
                     (IsIntegerVkFormat(e.vk_fmt) != IsIntegerVkFormat(q.want_vk_fmt) ||
                      SurfaceFormatBpp(e.vk_fmt) != SurfaceFormatBpp(q.want_vk_fmt))) {
                     continue;
@@ -420,9 +482,31 @@ SurfaceMatch ImageRegistry::Find(const SurfaceQuery& q) const {
             const bool fmt_ok = SurfaceFmtCompatible(e.vk_fmt, is_srgb, q.want_vk_fmt, q.tic_fmt,
                                                      q.for_storage, has_r32, has_e5);
             const uint32_t bpp = SurfaceFormatBpp(e.vk_fmt);
-            const uint32_t score = (q.width > 0u && q.height > 0u)
-                                       ? GobPaddedDimScore(e.width, e.height, q.width, q.height, bpp)
-                                       : 0u;
+            uint32_t score = (q.width > 0u && q.height > 0u)
+                                 ? GobPaddedDimScore(e.width, e.height, q.width, q.height, bpp)
+                                 : 0u;
+            if (score >= 256u && !q.for_storage && q.want_vk_fmt != VK_FORMAT_UNDEFINED &&
+                q.width > 0u && q.height > 0u && fmt_ok) {
+                // Shader-based MSAA resolve TICs sample a logical-sized RT at its physical MSAA
+                // footprint (2x1, 2x2, or 4x2). Require an explicit uncompressed RT format
+                // (never block-compressed BC/ASTC where want_vk_fmt == VK_FORMAT_UNDEFINED) and
+                // tight height padding (<= 16 px) so GPU-baked BC RTs never falsely match.
+                constexpr uint8_t kMsaaShifts[3][2] = {{1u, 1u}, {1u, 0u}, {2u, 1u}};
+                for (const auto& sh : kMsaaShifts) {
+                    if ((q.width & ((1u << sh[0]) - 1u)) != 0u ||
+                        (q.height & ((1u << sh[1]) - 1u)) != 0u) continue;
+                    const uint32_t lw = q.width >> sh[0];
+                    const uint32_t lh = q.height >> sh[1];
+                    if (lw == 0u || lh == 0u) continue;
+                    const uint32_t dh = (e.height > lh) ? (e.height - lh) : (lh - e.height);
+                    if (dh > 16u) continue;
+                    const uint32_t ms = GobPaddedDimScore(e.width, e.height, lw, lh, bpp);
+                    if (ms < 128u) {
+                        score = ms + 128u;
+                        break;
+                    }
+                }
+            }
             if (score >= 256u) continue;
             if (q.for_storage) {
                 if (!fmt_ok) continue;
@@ -462,8 +546,16 @@ SurfaceMatch ImageRegistry::Find(const SurfaceQuery& q) const {
             const uint16_t sub_lyr = 0u;
             const uint32_t bpp = (e.vk_fmt == VK_FORMAT_D16_UNORM) ? 2u : 4u;
             const uint32_t score = GobPaddedDimScore(e.width, e.height, q.width, q.height, bpp);
-            if (best_depth < 0 || score < best_depth_score ||
-                (score == best_depth_score && e.last_used_frame > best_depth_frame)) {
+            const bool cur_compat = (score < 256u);
+            const bool best_compat = (best_depth >= 0 && best_depth_score < 256u);
+            const bool better_depth =
+                (best_depth < 0) ||
+                (cur_compat && !best_compat) ||
+                (cur_compat && best_compat && e.last_used_frame > best_depth_frame) ||
+                (cur_compat && best_compat && e.last_used_frame == best_depth_frame && score < best_depth_score) ||
+                (!cur_compat && !best_compat && (score < best_depth_score ||
+                 (score == best_depth_score && e.last_used_frame > best_depth_frame)));
+            if (better_depth) {
                 best_depth = static_cast<int>(e.slot);
                 best_depth_score = score;
                 best_depth_frame = e.last_used_frame;
@@ -475,9 +567,239 @@ SurfaceMatch ImageRegistry::Find(const SurfaceQuery& q) const {
         }
     }
 
+    const bool want_depth_tic = tegra::IsDepthStencilTicFormat(q.tic_fmt);
     // Priority order matches Switch 2 surface hierarchy:
-    // 1. Primary Vol (non-2D or exact-dim 2D volume) -> 2. Rt -> 3. Fallback Vol / Sub-mip -> 4. Depth
+    // 1. Depth-stencil TIC format (0x29..0x3E) with live Depth -> 2. Primary Vol -> 3. Rt -> 4. Fallback Vol -> 5. Depth
+    if (best_depth >= 0 && want_depth_tic && best_depth_frame >= best_rt_render_frame) {
+        out.matched = true;
+        out.kind = SurfaceKind::Depth;
+        out.slot = static_cast<uint16_t>(best_depth);
+        out.sub_layer = best_depth_layer;
+        out.view = best_depth_view;
+        return out;
+    }
     // If a format-incompatible Vol aliases the exact VA of a format-compatible Rt, prefer the Rt.
+    if (best_vol_primary >= 0 && (best_vol_primary_fmt || best_rt < 0 || !best_rt_fmt_ok)) {
+        out.matched = true;
+        out.kind = SurfaceKind::Vol;
+        out.slot = static_cast<uint16_t>(best_vol_primary);
+        out.view = best_vol_primary_view;
+        out.sub_mip = best_vol_primary_mip;
+        return out;
+    }
+    // If a Depth slot was written/used on a newer frame than the RT was ever rendered
+    // (including an unrendered placeholder RT with last_render_frame == 0), prefer Depth
+    // so stale/empty RT allocations cannot shadow live depth copies aliased at the same VA.
+    if (best_rt >= 0 && (best_depth < 0 || best_depth_frame <= best_rt_render_frame)) {
+        out.matched = true;
+        out.kind = SurfaceKind::Rt;
+        out.slot = static_cast<uint16_t>(best_rt);
+        out.view = best_rt_view;
+        return out;
+    }
+    if (best_depth >= 0 && best_rt >= 0 && best_depth_frame > best_rt_render_frame) {
+        out.matched = true;
+        out.kind = SurfaceKind::Depth;
+        out.slot = static_cast<uint16_t>(best_depth);
+        out.sub_layer = best_depth_layer;
+        out.view = best_depth_view;
+        return out;
+    }
+    if (best_vol_primary >= 0) {
+        out.matched = true;
+        out.kind = SurfaceKind::Vol;
+        out.slot = static_cast<uint16_t>(best_vol_primary);
+        out.view = best_vol_primary_view;
+        out.sub_mip = best_vol_primary_mip;
+        return out;
+    }
+    if (best_vol_fallback >= 0) {
+        out.matched = true;
+        out.kind = SurfaceKind::Vol;
+        out.slot = static_cast<uint16_t>(best_vol_fallback);
+        out.view = best_vol_fallback_view;
+        out.sub_mip = best_vol_fallback_mip;
+        return out;
+    }
+    if (best_depth >= 0) {
+        out.matched = true;
+        out.kind = SurfaceKind::Depth;
+        out.slot = static_cast<uint16_t>(best_depth);
+        out.sub_layer = best_depth_layer;
+        out.view = best_depth_view;
+        return out;
+    }
+    return out;
+}
+
+SurfaceMatch ImageRegistry::FindByCpuVa(uint64_t cpu_va, const SurfaceQuery& q) const {
+    SurfaceMatch out{};
+    if (entries_.empty() || cpu_va < 0x100000ull || !BloomTest(cpu_va_bloom_, cpu_va)) return out;
+
+    int best_vol_primary = -1;
+    bool best_vol_primary_fmt = false;
+    uint64_t best_vol_primary_frame = 0ull;
+    SurfaceViewVariant best_vol_primary_view = SurfaceViewVariant::Default;
+    uint8_t best_vol_primary_mip = 0u;
+
+    int best_rt = -1;
+    uint32_t best_rt_score = UINT32_MAX;
+    bool best_rt_fmt_ok = false;
+    uint64_t best_rt_render_frame = 0ull;
+    uint64_t best_rt_frame = 0ull;
+    SurfaceViewVariant best_rt_view = SurfaceViewVariant::Default;
+
+    int best_vol_fallback = -1;
+    bool best_vol_fallback_fmt = false;
+    uint64_t best_vol_fallback_frame = 0ull;
+    SurfaceViewVariant best_vol_fallback_view = SurfaceViewVariant::Default;
+    uint8_t best_vol_fallback_mip = 0u;
+
+    for (const auto& e : entries_) {
+        if (e.cpu_va != cpu_va) continue;
+        if (e.kind == SurfaceKind::Vol) {
+            if (q.for_storage || q.skip_vol) continue;
+            const bool q_is_2d = (q.tex_type == 1u || q.tex_type == 7u);
+            const bool e_is_2d = (e.tex_type == 1u || e.tex_type == 7u);
+            const bool e_is_cube = (e.tex_type == 3u || e.tex_type == 8u);
+            if (q.tex_type == 3u || q.tex_type == 8u) {
+                const auto flag = q.tex_type == 3u ? kFlagHasCube : kFlagHasCubeArray;
+                if (!(e.flags & flag) || (q.width && e.width != q.width) ||
+                    (q.height && e.height != q.height)) continue;
+            }
+            if (e.tex_type == 2u && q.tex_type != 0u && q.tex_type != 2u) continue;
+            if (e_is_cube && (q_is_2d || (q.tex_type == 5u && q.depth > e.array_layers))) continue;
+            if (e.tex_type == 5u && ((q_is_2d && e.array_layers > 1u) || q.tex_type == 2u || q.tex_type == 3u || q.tex_type == 8u ||
+                                     (q.tex_type == 5u && q.depth > 1u && e.array_layers < q.depth))) continue;
+            if (e_is_2d && (q.tex_type == 2u || q.tex_type == 3u || q.tex_type == 8u)) continue;
+            if (q.width > 0u && q.height > 0u &&
+                GobPaddedDimScore(e.width, e.height, q.width, q.height, SurfaceFormatBpp(e.vk_fmt)) >= 256u) {
+                continue;
+            }
+            SurfaceViewVariant vv = SurfaceViewVariant::Default;
+            uint8_t vm = 0u;
+            if (q.tex_type == 8u && (e.flags & kFlagHasCubeArray) != 0u) {
+                vv = SurfaceViewVariant::CubeArray;
+            } else if (q.tex_type == 3u && (e.flags & kFlagHasCube) != 0u) {
+                vv = SurfaceViewVariant::Cube;
+            } else if (e_is_2d && e.mip_levels > 1u && q.single_mip >= 0 &&
+                       static_cast<uint32_t>(q.single_mip) < e.mip_levels &&
+                       static_cast<uint32_t>(q.single_mip) < 8u &&
+                       ((e.mip_view_mask >> q.single_mip) & 1u) != 0u) {
+                vv = SurfaceViewVariant::VolMip;
+                vm = static_cast<uint8_t>(q.single_mip);
+            }
+            if (e_is_2d && q.want_vk_fmt == VK_FORMAT_UNDEFINED && q.tic_fmt != 0u) {
+                continue;
+            }
+            const bool has_mut4 = (e.flags & kFlagHasMutable4Bpp) != 0u;
+            const bool vfmt_ok = SurfaceFmtCompatible(e.vk_fmt, (e.flags & kFlagIsSrgb) != 0u,
+                                                      q.want_vk_fmt, q.tic_fmt, false,
+                                                      (e.flags & kFlagHasR32Uint) != 0u,
+                                                      (e.flags & kFlagHasE5B9G9R9) != 0u,
+                                                      has_mut4);
+            if (e_is_2d && !vfmt_ok && q.want_vk_fmt != VK_FORMAT_UNDEFINED &&
+                (IsIntegerVkFormat(e.vk_fmt) != IsIntegerVkFormat(q.want_vk_fmt) ||
+                 SurfaceFormatBpp(e.vk_fmt) != SurfaceFormatBpp(q.want_vk_fmt))) {
+                continue;
+            }
+            if (vv == SurfaceViewVariant::Default && has_mut4 &&
+                q.want_vk_fmt != VK_FORMAT_UNDEFINED && q.want_vk_fmt != e.vk_fmt &&
+                Is32BitMutableColorFormat(e.vk_fmt) && Is32BitMutableColorFormat(q.want_vk_fmt)) {
+                vv = SurfaceViewVariant::FormatAlias;
+            }
+            if (!e_is_2d || (e.width == q.width && e.height == q.height)) {
+                const bool better = (best_vol_primary < 0) ||
+                                    (vfmt_ok && !best_vol_primary_fmt) ||
+                                    (vfmt_ok == best_vol_primary_fmt && e.last_used_frame > best_vol_primary_frame);
+                if (better) {
+                    best_vol_primary = static_cast<int>(e.slot);
+                    best_vol_primary_fmt = vfmt_ok;
+                    best_vol_primary_frame = e.last_used_frame;
+                    best_vol_primary_view = vv;
+                    best_vol_primary_mip = vm;
+                }
+            } else {
+                const bool better = (best_vol_fallback < 0) ||
+                                    (vfmt_ok && !best_vol_fallback_fmt) ||
+                                    (vfmt_ok == best_vol_fallback_fmt && e.last_used_frame > best_vol_fallback_frame);
+                if (better) {
+                    best_vol_fallback = static_cast<int>(e.slot);
+                    best_vol_fallback_fmt = vfmt_ok;
+                    best_vol_fallback_frame = e.last_used_frame;
+                    best_vol_fallback_view = vv;
+                    best_vol_fallback_mip = vm;
+                }
+            }
+        } else if (e.kind == SurfaceKind::Rt) {
+            if (q.tex_type == 2u || q.tex_type == 3u || q.tex_type == 8u) continue;
+            if (q.for_storage && (e.flags & kFlagSupportsStorage) == 0u) continue;
+            const bool is_srgb = (e.flags & kFlagIsSrgb) != 0u;
+            const bool has_r32 = (e.flags & kFlagHasR32Uint) != 0u;
+            const bool has_e5 = (e.flags & kFlagHasE5B9G9R9) != 0u;
+            const bool fmt_ok = SurfaceFmtCompatible(e.vk_fmt, is_srgb, q.want_vk_fmt, q.tic_fmt,
+                                                     q.for_storage, has_r32, has_e5);
+            const uint32_t bpp = SurfaceFormatBpp(e.vk_fmt);
+            uint32_t score = (q.width > 0u && q.height > 0u)
+                                 ? GobPaddedDimScore(e.width, e.height, q.width, q.height, bpp)
+                                 : 0u;
+            if (score >= 256u && !q.for_storage && q.want_vk_fmt != VK_FORMAT_UNDEFINED &&
+                q.width > 0u && q.height > 0u && fmt_ok) {
+                // Shader-based MSAA resolve TICs sample a logical-sized RT at its physical MSAA
+                // footprint (2x1, 2x2, or 4x2). Require an explicit uncompressed RT format
+                // (never block-compressed BC/ASTC where want_vk_fmt == VK_FORMAT_UNDEFINED) and
+                // tight height padding (<= 16 px) so GPU-baked BC RTs never falsely match.
+                constexpr uint8_t kMsaaShifts[3][2] = {{1u, 1u}, {1u, 0u}, {2u, 1u}};
+                for (const auto& sh : kMsaaShifts) {
+                    if ((q.width & ((1u << sh[0]) - 1u)) != 0u ||
+                        (q.height & ((1u << sh[1]) - 1u)) != 0u) continue;
+                    const uint32_t lw = q.width >> sh[0];
+                    const uint32_t lh = q.height >> sh[1];
+                    if (lw == 0u || lh == 0u) continue;
+                    const uint32_t dh = (e.height > lh) ? (e.height - lh) : (lh - e.height);
+                    if (dh > 16u) continue;
+                    const uint32_t ms = GobPaddedDimScore(e.width, e.height, lw, lh, bpp);
+                    if (ms < 128u) {
+                        score = ms + 128u;
+                        break;
+                    }
+                }
+            }
+            if (score >= 256u) continue;
+            if (q.for_storage) {
+                if (!fmt_ok) continue;
+                if (score != 0u && (e.width < q.width || e.height < q.height)) continue;
+            } else if (!fmt_ok && q.want_vk_fmt != VK_FORMAT_UNDEFINED &&
+                       (IsIntegerVkFormat(e.vk_fmt) != IsIntegerVkFormat(q.want_vk_fmt) ||
+                        bpp != SurfaceFormatBpp(q.want_vk_fmt) ||
+                        (q.tex_type == 5u && q.depth >= 2u))) {
+                continue;
+            }
+            const bool better = (best_rt < 0) ||
+                                (fmt_ok && !best_rt_fmt_ok) ||
+                                (fmt_ok == best_rt_fmt_ok && e.last_render_frame > best_rt_render_frame) ||
+                                (fmt_ok == best_rt_fmt_ok && e.last_render_frame == best_rt_render_frame && score < best_rt_score) ||
+                                (fmt_ok == best_rt_fmt_ok && e.last_render_frame == best_rt_render_frame && score == best_rt_score && e.last_used_frame > best_rt_frame);
+            if (better) {
+                best_rt = static_cast<int>(e.slot);
+                best_rt_score = score;
+                best_rt_fmt_ok = fmt_ok;
+                best_rt_render_frame = e.last_render_frame;
+                best_rt_frame = e.last_used_frame;
+                if (q.want_vk_fmt == VK_FORMAT_R32_UINT && has_r32 && bpp == 4u) {
+                    best_rt_view = SurfaceViewVariant::R32Uint;
+                } else if (!q.for_storage && q.tic_fmt == 0x20u &&
+                           e.vk_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && has_e5) {
+                    best_rt_view = SurfaceViewVariant::E5B9G9R9;
+                } else if (is_srgb && (q.for_storage || !q.srgb) && (e.flags & kFlagHasUnorm) != 0u) {
+                    best_rt_view = SurfaceViewVariant::Unorm;
+                } else {
+                    best_rt_view = SurfaceViewVariant::Default;
+                }
+            }
+        }
+    }
+
     if (best_vol_primary >= 0 && (best_vol_primary_fmt || best_rt < 0 || !best_rt_fmt_ok)) {
         out.matched = true;
         out.kind = SurfaceKind::Vol;
@@ -507,14 +829,6 @@ SurfaceMatch ImageRegistry::Find(const SurfaceQuery& q) const {
         out.slot = static_cast<uint16_t>(best_vol_fallback);
         out.view = best_vol_fallback_view;
         out.sub_mip = best_vol_fallback_mip;
-        return out;
-    }
-    if (best_depth >= 0) {
-        out.matched = true;
-        out.kind = SurfaceKind::Depth;
-        out.slot = static_cast<uint16_t>(best_depth);
-        out.sub_layer = best_depth_layer;
-        out.view = best_depth_view;
         return out;
     }
     return out;

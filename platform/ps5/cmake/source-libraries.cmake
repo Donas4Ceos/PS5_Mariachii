@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
 # Build the editable inputs directly. No object or profile in a sibling build
 # directory is needed for the standalone source distribution.

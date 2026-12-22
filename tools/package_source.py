@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
 """Make a source-only companion to the PS5 ZIP from a reviewed Git revision."""
 import argparse
@@ -21,6 +22,7 @@ from source_notices import SourceNotices, excluded, restore
 ROOT = Path(__file__).resolve().parents[1]
 TOP = "PS5_Mariachii"
 LICHII = "e1965a896c635da36e8e59dc4b2bb1f863859ba5"
+RECOMPILER_PATCH = "shader/config/recompiler.patch"
 SDK = "88d6e41ec7ee7e76d871ff14cd78b5cc4c8e5989"
 BASE_SDK = "a7685ce8e97ce1f8a4f38253a41d54241c9124f1"
 VULKAN = "6224e4cb925d7b16d751e4063787b0895d8afa68"
@@ -81,6 +83,7 @@ DOWNLOADS = {
     "curl-ca-bundle-50e4b600ae53.crt": "f66dff1bdf8f96060b8177976f8b7d9254bc89bc4db933d769f7384d28480bc9",
     "mbedtls-3.6.7.tar.bz2": "a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6",
     "freetype-2.14.3.tar.xz": "36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f",
+    "fribidi-1.0.18.tar.xz": "1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f",
     "libpng-1.6.59.tar.xz": "d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389",
     "bzip2-1.0.8.tar.gz": "ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269",
     "expat-2.11.0.tar.xz": "61e7614b602201c28a189dafee78f5bceaee192bbde46a930752ff09cf5542fa",
@@ -90,17 +93,43 @@ DOWNLOADS = {
 }
 
 
-# Unmodified SIL OFL faces used to generate ui/generated/font_atlas.h.
+# Unmodified SIL OFL faces for the UI atlas and compressed Arabic font.
 FONTS = {
+    "NotoSansArabicUI-Medium.ttf": "d8f4ed3443a3822687edd7e7fb73dcc31f594720c69805217ec8f3ceb0ba1e1a",
     "NotoSans-Black.ttf": "5d4d9e0ded710a4603e10afebfce2c2d56fa0d216890e8915511d2a53a004c1c",
     "NotoSans-Bold.ttf": "1df075a380fc7cb898acf64c1f7b3b4dd780de3caa860178bf929de35817a913",
     "NotoSans-Medium.ttf": "635d93d1131d791f2576de90b3bb0f7cdf61929906e8420a61b5f7f8e76420bb",
 }
 
 
-def git_tree(repo, ref, paths):
-    data = subprocess.check_output(["git", "--no-optional-locks", "-C", repo, "archive",
-                                    "--format=tar", ref, "--", *paths])
+def patched_shader_archive(repo, ref, paths, patch):
+    """Export the pinned tree plus Mariachii's edits without writing to the companion checkout."""
+    git = ["git", "--no-optional-locks", "-C", repo]
+    objects = subprocess.check_output(git + ["rev-parse", "--path-format=absolute", "--git-path",
+                                              "objects"], text=True).strip()
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"),
+                   GIT_OBJECT_DIRECTORY=tmp, GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
+
+        def run(*args, **kwargs):
+            return subprocess.check_output([*git, *args], env=env, **kwargs)
+
+        run("read-tree", ref)
+        run("apply", "--cached", "--whitespace=error-all", "-", input=patch)
+        changes = run("diff-index", "--cached", "--name-status", "--no-renames", ref, "--").splitlines()
+        if not changes or any(not re.fullmatch(rb"M\tsrc/shader_recompiler/[\w./-]+\.(cpp|h)", c)
+                              for c in changes):
+            raise ValueError(f"Unexpected paths or operations in {RECOMPILER_PATCH}")
+        tree = run("write-tree").strip()
+        return run("archive", "--format=tar", tree, "--", *paths)
+
+
+def git_tree(repo, ref, paths, patch=None):
+    if patch is not None:
+        data = patched_shader_archive(repo, ref, paths, patch)
+    else:
+        data = subprocess.check_output(["git", "--no-optional-locks", "-C", repo, "archive",
+                                        "--format=tar", ref, "--", *paths])
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
         for entry in archive:
             if entry.isfile():
@@ -179,9 +208,10 @@ class SourceTar:
         self.add("SOURCE.sha256", "".join(sorted(self.digests)).encode())
 
 
-def dependencies(out, root, siblings, downloads):
+def dependencies(out, root, siblings, downloads, shader_patch):
     for name, ref, paths in TREES:
-        for path, data, mode in git_tree(siblings / name, ref, paths):
+        patch = shader_patch if name == "PS5_Lichii" else None
+        for path, data, mode in git_tree(siblings / name, ref, paths, patch):
             if name == "PS5_Mesa" and ("ci" in PurePosixPath(path).parts or ".gitlab-ci" in path
                                        or path == "bin/people.csv" or path.endswith((".spv", ".png"))):
                 continue
@@ -221,7 +251,7 @@ def dependencies(out, root, siblings, downloads):
             f = Path("/usr/share/fonts/noto") / font
         data = f.read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError(f"Supply the original Noto Sans 2.015 {font} in {downloads}")
+            raise ValueError(f"Supply the original matching {font} in {downloads}")
         out.add("sources/fonts/" + font, data)
     caches = (downloads, root / "build/artwork-http/downloads", siblings / "PS5_Lichii/.deps/downloads",
               siblings / "PS5_Vulkan/.deps/native/zlib", siblings / "PS5_Mesa/subprojects/packagecache",
@@ -246,13 +276,20 @@ def write_source(destination, root, project, revision, siblings, downloads):
         with gzip.GzipFile(path, mode="wb", mtime=0, compresslevel=6) as stream:
             with tarfile.open(fileobj=stream, mode="w|") as archive:
                 out = SourceTar(archive)
+                shader_patch = None
                 for name, data, mode in project:
                     if not isinstance(data, bytes):
                         raise ValueError(f"Unexpected project link {name}")
+                    if name == RECOMPILER_PATCH:
+                        shader_patch = data
                     out.add(name, project_file(name, data), mode)
-                dependencies(out, root, siblings, downloads)
+                if not shader_patch:
+                    raise ValueError(f"Missing {RECOMPILER_PATCH} in the selected revision")
+                dependencies(out, root, siblings, downloads, shader_patch)
                 versions = [f"Mariachii {revision}", f"PS5 Payload SDK base v0.45 {BASE_SDK}"]
                 versions.extend(f"{name} {ref}" for name, ref, _ in TREES)
+                versions.append(f"Mariachii applied {RECOMPILER_PATCH} (2026-12-22, "
+                                f"SHA-256 {hashlib.sha256(shader_patch).hexdigest()}) to PS5_Lichii.")
                 versions.extend(SNAPSHOTS)
                 versions.append("Mariachii exporter (2026-12-19) generalizes example host addresses and local paths.")
                 versions.append("Mariachii exporter (2026-12-20) restores PS5_Lichii credits listed in LICENSES/Lichii-history.txt.")

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
 # Static HTTPS support for the Home worker, using the open Payload SDK.
 # Source versions and CA bundle match the companion RetroArch project.
 set -euo pipefail

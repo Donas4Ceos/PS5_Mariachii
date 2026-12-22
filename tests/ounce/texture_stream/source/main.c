@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: MIT
 // A moving mosaic of depth-tested views. Each has a changing compressed
 // material array and its own color and depth targets. Adapted from gpu_history.

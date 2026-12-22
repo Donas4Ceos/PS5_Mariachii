@@ -1,5 +1,9 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "platform/memory_account.h"
 #include "platform/shader_reserve.h"
+#include "platform/upload_reserve.h"
 #include "platform/ps5/log.h"
 
 #include <ps5platform/heap.h>
@@ -242,6 +246,7 @@ static_assert(std::atomic<uint8_t>::is_always_lock_free);
 std::atomic<uint8_t> g_owner[kDmPages]{};
 DirectSite g_direct_sites[kSites]{};
 std::atomic<uint64_t> g_direct_live{}, g_direct_peak{}, g_direct_faults{};
+std::atomic<uint64_t> g_gpu_pending{};
 std::atomic<uint64_t> g_image_queries{}, g_image_fallbacks{}, g_image_query_ns{};
 std::atomic<uint64_t> g_image_reclaims{}, g_image_denials{}, g_image_reclaim_ns{};
 std::atomic<uint64_t> g_last_image_denial_ns{};
@@ -310,7 +315,7 @@ DirectStats DirectUsage() {
             g_direct_faults.load(std::memory_order_relaxed)};
 }
 
-bool QueryImageHeadroom(uint64_t& free_bytes, uint64_t* largest_hint) {
+static bool ReadHeadroom(uint64_t& free_bytes, uint64_t* largest_hint, uint64_t pending) {
     const uint64_t start = NowNs();
     const int64_t baseline = g_initial_dm_delta.load(std::memory_order_relaxed);
     const uint64_t total = g_dm_total_bytes.load(std::memory_order_relaxed);
@@ -335,9 +340,34 @@ bool QueryImageHeadroom(uint64_t& free_bytes, uint64_t* largest_hint) {
             if (largest_hint) *largest_hint = stats.largest_bytes;
         }
     }
+    if (valid && pending) {
+        free_bytes = free_bytes > pending ? free_bytes - pending : 0;
+        if (largest_hint && *largest_hint > free_bytes) *largest_hint = free_bytes;
+    }
     g_image_queries.fetch_add(1, std::memory_order_relaxed);
     g_image_query_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
     return valid;
+}
+
+bool QueryImageHeadroom(uint64_t& free_bytes, uint64_t* largest_hint) {
+    return ReadHeadroom(free_bytes, largest_hint, g_gpu_pending.load(std::memory_order_acquire));
+}
+
+GpuRequest::GpuRequest(uint64_t bytes) {
+    if (bytes && bytes <= kDmPages * kDmPage) {
+        bytes_ = (bytes + kDmPage - 1) & ~(kDmPage - 1);
+        before_ = g_gpu_pending.fetch_add(bytes_, std::memory_order_acq_rel);
+    }
+}
+
+GpuRequest::~GpuRequest() {
+    if (bytes_) g_gpu_pending.fetch_sub(bytes_, std::memory_order_release);
+}
+
+bool GpuRequest::Leaves(uint64_t reserve) const {
+    uint64_t available = 0;
+    return bytes_ && ReadHeadroom(available, nullptr, before_) &&
+           available >= bytes_ && available - bytes_ >= reserve;
 }
 
 void RecordImageReclaim(uint64_t elapsed_ns, bool denied) {
@@ -360,6 +390,39 @@ void HostDirectFree(int64_t base, size_t bytes) { ReleaseCharge(base, bytes).Com
 extern "C" int32_t __real_sceKernelAllocateDirectMemory(int64_t, int64_t, size_t, size_t, int, int64_t*);
 extern "C" int32_t __real_sceKernelReleaseDirectMemory(int64_t, size_t);
 extern "C" bool __real_ps5_memory_query(struct ps5_memory_stats* stats);
+
+static UploadReserve upload_reserve;
+
+void InitUploadReserve() {
+    if (upload_reserve.Base() >= 0) return;
+    int64_t base = -1;
+    if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), UploadReserve::kBytes,
+                                     UploadReserve::kAlign, PS5_KERNEL_DIRECT_TYPE_CPU, &base) == 0) {
+        if (upload_reserve.Init(base)) return;
+        sceKernelReleaseDirectMemory(base, UploadReserve::kBytes);
+    }
+    Log("memory: window32 upload reserve unavailable");
+}
+
+void ShutdownUploadReserve() {
+    upload_reserve.Shutdown([](int64_t base, size_t bytes) {
+        if (sceKernelReleaseDirectMemory(base, bytes) != 0) Log("memory: upload reserve release failed");
+    });
+}
+
+// Match the open RADV PS5 winsys entry point without depending on its private
+// memory layout. Only retry a failed window allocation. Both attempts go
+// through the driver's normal placement checks and cleanup.
+struct radv_ps5_memory;
+extern "C" bool __real_radv_ps5_memory_alloc(uint64_t, uint64_t, bool, radv_ps5_memory*);
+extern "C" bool __wrap_radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32,
+                                             radv_ps5_memory* out) {
+    if (__real_radv_ps5_memory_alloc(bytes, alignment, window32, out)) return true;
+    if (!UploadReserve::Eligible(bytes, alignment, window32)) return false;
+    return upload_reserve.Retry((uintptr_t)pthread_self(), bytes, [&] {
+        return __real_radv_ps5_memory_alloc(bytes, alignment, window32, out);
+    });
+}
 
 // libps5platform's recursive ps5_memory_query() aborts (returns false) once free DM splits into
 // >64 recursion depth or >8192 syscalls (e.g. after 64 KiB subunit reclamation). Once our startup
@@ -413,16 +476,22 @@ extern "C" int32_t __wrap_sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, 
     const int32_t rc = __real_sceKernelAllocateDirectMemory(lo, hi, bytes, alignment, type, result);
     if (rc == 0 && result) {
         RecordAllocation(*result, bytes, reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
-    } else if (rc != 0 && type == PS5_KERNEL_DIRECT_TYPE_CPU && alignment == ShaderReserve::kAlignment &&
-               shader_dm_reserve.Transfer((uintptr_t)pthread_self(), lo, hi, bytes, alignment, result)) {
-        // The reservation was charged at startup. Its new owner releases it
-        // through the usual path, so counting the same pages again is wrong.
-        return 0;
+    } else if (rc != 0 && type == PS5_KERNEL_DIRECT_TYPE_CPU) {
+        // These pages were charged when reserved. Do not count them twice.
+        const auto caller = (uintptr_t)pthread_self();
+        if (upload_reserve.Take(caller, lo, hi, bytes, alignment, result)) return 0;
+        if (alignment == ShaderReserve::kAlignment &&
+            shader_dm_reserve.Transfer(caller, lo, hi, bytes, alignment, result)) return 0;
     }
     return rc;
 }
 
 extern "C" int32_t __wrap_sceKernelReleaseDirectMemory(int64_t base, size_t bytes) {
+    switch (upload_reserve.Return(base, bytes)) {
+        case UploadReserve::Release::Returned: return 0;
+        case UploadReserve::Release::Invalid: return -1;
+        case UploadReserve::Release::Foreign: break;
+    }
     const ReleaseCharge charge(base, bytes);
     const int32_t rc = __real_sceKernelReleaseDirectMemory(base, bytes);
     if (!rc) charge.Commit();
@@ -645,6 +714,11 @@ void LogScoreboard(const char* tag, uint64_t frame_id) {
         mib(flex_free_bytes));
 #ifndef MARIACHII_HOST_BUILD
     LogDirectSites(frame_id, !tag || std::strcmp(tag, "stall") != 0);
+    if (upload_reserve.Granted() || upload_reserve.Misses()) {
+        Log("memory: window32 cumulative loan_kib=%llu failed_retries=%llu",
+            static_cast<unsigned long long>(upload_reserve.Granted() >> 10),
+            static_cast<unsigned long long>(upload_reserve.Misses()));
+    }
 #endif
 }
 

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: MIT
 #pragma once
 
@@ -69,10 +70,12 @@ struct ConstantPlan {
         }
         uint32_t cursor = count;
         for (uint32_t stage = 0; stage < 3; ++stage) {
+            const uint32_t gm = blk->guest_mask[stage] & pipeline->cbuf_need_mask[stage];
+            if (gm == 0u) continue;
             // The producer may promote a deferred binding after publication.
             // A set bit can never be revoked before this plan is consumed.
             const auto ready = __atomic_load_n(&blk->valid_mask[stage], __ATOMIC_ACQUIRE);
-            uint32_t mask = blk->guest_mask[stage] & pipeline->cbuf_need_mask[stage] & ~ready;
+            uint32_t mask = gm & ~ready;
             while (mask) {
                 const auto binding = static_cast<uint8_t>(__builtin_ctz(mask));
                 mask &= mask - 1u;

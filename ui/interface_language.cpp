@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "ui/interface_language.h"
 
 namespace mariachii::ui {
@@ -63,6 +66,42 @@ constexpr InterfaceText tables[]{
     },
     {
 #include "ui/locales/sv.inc"
+    },
+    {
+#include "ui/locales/nl.inc"
+    },
+    {
+#include "ui/locales/da.inc"
+    },
+    {
+#include "ui/locales/vi.inc"
+    },
+    {
+#include "ui/locales/id.inc"
+    },
+    {
+#include "ui/locales/ar.inc"
+    },
+    {
+#include "ui/locales/fi.inc"
+    },
+    {
+#include "ui/locales/ro.inc"
+    },
+    {
+#include "ui/locales/no.inc"
+    },
+    {
+#include "ui/locales/el.inc"
+    },
+    {
+#include "ui/locales/bg.inc"
+    },
+    {
+#include "ui/locales/en-gb.inc"
+    },
+    {
+#include "ui/locales/fr-ca.inc"
     },
 #undef LABEL
 };

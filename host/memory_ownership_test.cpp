@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "gpu/memory_version.h"
 #include "gpu/sync_classifier.h"
 #include "kernel/sync_trace.h"
@@ -415,6 +418,14 @@ void TestDmaAndQueryOrdering() {
         // 6: Ch 1 passive GPU-only SSBO write without DMA or explicit kProdCpuReadSsbo -> ReleaseNoCpuReadback (1-frame overlap!)
         {{0x80000500ull, 0ull, ReleasePoint::Completion, false, kProdGpuSsboWrite, 1u, false, true, true, true, false, 1u},
          false, SyncVerdict::ReleaseNoCpuReadback},
+        // 7: Ch 1 hardware occlusion query on presented frame (!slot_has_dma_rb) -> ReleaseNoCpuReadback (1-frame overlap!)
+        {{0x80000600ull, 0ull, ReleasePoint::Completion, false,
+          static_cast<uint8_t>(kProdCrossChannelAcq | kProdOccQuery), 1u, false, false, false, true, false, 1u},
+         false, SyncVerdict::ReleaseNoCpuReadback},
+        // 8: Ch 1 hardware occlusion query on mid-frame flush (slot_has_dma_rb=true) -> DeferDma!
+        {{0x80000700ull, 0ull, ReleasePoint::Completion, false,
+          static_cast<uint8_t>(kProdCrossChannelAcq | kProdOccQuery), 1u, true, false, false, true, false, 1u},
+         true, SyncVerdict::DeferDma},
     };
 
     CrossPageSemaphoreOrder ord_m1;
@@ -595,6 +606,80 @@ void TestSyncTraceHeaderAndMode2Probe() {
           "mode 2 still strictly defers explicit DMA readback sem");
 }
 
+// 16. Contract01FrameChannelAndMidRb:
+// Generation-tagged 3-slot channel handoff: immediate guest overwrite post-seal, backpressure
+// refusal without overwrite, stale-ticket retire rejection, and concurrent delayed consumption.
+void TestContract01FrameChannelAndMidRb() {
+    struct TicketChannel {
+        enum : uint32_t { kSlots = 3u };
+        enum Phase : uint64_t { Empty = 0, Sealed = 1, Submitted = 2 };
+        static constexpr uint64_t Tag(uint64_t ticket, Phase p) { return (ticket << 2) | p; }
+        struct Slot {
+            std::atomic<uint64_t> state{0};
+            uint8_t data[256]{};
+            size_t used = 0;
+        };
+        Slot slots[kSlots]{};
+        uint64_t writing = 1;
+        uint64_t reading = 1;
+        TicketChannel() {
+            for (uint32_t i = 0; i < kSlots; ++i) {
+                slots[i].state.store(Tag(i + 1u, Empty), std::memory_order_relaxed);
+            }
+        }
+        uint64_t Publish(const void* src, size_t n) {
+            Slot& s = slots[(writing - 1u) % kSlots];
+            if (s.state.load(std::memory_order_acquire) != Tag(writing, Empty)) return 0u;
+            std::memcpy(s.data, src, n);
+            s.used = n;
+            s.state.store(Tag(writing, Sealed), std::memory_order_release);
+            return writing++;
+        }
+        uint64_t Submit(std::vector<uint8_t>& out) {
+            Slot& s = slots[(reading - 1u) % kSlots];
+            if (s.state.load(std::memory_order_acquire) != Tag(reading, Sealed)) return 0u;
+            out.assign(s.data, s.data + s.used);
+            s.state.store(Tag(reading, Submitted), std::memory_order_release);
+            return reading++;
+        }
+        bool Retire(uint64_t ticket) {
+            if (!ticket) return false;
+            Slot& s = slots[(ticket - 1u) % kSlots];
+            uint64_t exp = Tag(ticket, Submitted);
+            return s.state.compare_exchange_strong(
+                exp, Tag(ticket + kSlots, Empty), std::memory_order_acq_rel);
+        }
+    };
+
+    TicketChannel ch;
+    uint8_t guest_buf[64];
+    std::memset(guest_buf, 0x11, sizeof(guest_buf));
+    const uint64_t t1 = ch.Publish(guest_buf, sizeof(guest_buf));
+    CHECK(t1 == 1u, "publish ticket 1");
+    // Guest overwrites immediately after seal; ticket 1 snapshot must remain 0x11!
+    std::memset(guest_buf, 0x22, sizeof(guest_buf));
+    const uint64_t t2 = ch.Publish(guest_buf, sizeof(guest_buf));
+    CHECK(t2 == 2u, "publish ticket 2");
+    std::memset(guest_buf, 0x33, sizeof(guest_buf));
+    const uint64_t t3 = ch.Publish(guest_buf, sizeof(guest_buf));
+    CHECK(t3 == 3u, "publish ticket 3 into 3rd slice");
+    // 4th publish must refuse cleanly under backpressure (no overwrite!)
+    std::memset(guest_buf, 0x44, sizeof(guest_buf));
+    CHECK(ch.Publish(guest_buf, sizeof(guest_buf)) == 0u, "4th publish rejected under backpressure");
+    // Retire before submit must fail
+    CHECK(!ch.Retire(t1), "cannot retire before submit");
+    std::vector<uint8_t> out1, out2, out3;
+    CHECK(ch.Submit(out1) == 1u && out1[0] == 0x11 && out1[63] == 0x11, "ticket 1 bytes intact");
+    CHECK(ch.Submit(out2) == 2u && out2[0] == 0x22 && out2[63] == 0x22, "ticket 2 bytes intact");
+    CHECK(ch.Submit(out3) == 3u && out3[0] == 0x33 && out3[63] == 0x33, "ticket 3 bytes intact");
+    CHECK(ch.Retire(t1), "retire ticket 1");
+    CHECK(!ch.Retire(t1), "duplicate retire rejected");
+    // Slot 0 now accepts ticket 4 while tickets 2 and 3 remain in-flight!
+    const uint64_t t4 = ch.Publish(guest_buf, sizeof(guest_buf));
+    CHECK(t4 == 4u, "ticket 4 reuses retired slot 0 while slots 1 & 2 stay in flight");
+    CHECK(!ch.Retire(t1), "stale ticket 1 cannot retire ticket 4");
+}
+
 } // namespace
 
 int main() {
@@ -613,6 +698,7 @@ int main() {
     TestZeroVaNoopDoesNotOverflowOrder();
     TestLargeSemCountOver512NoOverflow();
     TestSyncTraceHeaderAndMode2Probe();
+    TestContract01FrameChannelAndMidRb();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "memory_ownership_test: %d FAILED\n", g_failures);

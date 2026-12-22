@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
 """Compiles a real freestanding C Switch homebrew with Clang -O2 (--target=aarch64-none-elf)
 that runs CRC32 + sort, opens Horizon sm: -> nvdrv + hid via real CMIF IPC (SVC 0x1F / 0x21),
 builds real Maxwell3D GPFIFO pushbuffers (64 hardware GPU draws across 4 render passes per frame),

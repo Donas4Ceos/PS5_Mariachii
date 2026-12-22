@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "cpu/cpu_state.h"
+#include "gpu/tegra_swizzle.h"
 #include "gpu/texture_cache.h"
 #include "gpu/vk_context.h"
 
@@ -53,7 +57,7 @@ inline int RunCpuDirtyTexSelfTest(bool sw_llvmpipe) {
     vk.AllocateCommandBuffers(vk.device, &cbai, &cb);
 
     // Host-visible readback buffer to verify GPU image pixels directly.
-    constexpr VkDeviceSize kRbSize = 64u * 1024u;
+    constexpr VkDeviceSize kRbSize = 256u * 1024u;
     VkBuffer rb_buf = VK_NULL_HANDLE;
     VkDeviceMemory rb_mem = VK_NULL_HANDLE;
     void* rb_map = nullptr;
@@ -93,8 +97,9 @@ inline int RunCpuDirtyTexSelfTest(bool sw_llvmpipe) {
         vk.QueueSubmit(vk.graphics_queue, 1, &si, VK_NULL_HANDLE);
         vk.DeviceWaitIdle(vk.device);
     };
-    auto readback_image = [&](VkImage img, uint32_t w, uint32_t h, std::vector<uint8_t>& out) {
-        out.assign(size_t(w) * h, 0u);
+    auto readback_image = [&](VkImage img, uint32_t w, uint32_t h, std::vector<uint8_t>& out,
+                              uint32_t level = 0, uint32_t bpp = 1) {
+        out.assign(size_t(w) * h * bpp, 0u);
         begin_cb();
         VkImageMemoryBarrier b1{};
         b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -103,11 +108,11 @@ inline int RunCpuDirtyTexSelfTest(bool sw_llvmpipe) {
         b1.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         b1.image = img;
-        b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1};
         vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                               0, 0, nullptr, 0, nullptr, 1, &b1);
         VkBufferImageCopy bic{};
-        bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
         bic.imageExtent = {w, h, 1u};
         vk.CmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &bic);
         VkImageMemoryBarrier b2{};
@@ -117,7 +122,7 @@ inline int RunCpuDirtyTexSelfTest(bool sw_llvmpipe) {
         b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         b2.image = img;
-        b2.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b2.subresourceRange = b1.subresourceRange;
         vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                               0, 0, nullptr, 0, nullptr, 1, &b2);
         submit_cb();
@@ -352,6 +357,60 @@ inline int RunCpuDirtyTexSelfTest(bool sw_llvmpipe) {
         }
     }
 
+    // Compare views sharing a guest address with the corresponding levels
+    // of an independent full-chain upload, including odd extents and tails.
+    constexpr uint32_t w = 479, h = 261, levels = 7;
+    static_assert((w >> 1) * (h >> 1) * 4 <= kRbSize);
+    for (const uint32_t fmt : {0x1du, 0x08u, 0x21u}) {
+        const uint32_t bpp = fmt == 0x1du ? 1u : 4u;
+        const uint64_t va = 0x440000u;
+        gpu::TegraMipLevelInfo mip[16]{};
+        size_t stride = 0;
+        gpu::ComputeTegraMipLayout(w, h, 1, 1, 1, bpp, 4, 1, 0, levels, false, mip, &stride);
+        if (!stride || va + stride > mem_buf.size()) return 1;
+        const uint8_t mask = fmt == 0x21u ? 0x77u : 0xffu; // Finite packed float components.
+        for (size_t i = 0; i < stride; ++i) {
+            fastmem[va + i] = uint8_t((i * 13u) ^ (i >> 9) ^ (i >> 15)) & mask;
+        }
+        auto upload = [&](uint32_t lo, uint32_t hi) {
+            return tc.UploadFromTic(cb, va, fastmem + va, w, h, fmt,
+                                    false, true, 4, 0, 0u, nullptr, 1, 1, 1, 2,
+                                    levels - 1, lo, 0, hi, stride, bpp == 4);
+        };
+        tc.ResetStaging();
+        begin_cb();
+        const auto* full = upload(0, levels - 1);
+        const auto* middle = upload(1, 4);
+        const auto* tail = upload(levels - 1, levels - 1);
+        submit_cb();
+        if (!full || !full->image || !middle || !middle->image || !tail || !tail->image) {
+            ++errs;
+            continue;
+        }
+        for (const auto* view : {middle, tail}) {
+            if (!tc.Ensure2dArrayView(view) || view->width != w || view->height != h ||
+                view->guest_bytes != stride || !view->has_content_hash || view->content_hash != full->content_hash ||
+                view->hash_bytes != full->hash_bytes || view->alloc_bytes >= full->alloc_bytes ||
+                tc.Find(va, w, h, view->view_key) != view) {
+                std::fprintf(stderr, "cpu-dirty-tex FAIL: mip view ownership, size or identity\n");
+                ++errs;
+            }
+            const uint32_t first = view == middle ? 1u : levels - 1;
+            const uint32_t count = view == middle ? 4u : 1u;
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto& m = mip[first + i];
+                std::vector<uint8_t> actual, reference, expected(size_t(m.width) * m.height * bpp);
+                gpu::DeswizzleBlockLinearAligned(expected.data(), fastmem + va + m.src_offset,
+                    m.blocks_w, m.blocks_h, bpp, m.bh_gobs, m.gobs_x, bpp == 4);
+                readback_image(full->image, m.width, m.height, reference, first + i, bpp);
+                readback_image(view->image, m.width, m.height, actual, i, bpp);
+                if (actual != reference || actual != expected) {
+                    std::fprintf(stderr, "cpu-dirty-tex FAIL: format 0x%x view mip %u\n", fmt, first + i);
+                    ++errs;
+                }
+            }
+        }
+    }
     vk.DeviceWaitIdle(vk.device);
     if (rb_map) vk.UnmapMemory(vk.device, rb_mem);
     if (rb_buf) vk.DestroyBuffer(vk.device, rb_buf, nullptr);

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Production-ABI native hot-reloadable SyncPolicy module (ELF64 ET_REL x86-64 .o).
 // Compiles in ~60 ms with prospero-clang++ -O3 -march=znver2 -fPIC -fno-exceptions -fno-rtti -fno-stack-protector -c
 // and streams directly over TCP :6546 into ps5_exec_alloc() without closing the running game.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "loader/title_language.h"
@@ -14,9 +17,11 @@ enum class OverlayMode : uint32_t {
     Off = 0,
     Minimal = 1,  // FPS pill only
     Compact = 2,  // FPS + Frame Time + CPU/GPU
-    Full = 3,     // FPS + 120-frame Sparkline Graph + CPU breakdown + GPU + Draws + VRAM/DM
+    Full = 3,     // 120 frame-time bars, CPU/GPU, memory and shader activity
     Count = 4
 };
+
+enum class OverlayTheme : uint8_t { Jardin, Sol };
 
 enum class OverlayPos : uint32_t {
     TopLeft = 0,
@@ -80,6 +85,9 @@ struct MariachiiConfig {
     OverlayMode overlay_mode = OverlayMode::Full;
     OverlayPos overlay_pos = OverlayPos::TopLeft;
     uint32_t overlay_opacity_pct = 82; // 60, 75, 82, 92
+    OverlayTheme overlay_theme = OverlayTheme::Jardin;
+    static constexpr int kMinOverlaySize = 80, kMaxOverlaySize = 130, kOverlaySizeStep = 5;
+    uint32_t overlay_size_pct = kMinOverlaySize;
 
     // Graphics & Display
     bool vsync_locked_60 = true;

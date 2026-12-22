@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "ui/menu_appearance.inc"
 
 namespace {
@@ -477,7 +480,7 @@ void MenuPainter::DownloadPanel(bool clearing) {
         paragraph(226, c.offline ? words.privacy : c.download_artwork ? words.clear_resume : words.online_required);
     } else {
         Icon(Hat, x + 36, top + 84, 85, white);
-        Text(x + 94, top + 84, "mariachii", 43, ink, true, Left, 258);
+        Text(x + 94, top + 84, kAppName, 43, ink, true, Left, 258);
         const auto lang = SafeInterface(c.interface_language);
         Shoulder(x + 622, top + 84, "L1", 48);
         Flag(lang, x + 675, top + 67, 46);

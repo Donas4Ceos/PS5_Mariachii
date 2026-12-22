@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "loader/multi_nso_loader.h"
 #include "loader/nup_archive.h"
 #include "platform/ps5/log.h"
@@ -98,6 +101,18 @@ LoadedMultiNso MultiNsoLoader::LoadChain(memory::GuestMemory& mem,
         if (seg_end_data > total_sz) total_sz = seg_end_data;
         const uint64_t mapped_sz = AlignUp(total_sz, memory::kUnitSize);
         const size_t n_units = static_cast<size_t>(mapped_sz / memory::kUnitSize);
+        if (cur_va + mapped_sz < cur_va || cur_va + mapped_sz > kCodeRegionEndVa) {
+            platform::Log("exefs: %s VA overflow/overlap cur=0x%llx sz=0x%llx limit=0x%llx",
+                          mod.name.c_str(), static_cast<unsigned long long>(cur_va),
+                          static_cast<unsigned long long>(mapped_sz),
+                          static_cast<unsigned long long>(kCodeRegionEndVa));
+            return out;
+        }
+        if (n_units > memory::kTotalUnits || cur_unit > memory::kTotalUnits - n_units) {
+            platform::Log("exefs: %s backing unit overflow cur_unit=%zu n_units=%zu total=%zu",
+                          mod.name.c_str(), cur_unit, n_units, memory::kTotalUnits);
+            return out;
+        }
 
         for (size_t u = 0; u < n_units; ++u) {
             if (!mem.EnsureWarm(cur_unit + u) ||
@@ -180,8 +195,15 @@ LoadedMultiNso MultiNsoLoader::LoadChain(memory::GuestMemory& mem,
         cur_unit += n_units;
     }
 
-    // Map shared stack + TLS page
+    const uint64_t max_module_end_va = cur_va;
+
+    // Map shared stack + TLS page in the dedicated StackRegion (non-overlapping with code/BSS)
     const size_t stack_units = AlignUp(kStackSize, memory::kUnitSize) / memory::kUnitSize;
+    if (stack_units + 1u > memory::kTotalUnits || cur_unit > memory::kTotalUnits - (stack_units + 1u)) {
+        platform::Log("exefs: stack/TLS backing unit overflow cur_unit=%zu need=%zu total=%zu",
+                      cur_unit, stack_units + 1u, memory::kTotalUnits);
+        return out;
+    }
     for (size_t u = 0; u < stack_units; ++u) {
         if (!mem.EnsureWarm(cur_unit + u) ||
             !mem.MapFastmemUnit(kStackVa + u * memory::kUnitSize, cur_unit + u)) {
@@ -193,11 +215,14 @@ LoadedMultiNso MultiNsoLoader::LoadChain(memory::GuestMemory& mem,
         return out;
     }
     std::memset(mem.FastmemBase() + kTlsVa, 0, memory::kUnitSize);
+    ++cur_unit;
 
     out.ok = true;
     out.entry_pc = out.modules[0].entry_pc;
     out.stack_top = kStackVa + kStackSize - 16;
     out.tls_va = kTlsVa;
+    out.max_module_end_va = max_module_end_va;
+    out.next_free_unit = cur_unit;
     return out;
 }
 

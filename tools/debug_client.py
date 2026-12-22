@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
 """Host CLI for PS5_Mariachii live TCP debug server (default 192.168.50.115:6546)."""
 import argparse
 import io
@@ -39,7 +41,7 @@ def recv_line(sock: socket.socket) -> str:
 
 
 def send_cmd(host: str, port: int, cmd: str, timeout: float = 20.0):
-    if cmd.partition(" ")[0] in ("capture_mframe", "timeline", "cpu_trace", "guest_trace", "sync_trace"):
+    if cmd.partition(" ")[0] in ("capture_mframe", "capture_mseq", "timeline", "cpu_trace", "guest_trace", "sync_trace"):
         raise ValueError("use download() with a private output path")
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(timeout)
@@ -81,9 +83,10 @@ MAX_CHUNK_BYTES = 1 << 20
 
 def receive_file(sock, out, command):
     """Copy STREAM records or one legacy BIN, keeping only one socket read in RAM."""
-    limit = MAX_CAPTURE_BYTES if command == "capture_mframe" else 32 << 20
+    is_capture = command in ("capture_mframe", "capture_mseq")
+    limit = MAX_CAPTURE_BYTES if is_capture else 32 << 20
     header = recv_line(sock)
-    stream = header == "STREAM" and command == "capture_mframe"
+    stream = header == "STREAM" and is_capture
     total = 0
     while True:
         if stream:
@@ -274,6 +277,12 @@ def main():
     sp_mf.add_argument("--out")
     sp_mf.add_argument("--target", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"),
                        help="wait up to 8 seconds for a draw to this target size (zero matches any axis)")
+    sp_ms = sub.add_parser("capture_mseq", help="capture consecutive multi-frame .mseq sequence over TCP")
+    sp_ms.add_argument("--frames", type=int, choices=range(2, 9), default=4,
+                       help="number of consecutive frames to capture (2..8, default 4)")
+    sp_ms.add_argument("--trigger-pass-delta", action="store_true",
+                       help="wait up to 12 seconds for a pass-count change before starting the sequence")
+    sp_ms.add_argument("--out")
     timeline = sub.add_parser("timeline", help="export recent per-present measurements after a clean interval")
     timeline.add_argument("--out", help="binary input to tools/frame_metrics.py")
     trace = sub.add_parser("cpu_trace", help="short CPU scheduling profile on a development build")
@@ -348,7 +357,12 @@ def main():
         if not any(args.target) or any(x < 0 or x > 16384 for x in args.target):
             p.error("--target needs two dimensions from 0 to 16384, at least one nonzero")
     if args.timeout is None:
-        args.timeout = 370.0 if args.cmd == "capture_mframe" else 20.0
+        if args.cmd == "capture_mseq":
+            args.timeout = 490.0
+        elif args.cmd == "capture_mframe":
+            args.timeout = 370.0
+        else:
+            args.timeout = 20.0
     if args.timeout <= 0:
         p.error("timeout must be positive")
 
@@ -390,11 +404,11 @@ def main():
               f"min={flat.min(0).round(4).tolist()} max={flat.max(0).round(4).tolist()} mean={flat.mean(0).round(5).tolist()}")
         return
 
-    if args.cmd in ("capture_mframe", "timeline", "burst") and not args.out:
+    if args.cmd in ("capture_mframe", "capture_mseq", "timeline", "burst") and not args.out:
         root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "mariachii"
         root /= "runs" if args.cmd == "timeline" else "captures"
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        suffix = {"capture_mframe": ".mframe", "timeline": ".bin", "burst": ""}[args.cmd]
+        suffix = {"capture_mframe": ".mframe", "capture_mseq": ".mseq", "timeline": ".bin", "burst": ""}[args.cmd]
         args.out = str(root / f"{args.cmd}-{time.time_ns()}{suffix}")
 
     if args.cmd == "burst":
@@ -444,12 +458,14 @@ def main():
         sys.stdout.write(text)
         return
 
-    if args.cmd in ("capture_mframe", "timeline", "cpu_trace", "guest_trace", "sync_trace"):
+    if args.cmd in ("capture_mframe", "capture_mseq", "timeline", "cpu_trace", "guest_trace", "sync_trace"):
         command = args.cmd
         if command in ("cpu_trace", "guest_trace", "sync_trace"):
             command += f" {args.ms}"
         if command == "capture_mframe" and args.target:
             command += f" {args.target[0]} {args.target[1]}"
+        if command == "capture_mseq":
+            command += f" {args.frames} {1 if args.trigger_pass_delta else 0}"
         total = download(args.host, args.port, command, args.out, args.timeout)
         print(f"Saved {args.out} ({total} bytes)")
         return

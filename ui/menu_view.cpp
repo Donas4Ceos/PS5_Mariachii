@@ -1,5 +1,9 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "ui/menu.h"
 #include "ui/creator.h"
+#include "ui/perf_overlay.h"
 #include "ui/theme.h"
 
 #include <algorithm>
@@ -10,6 +14,7 @@
 
 namespace mariachii::ui {
 namespace {
+constexpr char kAppName[] = "Mariachii";
 constexpr Color H(uint32_t hex, float alpha = 1) {
     return Color::Hex(hex, alpha);
 }
@@ -137,6 +142,8 @@ private:
         r.DrawText(x, cy - size * .704f, s.c_str(), size, color, bold, align, width);
     }
     void Icon(Glyph id, float cx, float cy, float size, Color tint, float rotation = 0) {
+        if (r.RightToLeft() && (id == ChevronLeft || id == ChevronRight))
+            id = id == ChevronLeft ? ChevronRight : ChevronLeft;
         const float u = float(id % 8) / 8, v = float(id / 8) / 4;
         r.DrawRegion(m.glyphs_, cx - size * .5f, cy - size * .5f, size, size, 0, u, v, u + .125f, v + .25f,
                      tint, rotation);
@@ -327,45 +334,70 @@ private:
 
 void MenuPainter::Flag(unsigned index, float x, float y, float w) {
     const float h = w * .75f, radius = w * .145f;
-    const float u = (index % 5) * .2f, v = (index / 5) * .2f;
-    const float du = .5f / 960, dv = .5f / 720;
+    constexpr unsigned columns = 8, rows = kInterfaceCount / columns;
+    constexpr float su = 1.f / columns, sv = 1.f / rows;
+    const float u = (index % columns) * su, v = (index / columns) * sv;
+    constexpr float du = .5f / (192 * columns), dv = .5f / (144 * rows);
     r.DrawShadow(x, y + 3, w, h, radius, H(0x101a32, .17f), 7);
-    r.DrawRegion(m.flags_, x, y, w, h, radius, u + du, v + dv, u + .2f - du, v + .2f - dv);
+    r.DrawRegion(m.flags_, x, y, w, h, radius, u + du, v + dv, u + su - du, v + sv - dv);
     r.DrawGradientRect(x, y, w, h, radius, H(0xffffff, .14f), H(0x0b1d3e, .07f));
     r.DrawRect(x, y, w, h, radius, clear, ink.WithAlpha(.13f), 1.4f);
 }
 
 void MenuPainter::LanguagePanel() {
-    constexpr float x = 148, y = 75, w = 1624, h = 930;
     const bool game = m.page_ == Page::GameLanguage;
+    const float x = game ? 148 : 96, y = game ? 75 : 46, w = 1920 - x * 2, h = 1080 - y * 2;
     Panel(x, y, w, h, game ? words.game_language : words.choose_language);
-    Text(x + 48, y + 124, game ? words.game_language_hint : words.language_hint,
-         23, muted, false, Left, w - 106);
-    static_assert(kInterfaceCount == 20 && loader::kControlSlots == 18);
+    Text(x + 48, y + (game ? 124 : 109), game ? words.game_language_hint : words.language_hint,
+         game ? 23 : 22, muted, false, Left, w - (game ? 106 : 384));
+    if (!game) {
+        const float sway = std::sin(m.now_ * 1.65f) * 2;
+        const float cx = x + w - 228, cy = y + 74 + sway;
+        const auto leaf = Blend(H(0x17a184), accent, .24f);
+        for (float side : {-1.f, 1.f}) {
+            r.DrawPetal(cx + side * 59, cy + 3, 78, side * 1.2f, leaf, true);
+            r.DrawPetal(cx + side * 36, cy - 20, 58, side * .71f, leaf.WithAlpha(.62f), true);
+            Icon(Sparkle, cx + side * 98, cy - side * 12, 17 + side * sway, secondary);
+        }
+        for (unsigned i = 0; i < 6; ++i) {
+            const float a = i * 1.0472f + sway * .025f;
+            Circle(cx + 21 * std::cos(a), cy + 21 * std::sin(a), 27, Blend(primary, coral, .46f));
+        }
+        Circle(cx, cy, 26, paper);
+        Circle(cx, cy, 18, gold);
+    }
     const unsigned count = game ? std::size(kGameGrid) : kInterfaceCount;
-    const unsigned columns = game ? kGameColumns : 4;
+    const unsigned columns = game ? kGameColumns : kInterfaceColumns;
     const unsigned selected = game ? GameLanguageCell(c.game_language) : SafeInterface(c.interface_language);
-    const float width = (w - 86 + 18) / columns - 18, height = game ? 91 : 111;
+    const float gap = game ? 16 : 11, start = game ? 176 : 149;
+    const float width = (w - 86 + 18) / columns - 18;
+    const float height = game ? 91 : (h - start - 109 + gap) / kInterfaceRows - gap;
     for (unsigned i = 0; i < count; ++i) {
         const float left = x + 43 + (i % columns) * (width + 18);
-        const float top = y + 176 + (i / columns) * (height + 16);
+        const float top = y + start + (i / columns) * (height + gap);
         const bool current = i == selected, focus = i == unsigned(m.row_);
         const auto locale = game ? GameChoice(kGameGrid[i]) : InterfaceChoice(i);
-        if (focus) r.DrawShadow(left, top + 7, width, height, 22, H(0x071b41, .21f), 18);
-        r.DrawRect(left, top, width, height, 22, focus ? button : current ? accent.WithAlpha(.12f) : soft,
-                   current && !focus ? accent.WithAlpha(.55f) : clear, 2);
+        if (focus) {
+            r.DrawShadow(left, top + 5, width, height, 20, H(0x071b41, .25f), 13);
+            r.DrawGradientRect(left, top, width, height, 20, button, Blend(button, accent, .36f), 1);
+            r.DrawRect(left - 3, top - 3, width + 6, height + 6, 23, clear, primary, 2);
+        } else {
+            r.DrawRect(left, top, width, height, 20, current ? accent.WithAlpha(.12f) : soft,
+                       current ? accent.WithAlpha(.60f) : ink.WithAlpha(c.high_contrast ? .33f : .05f),
+                       current ? 2 : 1);
+        }
         const float cy = top + height * .5f;
-        Flag(locale.flag, left + 21, cy - 27, 72);
+        Flag(locale.flag, left + 18, cy - 24, 64);
         const auto fg = focus ? base : ink;
-        const auto sub = focus ? base.WithAlpha(.81f) : muted;
-        Text(left + 112, cy - 17, locale.native, 24, fg, true, Left, width - 148);
-        Text(left + 112, cy + 20, locale.english, 18, sub, false, Left, width - 130);
+        const auto sub = focus ? base.WithAlpha(.88f) : muted;
+        Text(left + 100, cy - 13, locale.native, 23, fg, true, Left, width - 146);
+        Text(left + 100, cy + 15, locale.english, 17, sub, false, Left, width - 142);
         if (current) {
-            Circle(left + width - 19, top + 18, 27, coral);
-            Icon(Check, left + width - 19, top + 18, 17, white);
+            Circle(left + width - 28, cy, 28, coral);
+            Icon(Check, left + width - 28, cy, 18, white);
         }
     }
-    r.DrawRect(x + 44, y + h - 95, w - 88, 1, 0, stroke);
+    r.DrawRect(x + 44, y + h - 88, w - 88, 1, 0, stroke);
     Credits(x + 44, y + h - 48, 794);
     const auto right = Hint(x + w - 50, y + h - 48, UiIcon::Circle, words.cancel);
     Hint(right, y + h - 48, UiIcon::Cross, words.select);
@@ -405,7 +437,7 @@ void MenuPainter::Welcome() {
 
 void MenuPainter::Header() {
     Icon(Hat, 143, 71, 81, white);
-    Text(195, 65, "mariachii", 35, ink, true);
+    Text(195, 65, kAppName, 35, ink, true);
     Icon(GitHub, 208, 109, 24, ink);
     Text(226, 109, "by mihawk-99", 18, ink, true);
     float lengths[3]{}, total = 0;
@@ -713,7 +745,7 @@ void MenuPainter::Intro() {
             Icon(Sparkle, x + (i % 2 ? 1 : -1) * (112 + a * 59), y - 60 + 116 * (i / 2), pulse, i % 2 ? coral : gold);
     }
     const auto label = r.Mark();
-    Text(960, 608 + 22 * (1 - arrive), "mariachii", 81, ink, true, Center);
+    Text(960, 608 + 22 * (1 - arrive), kAppName, 81, ink, true, Center);
     Credits(610, 708, 700, true);
     r.TransformFrom(label, Smooth((s - .09f) / .33f) * (1 - Smooth(dock * 3)));
     r.TransformFrom(mark, 1 - Smooth((dock - .86f) * 7));
@@ -824,10 +856,14 @@ void MenuPainter::Row(float x, float cy, float w, int i, const char* title, Glyp
     if (m.page_ == Page::Settings && i == 6) Flag(SafeInterface(c.interface_language), x + 17, cy - 15, 40);
     else if (m.page_ == Page::Settings && i == 7) Flag(GameChoice(c.game_language).flag, x + 17, cy - 15, 40);
     else Icon(id, x + 37, cy, 27, fg);
-    const bool slider = m.page_ == Page::Audio && (i == 2 || i == 4);
-    const float spare = slider ? 516.f : std::max(215.f, 149.f + r.MeasureText(value.c_str(), 20, focus));
+    const bool slider = (m.page_ == Page::Audio && (i == 2 || i == 4)) ||
+                        (m.page_ == Page::Overlay && (i == 2 || i == 5));
+    const bool overlay_theme = m.page_ == Page::Overlay && i == 4;
+    const float spare = overlay_theme ? 478.f : slider ? 516.f : std::max(215.f, 149.f + r.MeasureText(value.c_str(), 20, focus));
     Text(x + 74, cy, title, 22, fg, focus, Left, w - spare);
-    if (m.page_ == Page::Songs) {
+    if (overlay_theme) {
+        DrawOverlayThemes(r, c.overlay_theme, x + w - 19, cy);
+    } else if (m.page_ == Page::Songs) {
         if (focus && c.music && c.volume) {
             for (int j = 0; j < 4; ++j) {
                 const float h = 15 + 8 * std::sin(m.now_ * 9 + 2.1f * j);
@@ -847,8 +883,10 @@ void MenuPainter::Row(float x, float cy, float w, int i, const char* title, Glyp
 }
 
 void MenuPainter::SettingsPanel() {
+    const auto& hud = Words(0); // Performance overlay controls stay in English.
     const char* title = words.settings;
     const char* note = "";
+    std::string file_note;
     switch (m.page_) {
         case Page::Access: title = words.access; break;
         case Page::Sort: title = words.sort_library; break;
@@ -865,24 +903,24 @@ void MenuPainter::SettingsPanel() {
                                        : words.preview_off;
             break;
         case Page::Overlay:
-            title = words.overlay;
-            note = words.overlay_hint;
+            title = hud.overlay;
+            note = hud.overlay_hint;
             break;
         case Page::Display: {
             title = words.display;
-            const char* fg_hint = "Adaptive frame generation disabled (native pacing).";
+            const char* fg_hint = words.gen_off;
             if (c.frame_gen_mode == FrameGenMode::MihawkGen) {
-                fg_hint = "Built-in neural adaptive frame generation. Works out of the box.";
-            } else if (c.frame_gen_mode == FrameGenMode::Lsfg4) {
-                fg_hint = m.lsfg4_info_.IsReady()
-                              ? "LSFG 4 DLL verified at /data/mariachii/framegen/Lossless.dll."
-                              : "LSFG 4 requires your Steam Lossless.dll in /data/mariachii/framegen/.";
+                fg_hint = words.gen_builtin;
+            } else if (c.frame_gen_mode == FrameGenMode::Lsfg4 && m.row_ == 1) {
+                file_note = m.lsfg4_info_.IsReady()
+                    ? std::string(words.dll_verified) + " " + m.lsfg4_info_.resolved_path
+                    : std::string(words.dll_install) + " " + gpu::DefaultLsfg4Directory(c.data_root);
+                fg_hint = file_note.c_str();
             }
             const char* hints[]{
                 c.vsync_locked_60 ? words.vsync_on : words.vsync_off,
                 fg_hint,
-                "Pure adaptive target FPS (60-144). Automatically caps to your display refresh.",
-                "Step-by-step PC Steam -> PS5 setup guide and live DLL status for LSFG 4.",
+                words.gen_fps_hint, words.gen_guide,
                 words.bg_hint,
                 words.logo_hint,
                 words.time_hint,
@@ -911,10 +949,19 @@ void MenuPainter::SettingsPanel() {
         if (i >= first && i < first + visible)
             Row(x + 41, y + 157 + (i - first) * 79, w - 82, i, name, icon, v, tick, red);
     };
+    const auto slider = [&](int i, const char* label, Glyph icon, unsigned level, int low, int high) {
+        row(i, label, icon, Percent(level));
+        const float sx = x + w - 444, cy = y + 157 + (i - first) * 79;
+        const float fill = 245.f * (std::clamp(static_cast<int>(level), low, high) - low) / (high - low);
+        r.DrawRect(sx, cy - 3, 245, 6, 3, muted.WithAlpha(.35f));
+        if (fill > 0) r.DrawRect(sx, cy - 3, fill, 6, 3, coral);
+        Circle(sx + fill, cy, 27, stroke);
+        Circle(sx + fill, cy, 23, white);
+    };
     if (m.page_ == Page::Settings) {
         row(0, words.theme, dark ? Moon : Sun, ThemeName(c.Theme(), words));
         row(1, words.audio, c.music ? Music : Muted, c.music ? kMenuSongs[SongIndex(c.music_track)].title : words.off);
-        row(2, words.overlay, Overlay);
+        row(2, hud.overlay, Overlay);
         row(3, words.display, Display);
         row(4, words.controls, Pad);
         row(5, words.profile, Player, c.player);
@@ -933,43 +980,37 @@ void MenuPainter::SettingsPanel() {
         for (int i = 0; i < 4; ++i)
             row(i, sort_names[i], i == 0 ? Star : i == 1 ? List : i == 2 ? Check : Clock);
     } else if (m.page_ == Page::Audio) {
-        const auto slider = [&](int i, const char* label, unsigned level) {
-            row(i, label, Volume, Percent(level));
-            const float sx = x + w - 444, cy = y + 157 + i * 79;
-            r.DrawRect(sx, cy - 3, 245, 6, 3, muted.WithAlpha(.35f));
-            r.DrawRect(sx, cy - 3, 2.45f * level, 6, 3, coral);
-            Circle(sx + 2.45f * level, cy, 27, stroke);
-            Circle(sx + 2.45f * level, cy, 23, white);
-        };
         row(0, words.song, List, kMenuSongs[SongIndex(c.music_track)].title);
         row(1, words.music, c.music ? Music : Muted, "", c.music);
-        slider(2, words.music_level, c.volume);
+        slider(2, words.music_level, Volume, c.volume, 0, 100);
         row(3, words.sounds, Sound, "", c.sounds);
-        slider(4, words.sound_level, c.sound_volume);
+        slider(4, words.sound_level, Volume, c.sound_volume, 0, 100);
     } else if (m.page_ == Page::Songs) {
         for (int i = 0; i < m.RowCount(); ++i) row(i, kMenuSongs[i].title, Music);
     } else if (m.page_ == Page::Overlay) {
-        const char* mode[]{words.off, "FPS", words.compact, words.full};
-        const char* corner[]{words.top_left, words.top_right, words.bottom_left, words.bottom_right};
-        const char* shortcut[]{"L3 + R3", words.touchpad, words.disabled};
-        row(0, words.show, Overlay, mode[static_cast<int>(c.overlay_mode)]);
-        row(1, words.position, Display, corner[static_cast<int>(c.overlay_pos)]);
-        row(2, words.opacity, Sliders, Percent(c.overlay_opacity_pct));
-        row(3, words.shortcut, Pad, shortcut[c.overlay_hotkey]);
+        const char* mode[]{hud.off, "FPS", hud.compact, hud.full};
+        const char* corner[]{hud.top_left, hud.top_right, hud.bottom_left, hud.bottom_right};
+        const char* shortcut[]{"L3 + R3", hud.touchpad, hud.disabled};
+        row(0, hud.show, Overlay, mode[static_cast<int>(c.overlay_mode)]);
+        row(1, hud.position, Display, corner[static_cast<int>(c.overlay_pos)]);
+        slider(2, hud.opacity, Sliders, c.overlay_opacity_pct, 45, 96);
+        row(3, hud.shortcut, Pad, shortcut[c.overlay_hotkey]);
+        row(4, hud.theme, Sparkle);
+        slider(5, "Size", Sliders, c.overlay_size_pct, MariachiiConfig::kMinOverlaySize, MariachiiConfig::kMaxOverlaySize);
     } else if (m.page_ == Page::Display) {
         const std::string fg_val = (c.frame_gen_mode == FrameGenMode::Off)
                                        ? std::string(words.off)
                                        : std::string(MariachiiConfig::FrameGenModeName(c.frame_gen_mode));
         const std::string target_val =
             std::to_string(MariachiiConfig::SanitizeFrameGenTargetFps(c.frame_gen_target_fps)) + " FPS";
-        std::string lsfg_badge = gpu::Lsfg4StatusShortName(m.lsfg4_info_.status);
+        std::string lsfg_badge = m.Lsfg4Label(false);
         if (m.lsfg4_info_.IsReady() && !m.lsfg4_info_.file_version.empty()) {
-            lsfg_badge = "Ready (v" + m.lsfg4_info_.file_version + ")";
+            lsfg_badge += " (v" + m.lsfg4_info_.file_version + ")";
         }
         row(0, "VSync", Display, "", c.vsync_locked_60);
-        row(1, "Frame Generation", Sparkle, fg_val);
-        row(2, "Frame Generation Target", Sliders, target_val);
-        row(3, "LSFG 4 Setup (User DLL)", List, lsfg_badge);
+        row(1, words.gen_mode, Sparkle, fg_val);
+        row(2, words.gen_target, Sliders, target_val);
+        row(3, words.gen_setup, List, lsfg_badge);
         row(4, words.backgrounds, Grid, "", c.background_art);
         row(5, words.logos, Star, "", c.show_logos);
         row(6, words.clock, Clock, "", c.clock24);
@@ -1098,7 +1139,8 @@ void MenuPainter::KeyboardPanel() {
     const std::string chars =
         m.caps_ ? "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_ " : "abcdefghijklmnopqrstuvwxyz0123456789.-_ ";
     for (int i = 0; i < 40; ++i) {
-        const float x = 476 + (i % 10) * 98, y = 446 + (i / 10) * 78;
+        const int column = r.RightToLeft() ? 9 - i % 10 : i % 10;
+        const float x = 476 + column * 98, y = 446 + (i / 10) * 78;
         r.DrawRect(x, y, 86, 66, 15, m.row_ == i ? ink : soft);
         Text(x + 43, y + 33, i == 39 ? words.space : chars.substr(i, 1), i == 39 ? 17 : 25,
              m.row_ == i ? base : ink, true, Center);
@@ -1117,7 +1159,7 @@ void MenuPainter::KeyboardPanel() {
 void MenuPainter::AboutPanel() {
     Panel(502, 124, 916, 832, words.about);
     Icon(Hat, 960, 297, 148, white);
-    Text(960, 411, "mariachii", 49, ink, true, Center);
+    Text(960, 411, kAppName, 49, ink, true, Center);
     Credits(553, 481, 814, true);
     r.DrawRect(843, 526, 234, 234, 19, white);
     r.DrawImage(m.qr_, 855, 538, 210, 210, 0);
@@ -1131,7 +1173,7 @@ void MenuPainter::AboutPanel() {
 void MenuPainter::FrameGenSetupPanel() {
     const float w = 1044.f, h = 842.f;
     const float x = (1920.f - w) * .5f, y = (1080.f - h) * .5f;
-    Panel(x, y, w, h, "LSFG 4 Setup (User DLL)");
+    Panel(x, y, w, h, words.gen_setup);
 
     const auto& info = m.lsfg4_info_;
     const bool ready = info.IsReady();
@@ -1143,16 +1185,17 @@ void MenuPainter::FrameGenSetupPanel() {
     r.DrawRect(cx, y + 114.f, cw, 112.f, 20.f, soft, status_col.WithAlpha(dark ? .65f : .55f), 2.f);
     Circle(cx + 42.f, y + 170.f, 44.f, status_col.WithAlpha(.20f));
     Icon(ready ? Check : Display, cx + 42.f, y + 170.f, 24.f, status_col);
-    const char* headline = ready
-                               ? "LSFG 4 Detected & Valid"
-                               : (old_v3 ? "Older Lossless.dll Detected (LSFG 3 Only)"
-                                         : (info.status == gpu::Lsfg4Status::Missing
-                                                ? "Lossless.dll Not Found on PS5"
-                                                : "Lossless.dll Invalid or Incomplete"));
-    Text(cx + 82.f, y + 150.f, headline, 25.f, ink, true, Left, cw - 104.f);
-    const std::string sub = !info.detail.empty()
-                                ? info.detail
-                                : std::string("Place your PC Steam Lossless.dll in /data/mariachii/framegen/");
+    Text(cx + 82.f, y + 150.f, m.Lsfg4Label(true), 25.f, ink, true, Left, cw - 104.f);
+    std::string sub = info.resolved_path;
+    if ((!c.interface_language || c.interface_language == InterfaceIndex("en-gb")) && !info.detail.empty()) {
+        sub = info.detail;
+    } else if (info.status == gpu::Lsfg4Status::Missing) {
+        sub = std::string(words.dll_install) + " " + gpu::DefaultLsfg4Directory(c.data_root);
+    } else if (ready || info.status == gpu::Lsfg4Status::IncompleteShaders) {
+        sub = "LSFG 4  ·  " + std::to_string(info.lsfg4_shader_count) + "/" +
+              std::to_string(gpu::Lsfg4Inspection::kExpectedShaderCount);
+        if (!info.file_version.empty()) sub += "  ·  v" + info.file_version;
+    }
     Text(cx + 82.f, y + 188.f, sub.c_str(), 18.5f, muted, false, Left, cw - 104.f);
 
     // Step-by-step Visual Instructions (3 numbered cards)
@@ -1170,21 +1213,17 @@ void MenuPainter::FrameGenSetupPanel() {
         }
     };
 
-    step_card(y + 246.f, "1", "Find Lossless.dll on your PC (Steam)",
-              "In Steam: right-click Lossless Scaling (3.3+) -> Manage -> Browse local files",
+    step_card(y + 246.f, "1", words.dll_find, words.dll_browse,
               "Steam\\steamapps\\common\\Lossless Scaling\\Lossless.dll", false);
 
     const std::string target_path = gpu::DefaultLsfg4DllPath(c.data_root);
-    step_card(y + 396.f, "2", "Copy ONLY Lossless.dll to your PS5 Pro",
-              "Upload Lossless.dll via FTP or USB into Mariachii's framegen folder:",
-              target_path.c_str(), true);
+    step_card(y + 396.f, "2", words.dll_copy, words.dll_transfer, target_path.c_str(), true);
 
-    step_card(y + 546.f, "3", "Re-scan & Select Adaptive LSFG 4",
-              "Press Cross to re-scan now, then select LSFG 4 and your Target FPS (60-144 FPS).",
-              "MihawkGen (built-in default) needs no DLL · Lossless.dll loads only at runtime", false);
+    step_card(y + 546.f, "3", words.dll_enable, words.dll_rescan_hint, words.dll_runtime, false);
 
     r.DrawRect(cx, y + h - 102.f, cw, 1.f, 0.f, stroke);
-    Hint(cx + 190.f, y + h - 54.f, UiIcon::Cross, "Re-scan Folder");
+    Hint(cx + 52.f + std::min(298.f, r.MeasureText(words.dll_rescan, 25, true)),
+         y + h - 54.f, UiIcon::Cross, words.dll_rescan);
     Hint(cx + cw - 12.f, y + h - 54.f, UiIcon::Circle, words.back);
 }
 
@@ -1226,7 +1265,7 @@ void MenuPainter::MappingPanel() {
         Physical(c.buttons.Source(m.binding_)) + "    /    " + Control(PadMap::actions[m.binding_]);
     if (listening)
         label = std::string(words.press_button) + " " + Control(PadMap::actions[m.binding_]) + "    " +
-                std::to_string(std::max(0, static_cast<int>(std::ceil(m.deadline_ - m.now_)))) + "s";
+                std::to_string(std::max(0, static_cast<int>(std::ceil(m.deadline_ - m.now_)))) + " " + words.seconds;
     Text(587, 888, label.c_str(), 24, base, true, Center, 618);
 }
 
@@ -1238,7 +1277,7 @@ void MenuPainter::Studio() {
     v.dark = dark;
     const unsigned model = v.model;
     if (mapping) {
-        v.center_x = 588;
+        v.center_x = r.LayoutX(588);
         v.center_y = 493;
         v.height = 595;
         v.zoom = 1;
@@ -1272,6 +1311,9 @@ void MenuPainter::Studio() {
         r.DrawStudio(v);
         float x, y;
         renderer.Point(v.highlight, x, y);
+        // The projected point is already in screen space. Only the surrounding
+        // menu changes direction, never the model or its physical buttons.
+        x = r.LayoutX(x);
         r.DrawRect(x - 31, y - 31, 62, 62, 31, clear, H(0xffffff, .94f), 3);
         r.DrawRect(x - 34, y - 34, 68, 68, 34, clear, H(0x3086ff), 4);
     }
@@ -1324,7 +1366,7 @@ void MenuPainter::Studio() {
         }
         // Exact analog positions stay visible even when the back triggers face away.
         for (int side = 0; side < 2; ++side) {
-            const float x = side ? 1698 : 222;
+            const float x = r.LayoutX(side ? 1698 : 222);
             const float h = Unit(m.physical_.triggers[side]);
             const float sx = m.physical_.sticks[2 * side], sy = m.physical_.sticks[2 * side + 1];
             r.DrawShadow(x - 109, 369, 218, 329, 37, H(0x081632,.18f), 24);
@@ -1337,7 +1379,7 @@ void MenuPainter::Studio() {
             r.DrawLine(x-70, 552, x+70, 552, 1.5f, stroke);
             r.DrawLine(x, 482, x, 622, 1.5f, stroke);
             const float magnitude = std::max(1.f, std::hypot(sx, sy));
-            const float dx = x + sx * 59 / magnitude, dy = 552 + sy * 59 / magnitude;
+            const float dx = x + (r.RightToLeft() ? -sx : sx) * 59 / magnitude, dy = 552 + sy * 59 / magnitude;
             Circle(dx, dy, 26, m.physical_.Down(10 + side) ? coral : accent);
             Circle(dx, dy, 10, paper);
             Text(x, 653, side ? "R3" : "L3", 20, ink, true, Center);
@@ -1495,7 +1537,7 @@ void MenuPainter::Toast() {
 #include "ui/menu_panels.inc"
 
 void MenuPainter::Draw() {
-    r.BeginBuild();
+    r.BeginBuild(m.Mirrored());
     if (c.NeedsDownloadNotice()) {
         m.notice_drawn_ = true;
         DownloadPanel(false);

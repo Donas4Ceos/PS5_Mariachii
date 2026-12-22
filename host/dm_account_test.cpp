@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "platform/memory_account.h"
 #include <ps5platform/kernel.h>
 #include <ps5platform/memory.h>
@@ -16,6 +19,27 @@ int main() {
     uint64_t free_bytes = 0, largest_hint = 0;
     CHECK(QueryImageHeadroom(free_bytes, &largest_hint));
     CHECK(free_bytes == capacity && largest_hint == capacity);
+    {
+        GpuRequest one_byte(1);
+        CHECK(one_byte.Leaves(capacity - page) && !one_byte.Leaves(capacity - page + 1));
+        CHECK(QueryImageHeadroom(free_bytes, &largest_hint) && free_bytes == capacity - page);
+        CHECK(largest_hint == free_bytes && !DirectUsage().live_bytes);
+        CHECK(!GpuRequest(UINT64_MAX).Leaves(0));
+    }
+    // All four lanes see the same physical pool. Exactly two extra chunks fit.
+    std::atomic<unsigned> ready{0}, admitted{0};
+    std::thread workers[4];
+    for (auto& worker : workers) {
+        worker = std::thread([&] {
+            GpuRequest req(16 * mib);
+            if (req.Leaves(224 * mib)) admitted.fetch_add(1);
+            ready.fetch_add(1);
+            while (ready.load() != 4) std::this_thread::yield();
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    CHECK(admitted == 2 && !DirectUsage().live_bytes);
+    CHECK(QueryImageHeadroom(free_bytes) && free_bytes == capacity);
     using mariachii::platform::MemPool;
     SetPoolBytes(MemPool::GuestWarm, 2 * mib);
     SetPoolBytes(MemPool::JitReserved, 512 * mib);

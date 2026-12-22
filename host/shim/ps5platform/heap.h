@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Linux host stand-in for PS5 Payload SDK <ps5platform/heap.h>
 #pragma once
 

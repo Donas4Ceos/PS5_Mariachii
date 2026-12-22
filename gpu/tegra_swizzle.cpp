@@ -1,7 +1,11 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "gpu/tegra_swizzle.h"
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 namespace mariachii::gpu {
 
@@ -15,21 +19,8 @@ inline uint32_t DivCeil(uint32_t a, uint32_t b) {
     return (a + b - 1) / b;
 }
 
-// Bijective Tegra X1 / Maxwell intra-GOB byte offset for x_in_gob in [0..63], y_in_gob in [0..7].
-inline uint32_t IntraGobOffsetMaxwell(uint32_t x, uint32_t y) {
-    return ((x & 32u) << 3) | ((y & 6u) << 5) | ((x & 16u) << 1) | ((y & 1u) << 4) | (x & 15u);
-}
-
-// Bijective Switch 2 (T239 / Ampere native_tiling) intra-GOB byte offset for x_in_gob in [0..63], y_in_gob in [0..7].
-// Switch 2 swaps bits 5 and 6 relative to Tegra X1's GOB layout.
-inline uint32_t IntraGobOffset(uint32_t x, uint32_t y) {
-    const uint32_t off = IntraGobOffsetMaxwell(x, y);
-    const uint32_t diff = ((off >> 5) ^ (off >> 6)) & 1u;
-    return off ^ (diff << 5) ^ (diff << 6);
-}
-
 inline uint32_t IntraGobOffsetSel(uint32_t x, uint32_t y, bool maxwell_gob) {
-    return maxwell_gob ? IntraGobOffsetMaxwell(x, y) : IntraGobOffset(x, y);
+    return TegraIntraGobOffset(x, y, maxwell_gob);
 }
 
 inline void UnpackFullGobSwitch2(uint8_t* dst0, size_t row_bytes, const uint8_t* gob) {
@@ -145,7 +136,7 @@ void DeswizzleBlockLinear3D(uint8_t* dst_linear, const uint8_t* src_swizzled,
     uint32_t bh = block_height_gobs > 0 ? block_height_gobs : 1u;
     uint32_t bd = block_depth_gobs > 0 ? block_depth_gobs : 1u;
     while (bh > 1u && height <= (bh >> 1) * kGobHeightRows) bh >>= 1;
-    while (bd > 1u && depth <= (bd >> 1)) bd >>= 1;
+    // block_depth_gobs is NOT shrunk against depth on single-mip 3D volumes (matches tegra_swizzle.h).
 
     const uint32_t row_bytes = width * bpp;
     const size_t slice_bytes = static_cast<size_t>(height) * row_bytes;
@@ -212,12 +203,11 @@ void SwizzleSubrect(uint8_t* dst_swizzled, size_t dst_cap, const uint8_t* src_li
             static_cast<size_t>(block_y) * gobs_x * block_stride + static_cast<size_t>(in_block_y) * kGobSizeBytes;
         const uint8_t* src_row = src_linear + src_row_off;
         if (aligned16) {
-            const uint32_t intra_y = maxwell_gob ? IntraGobOffsetMaxwell(0u, in_gob_y) : IntraGobOffset(0u, in_gob_y);
             const uint32_t intra_x_lut[4] = {
-                intra_y,
-                maxwell_gob ? IntraGobOffsetMaxwell(16u, in_gob_y) : IntraGobOffset(16u, in_gob_y),
-                maxwell_gob ? IntraGobOffsetMaxwell(32u, in_gob_y) : IntraGobOffset(32u, in_gob_y),
-                maxwell_gob ? IntraGobOffsetMaxwell(48u, in_gob_y) : IntraGobOffset(48u, in_gob_y),
+                TegraIntraGobOffset(0u, in_gob_y, maxwell_gob),
+                TegraIntraGobOffset(16u, in_gob_y, maxwell_gob),
+                TegraIntraGobOffset(32u, in_gob_y, maxwell_gob),
+                TegraIntraGobOffset(48u, in_gob_y, maxwell_gob),
             };
             for (uint32_t rx = 0; rx < copy_bytes; rx += 16u) {
                 const uint32_t xb = x0_bytes + rx;
@@ -277,10 +267,10 @@ void UnswizzleSubrect(uint8_t* dst_linear, size_t dst_cap, const uint8_t* src_sw
         uint8_t* dst_row = dst_linear + dst_row_off;
         if (aligned16) {
             const uint32_t intra_x_lut[4] = {
-                maxwell_gob ? IntraGobOffsetMaxwell(0u, in_gob_y) : IntraGobOffset(0u, in_gob_y),
-                maxwell_gob ? IntraGobOffsetMaxwell(16u, in_gob_y) : IntraGobOffset(16u, in_gob_y),
-                maxwell_gob ? IntraGobOffsetMaxwell(32u, in_gob_y) : IntraGobOffset(32u, in_gob_y),
-                maxwell_gob ? IntraGobOffsetMaxwell(48u, in_gob_y) : IntraGobOffset(48u, in_gob_y),
+                TegraIntraGobOffset(0u, in_gob_y, maxwell_gob),
+                TegraIntraGobOffset(16u, in_gob_y, maxwell_gob),
+                TegraIntraGobOffset(32u, in_gob_y, maxwell_gob),
+                TegraIntraGobOffset(48u, in_gob_y, maxwell_gob),
             };
             for (uint32_t rx = 0; rx < copy_bytes; rx += 16u) {
                 const uint32_t xb = x0_bytes + rx;
@@ -308,6 +298,326 @@ void UnswizzleSubrect(uint8_t* dst_linear, size_t dst_cap, const uint8_t* src_sw
             rx += take;
         }
     }
+}
+
+size_t BlockLinearSize3D(uint32_t width, uint32_t height, uint32_t depth, uint32_t bpp,
+                         uint32_t block_height_gobs, uint32_t block_depth_gobs) {
+    if (width == 0u || height == 0u || depth == 0u || bpp == 0u) return 0u;
+    const uint32_t bh = block_height_gobs > 0u ? block_height_gobs : 1u;
+    const uint32_t bd = block_depth_gobs > 0u ? block_depth_gobs : 1u;
+    const uint32_t gobs_x = DivCeil(static_cast<uint32_t>(width * bpp), kGobWidthBytes);
+    const uint32_t blocks_y = DivCeil(height, kGobHeightRows * bh);
+    const uint32_t blocks_z = DivCeil(depth, bd);
+    return static_cast<size_t>(gobs_x) * blocks_y * blocks_z * bh * bd * kGobSizeBytes;
+}
+
+size_t BlockLinearColumnOffset3D(uint32_t width, uint32_t height, uint32_t bpp,
+                                 uint32_t block_height_gobs, uint32_t block_depth_gobs,
+                                 uint32_t gob_x, uint32_t block_y, uint32_t z) {
+    const uint32_t bh = block_height_gobs > 0u ? block_height_gobs : 1u;
+    const uint32_t bd = block_depth_gobs > 0u ? block_depth_gobs : 1u;
+    const uint32_t gobs_x = DivCeil(static_cast<uint32_t>(width * bpp), kGobWidthBytes);
+    const uint32_t blocks_y = DivCeil(height, kGobHeightRows * bh);
+    const size_t xy_gob_bytes = static_cast<size_t>(bh) * kGobSizeBytes;
+    const size_t block_stride = xy_gob_bytes * bd;
+    const size_t z_block_stride = static_cast<size_t>(gobs_x) * blocks_y * block_stride;
+    const uint32_t bz = z / bd;
+    const uint32_t in_blk_z = z % bd;
+    return static_cast<size_t>(bz) * z_block_stride +
+           static_cast<size_t>(block_y) * gobs_x * block_stride +
+           static_cast<size_t>(gob_x) * block_stride +
+           static_cast<size_t>(in_blk_z) * xy_gob_bytes;
+}
+
+void SwizzleSubrect3DCols(uint32_t dst_width, uint32_t dst_height, uint32_t dst_depth,
+                          uint32_t bpp, uint32_t dst_x, uint32_t dst_y, uint32_t dst_z,
+                          uint32_t copy_w, uint32_t num_lines,
+                          uint32_t block_height_gobs, uint32_t block_depth_gobs,
+                          const uint8_t* src_linear, size_t src_cap, uint32_t src_pitch,
+                          BlockLinearColReadFn read_col, BlockLinearColWriteFn write_col,
+                          void* user, bool maxwell_gob,
+                          size_t* out_min_off, size_t* out_max_end) {
+    if (out_min_off != nullptr) *out_min_off = ~size_t{0};
+    if (out_max_end != nullptr) *out_max_end = 0u;
+    if (!src_linear || !write_col || bpp == 0u ||
+        dst_width == 0u || dst_height == 0u || dst_depth == 0u ||
+        copy_w == 0u || num_lines == 0u ||
+        dst_x >= dst_width || dst_y >= dst_height || dst_z >= dst_depth) {
+        return;
+    }
+    const uint32_t bh = block_height_gobs > 0u ? block_height_gobs : 1u;
+    const uint32_t bd = block_depth_gobs > 0u ? block_depth_gobs : 1u;
+    const size_t row_bytes_sz = static_cast<size_t>(dst_width) * bpp;
+    const size_t x0_bytes_sz = static_cast<size_t>(dst_x) * bpp;
+    const size_t copy_bytes_sz = static_cast<size_t>(copy_w) * bpp;
+    if (row_bytes_sz == 0u || x0_bytes_sz >= row_bytes_sz) return;
+    const uint32_t row_bytes = static_cast<uint32_t>(row_bytes_sz);
+    const uint32_t x0_bytes = static_cast<uint32_t>(x0_bytes_sz);
+    const uint32_t copy_bytes = static_cast<uint32_t>(std::min(copy_bytes_sz, row_bytes_sz - x0_bytes_sz));
+    if (copy_bytes == 0u) return;
+    const uint32_t x1_bytes = x0_bytes + copy_bytes;
+    const uint32_t pitch = src_pitch >= static_cast<uint32_t>(copy_bytes_sz)
+                               ? src_pitch
+                               : static_cast<uint32_t>(copy_bytes_sz);
+
+    const uint32_t gobs_x = DivCeil(row_bytes, kGobWidthBytes);
+    const uint32_t blocks_y = DivCeil(dst_height, kGobHeightRows * bh);
+    const uint32_t blocks_z = DivCeil(dst_depth, bd);
+    const size_t xy_gob_bytes = static_cast<size_t>(bh) * kGobSizeBytes;
+    const size_t block_stride = xy_gob_bytes * bd;
+    const size_t z_block_stride = static_cast<size_t>(gobs_x) * blocks_y * block_stride;
+    const size_t total_vol_bytes = static_cast<size_t>(blocks_z) * z_block_stride;
+
+    const uint32_t gx_begin = x0_bytes >> 6;
+    const uint32_t gx_end = (x1_bytes - 1u) >> 6;
+    const uint32_t bh_rows = bh * kGobHeightRows;
+
+    uint8_t stack_col[8192];
+    std::vector<uint8_t> heap_col;
+    uint8_t* col_buf = stack_col;
+    if (xy_gob_bytes > sizeof(stack_col)) {
+        heap_col.resize(xy_gob_bytes);
+        col_buf = heap_col.data();
+    }
+
+    uint32_t unprocessed = num_lines;
+    const uint32_t extent_y = std::min(num_lines, dst_height - dst_y);
+    size_t src_slice_base = 0u;
+
+    for (uint32_t s = 0u; dst_z + s < dst_depth && unprocessed > 0u; ++s) {
+        const uint32_t z = dst_z + s;
+        const uint32_t lines_in_y = std::min(unprocessed, extent_y);
+        const uint32_t y_end = dst_y + lines_in_y;
+        const uint32_t by_begin = (dst_y >> 3) / bh;
+        const uint32_t by_end = ((y_end - 1u) >> 3) / bh;
+        const size_t z_base = static_cast<size_t>(z / bd) * z_block_stride +
+                              static_cast<size_t>(z % bd) * xy_gob_bytes;
+
+        if (src_slice_base + copy_bytes > src_cap) break;
+
+        for (uint32_t by = by_begin; by <= by_end && by < blocks_y; ++by) {
+            const uint32_t col_y0 = by * bh_rows;
+            const uint32_t col_y1 = std::min(col_y0 + bh_rows, dst_height);
+            const uint32_t ov_y0 = std::max(col_y0, dst_y);
+            const uint32_t ov_y1 = std::min(col_y1, y_end);
+            if (ov_y1 <= ov_y0) continue;
+
+            const size_t last_row_off = src_slice_base + static_cast<size_t>(ov_y1 - 1u - dst_y) * pitch;
+            if (src_slice_base + static_cast<size_t>(ov_y0 - dst_y) * pitch + copy_bytes > src_cap) continue;
+            const bool rows_in_cap = (last_row_off + copy_bytes <= src_cap);
+            const size_t by_base = z_base + static_cast<size_t>(by) * gobs_x * block_stride;
+
+            for (uint32_t gx = gx_begin; gx <= gx_end && gx < gobs_x; ++gx) {
+                const uint32_t col_x0 = gx * kGobWidthBytes;
+                const uint32_t col_x1 = std::min(col_x0 + kGobWidthBytes, row_bytes);
+                const uint32_t ov_x0 = std::max(col_x0, x0_bytes);
+                const uint32_t ov_x1 = std::min(col_x1, x1_bytes);
+                if (ov_x1 <= ov_x0) continue;
+
+                const size_t col_off = by_base + static_cast<size_t>(gx) * block_stride;
+                if (col_off + xy_gob_bytes > total_vol_bytes) continue;
+
+                const bool full_col = rows_in_cap &&
+                                      ov_x0 == col_x0 && ov_x1 == col_x1 &&
+                                      ov_y0 == col_y0 && ov_y1 == col_y1;
+                if (full_col || read_col == nullptr) {
+                    std::memset(col_buf, 0, xy_gob_bytes);
+                } else {
+                    read_col(col_off, col_buf, xy_gob_bytes, user);
+                }
+
+                for (uint32_t y = ov_y0; y < ov_y1; ++y) {
+                    const size_t lin_row_off = src_slice_base + static_cast<size_t>(y - dst_y) * pitch;
+                    if (lin_row_off + copy_bytes > src_cap) break;
+                    const uint32_t in_gob_y = y & 7u;
+                    const uint32_t in_blk_y = (y >> 3) - by * bh;
+                    const size_t gob_base = static_cast<size_t>(in_blk_y) * kGobSizeBytes;
+                    const uint8_t* lin_ptr = src_linear + lin_row_off + (ov_x0 - x0_bytes);
+                    uint32_t xb = ov_x0;
+                    while (xb < ov_x1) {
+                        const uint32_t rem_in_16 = 16u - (xb & 15u);
+                        const uint32_t take = std::min(ov_x1 - xb, rem_in_16);
+                        const size_t off = gob_base + IntraGobOffsetSel(xb & 63u, in_gob_y, maxwell_gob);
+                        std::memcpy(col_buf + off, lin_ptr + (xb - ov_x0), take);
+                        xb += take;
+                    }
+                }
+
+                write_col(col_off, col_buf, xy_gob_bytes, user);
+                if (out_min_off != nullptr && col_off < *out_min_off) *out_min_off = col_off;
+                if (out_max_end != nullptr && col_off + xy_gob_bytes > *out_max_end) {
+                    *out_max_end = col_off + xy_gob_bytes;
+                }
+            }
+        }
+
+        unprocessed -= lines_in_y;
+        src_slice_base += static_cast<size_t>(lines_in_y) * pitch;
+    }
+}
+
+void UnswizzleSubrect3DCols(uint8_t* dst_linear, size_t dst_cap, uint32_t dst_pitch,
+                            uint32_t src_width, uint32_t src_height, uint32_t src_depth,
+                            uint32_t bpp, uint32_t src_x, uint32_t src_y, uint32_t src_z,
+                            uint32_t copy_w, uint32_t num_lines,
+                            uint32_t block_height_gobs, uint32_t block_depth_gobs,
+                            BlockLinearColReadFn read_col, void* user,
+                            bool maxwell_gob) {
+    if (!dst_linear || !read_col || bpp == 0u ||
+        src_width == 0u || src_height == 0u || src_depth == 0u ||
+        copy_w == 0u || num_lines == 0u ||
+        src_x >= src_width || src_y >= src_height || src_z >= src_depth) {
+        return;
+    }
+    const uint32_t bh = block_height_gobs > 0u ? block_height_gobs : 1u;
+    const uint32_t bd = block_depth_gobs > 0u ? block_depth_gobs : 1u;
+    const size_t row_bytes_sz = static_cast<size_t>(src_width) * bpp;
+    const size_t x0_bytes_sz = static_cast<size_t>(src_x) * bpp;
+    const size_t copy_bytes_sz = static_cast<size_t>(copy_w) * bpp;
+    if (row_bytes_sz == 0u || x0_bytes_sz >= row_bytes_sz) return;
+    const uint32_t row_bytes = static_cast<uint32_t>(row_bytes_sz);
+    const uint32_t x0_bytes = static_cast<uint32_t>(x0_bytes_sz);
+    const uint32_t copy_bytes = static_cast<uint32_t>(std::min(copy_bytes_sz, row_bytes_sz - x0_bytes_sz));
+    if (copy_bytes == 0u) return;
+    const uint32_t x1_bytes = x0_bytes + copy_bytes;
+    const uint32_t pitch = dst_pitch >= static_cast<uint32_t>(copy_bytes_sz)
+                               ? dst_pitch
+                               : static_cast<uint32_t>(copy_bytes_sz);
+
+    const uint32_t gobs_x = DivCeil(row_bytes, kGobWidthBytes);
+    const uint32_t blocks_y = DivCeil(src_height, kGobHeightRows * bh);
+    const uint32_t blocks_z = DivCeil(src_depth, bd);
+    const size_t xy_gob_bytes = static_cast<size_t>(bh) * kGobSizeBytes;
+    const size_t block_stride = xy_gob_bytes * bd;
+    const size_t z_block_stride = static_cast<size_t>(gobs_x) * blocks_y * block_stride;
+    const size_t total_vol_bytes = static_cast<size_t>(blocks_z) * z_block_stride;
+
+    const uint32_t gx_begin = x0_bytes >> 6;
+    const uint32_t gx_end = (x1_bytes - 1u) >> 6;
+    const uint32_t bh_rows = bh * kGobHeightRows;
+
+    uint8_t stack_col[8192];
+    std::vector<uint8_t> heap_col;
+    uint8_t* col_buf = stack_col;
+    if (xy_gob_bytes > sizeof(stack_col)) {
+        heap_col.resize(xy_gob_bytes);
+        col_buf = heap_col.data();
+    }
+
+    uint32_t unprocessed = num_lines;
+    const uint32_t extent_y = std::min(num_lines, src_height - src_y);
+    size_t dst_slice_base = 0u;
+
+    for (uint32_t s = 0u; src_z + s < src_depth && unprocessed > 0u; ++s) {
+        const uint32_t z = src_z + s;
+        const uint32_t lines_in_y = std::min(unprocessed, extent_y);
+        const uint32_t y_end = src_y + lines_in_y;
+        const uint32_t by_begin = (src_y >> 3) / bh;
+        const uint32_t by_end = ((y_end - 1u) >> 3) / bh;
+        const size_t z_base = static_cast<size_t>(z / bd) * z_block_stride +
+                              static_cast<size_t>(z % bd) * xy_gob_bytes;
+
+        if (dst_slice_base + copy_bytes > dst_cap) break;
+
+        for (uint32_t by = by_begin; by <= by_end && by < blocks_y; ++by) {
+            const uint32_t col_y0 = by * bh_rows;
+            const uint32_t col_y1 = std::min(col_y0 + bh_rows, src_height);
+            const uint32_t ov_y0 = std::max(col_y0, src_y);
+            const uint32_t ov_y1 = std::min(col_y1, y_end);
+            if (ov_y1 <= ov_y0) continue;
+            if (dst_slice_base + static_cast<size_t>(ov_y0 - src_y) * pitch + copy_bytes > dst_cap) continue;
+
+            const size_t by_base = z_base + static_cast<size_t>(by) * gobs_x * block_stride;
+            for (uint32_t gx = gx_begin; gx <= gx_end && gx < gobs_x; ++gx) {
+                const uint32_t col_x0 = gx * kGobWidthBytes;
+                const uint32_t col_x1 = std::min(col_x0 + kGobWidthBytes, row_bytes);
+                const uint32_t ov_x0 = std::max(col_x0, x0_bytes);
+                const uint32_t ov_x1 = std::min(col_x1, x1_bytes);
+                if (ov_x1 <= ov_x0) continue;
+
+                const size_t col_off = by_base + static_cast<size_t>(gx) * block_stride;
+                if (col_off + xy_gob_bytes > total_vol_bytes) continue;
+
+                read_col(col_off, col_buf, xy_gob_bytes, user);
+
+                for (uint32_t y = ov_y0; y < ov_y1; ++y) {
+                    const size_t lin_row_off = dst_slice_base + static_cast<size_t>(y - src_y) * pitch;
+                    if (lin_row_off + copy_bytes > dst_cap) break;
+                    const uint32_t in_gob_y = y & 7u;
+                    const uint32_t in_blk_y = (y >> 3) - by * bh;
+                    const size_t gob_base = static_cast<size_t>(in_blk_y) * kGobSizeBytes;
+                    uint8_t* lin_ptr = dst_linear + lin_row_off + (ov_x0 - x0_bytes);
+                    uint32_t xb = ov_x0;
+                    while (xb < ov_x1) {
+                        const uint32_t rem_in_16 = 16u - (xb & 15u);
+                        const uint32_t take = std::min(ov_x1 - xb, rem_in_16);
+                        const size_t off = gob_base + IntraGobOffsetSel(xb & 63u, in_gob_y, maxwell_gob);
+                        std::memcpy(lin_ptr + (xb - ov_x0), col_buf + off, take);
+                        xb += take;
+                    }
+                }
+            }
+        }
+
+        unprocessed -= lines_in_y;
+        dst_slice_base += static_cast<size_t>(lines_in_y) * pitch;
+    }
+}
+
+void SwizzleSubrect3D(uint8_t* dst_swizzled, size_t dst_cap, const uint8_t* src_linear, size_t src_cap,
+                      uint32_t bpp, uint32_t dst_width, uint32_t dst_height, uint32_t dst_depth,
+                      uint32_t dst_x, uint32_t dst_y, uint32_t dst_z,
+                      uint32_t copy_w, uint32_t num_lines,
+                      uint32_t block_height_gobs, uint32_t block_depth_gobs,
+                      uint32_t src_pitch, bool maxwell_gob) {
+    if (!dst_swizzled || dst_cap == 0u) return;
+    struct BufIo {
+        uint8_t* buf;
+        size_t cap;
+        static void Read(size_t off, uint8_t* dst, size_t bytes, void* user) {
+            auto* io = static_cast<BufIo*>(user);
+            if (off + bytes <= io->cap) {
+                std::memcpy(dst, io->buf + off, bytes);
+            } else {
+                std::memset(dst, 0, bytes);
+            }
+        }
+        static void Write(size_t off, const uint8_t* src, size_t bytes, void* user) {
+            auto* io = static_cast<BufIo*>(user);
+            if (off + bytes <= io->cap) {
+                std::memcpy(io->buf + off, src, bytes);
+            }
+        }
+    };
+    BufIo io{dst_swizzled, dst_cap};
+    SwizzleSubrect3DCols(dst_width, dst_height, dst_depth, bpp, dst_x, dst_y, dst_z,
+                         copy_w, num_lines, block_height_gobs, block_depth_gobs,
+                         src_linear, src_cap, src_pitch, BufIo::Read, BufIo::Write, &io, maxwell_gob);
+}
+
+void UnswizzleSubrect3D(uint8_t* dst_linear, size_t dst_cap, const uint8_t* src_swizzled, size_t src_cap,
+                        uint32_t bpp, uint32_t src_width, uint32_t src_height, uint32_t src_depth,
+                        uint32_t src_x, uint32_t src_y, uint32_t src_z,
+                        uint32_t copy_w, uint32_t num_lines,
+                        uint32_t block_height_gobs, uint32_t block_depth_gobs,
+                        uint32_t dst_pitch, bool maxwell_gob) {
+    if (!src_swizzled || src_cap == 0u) return;
+    struct BufIo {
+        const uint8_t* buf;
+        size_t cap;
+        static void Read(size_t off, uint8_t* dst, size_t bytes, void* user) {
+            auto* io = static_cast<BufIo*>(user);
+            if (off + bytes <= io->cap) {
+                std::memcpy(dst, io->buf + off, bytes);
+            } else {
+                std::memset(dst, 0, bytes);
+            }
+        }
+    };
+    BufIo io{src_swizzled, src_cap};
+    UnswizzleSubrect3DCols(dst_linear, dst_cap, dst_pitch, src_width, src_height, src_depth,
+                           bpp, src_x, src_y, src_z, copy_w, num_lines,
+                           block_height_gobs, block_depth_gobs, BufIo::Read, &io, maxwell_gob);
 }
 
 namespace {

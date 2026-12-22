@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include <atomic>
@@ -67,7 +70,26 @@ struct DirectStats {
     uint64_t live_bytes = 0, peak_bytes = 0, faults = 0;
 };
 DirectStats DirectUsage();
-// Physical free bytes follow successful allocations, including driver overhead.
+#ifndef MARIACHII_HOST_BUILD
+void InitUploadReserve();
+void ShutdownUploadReserve();
+#endif
+// A short reservation from entering the driver through success or rollback.
+// Mandatory requests always proceed. Speculative expansion must leave space
+// for earlier requests and the command upload reserve.
+class GpuRequest {
+public:
+    explicit GpuRequest(uint64_t bytes);
+    ~GpuRequest();
+    GpuRequest(const GpuRequest&) = delete;
+    GpuRequest& operator=(const GpuRequest&) = delete;
+    bool Leaves(uint64_t reserve) const;
+    static constexpr uint64_t kCommandReserve = 112ull << 20;
+
+private:
+    uint64_t before_ = 0, bytes_ = 0;
+};
+// Available for additional allocations. Pending bytes never affect physical telemetry.
 // Largest contiguous range is a hint from the last hardware survey.
 bool QueryImageHeadroom(uint64_t& free_bytes, uint64_t* largest_hint = nullptr);
 void RecordImageReclaim(uint64_t elapsed_ns, bool denied);

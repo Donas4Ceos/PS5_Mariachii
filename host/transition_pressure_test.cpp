@@ -1,7 +1,11 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "gpu/attachment_plan.h"
 #include "gpu/debug_server.h"
 #include "gpu/pipeline_index.h"
 #include "platform/shader_reserve.h"
+#include "platform/upload_reserve.h"
 
 #include <ps5platform/kernel.h>
 #include <ps5platform/memory.h>
@@ -15,6 +19,111 @@
 
 namespace {
 constexpr int64_t MiB = 1LL << 20;
+
+bool CommandUploads() {
+    using Pool = mariachii::platform::UploadReserve;
+    using Release = Pool::Release;
+    constexpr int64_t capacity = 512 * MiB;
+    mariachii_host_set_dm_pool_bytes(capacity);
+    Pool pool;
+    int64_t storage = -1, others = -1;
+    auto alloc = [&](size_t bytes, int64_t& addr) {
+        return !sceKernelAllocateDirectMemory(0, capacity, bytes, Pool::kAlign, 0, &addr);
+    };
+    CHECK(alloc(Pool::kBytes, storage) && storage == 0);
+    CHECK(!pool.Init(1) && pool.Init(storage) && !pool.Init(storage));
+    CHECK(alloc(capacity - Pool::kBytes, others));
+    for (int64_t i = others; i < capacity; i += 2 * MiB) CHECK(!sceKernelReleaseDirectMemory(i, MiB));
+    ps5_memory_stats before{}, after{};
+    CHECK(ps5_memory_query(&before) && before.largest_bytes == MiB);
+    int64_t addr = -1;
+    CHECK(!alloc(2 * MiB, addr));
+    CHECK(!Pool::Eligible(2 * MiB, 4096, false));
+    CHECK(!Pool::Eligible(Pool::kUnit - 1, 4096, true));
+    CHECK(!Pool::Eligible(Pool::kBytes + 1, 4096, true));
+    CHECK(Pool::Eligible(3 * MiB, 4096, true));
+    CHECK(!Pool::Eligible(Pool::kBytes, 4 * MiB, true));
+    CHECK(!pool.Take(1, 0, capacity, 2 * MiB, Pool::kAlign, &addr));
+    CHECK(pool.Retry(1, 2 * MiB, [&] {
+        return !pool.Take(2, 0, capacity, 2 * MiB, Pool::kAlign, &addr) &&
+               !pool.Take(1, 0, capacity, MiB, Pool::kAlign, &addr) &&
+               pool.Take(1, 2 * MiB, 4 * MiB, 2 * MiB, Pool::kAlign, &addr) && addr == 2 * MiB &&
+               !pool.Take(1, 0, capacity, 2 * MiB, Pool::kAlign, &addr);
+    }));
+    CHECK(pool.Return(others, 2 * MiB) == Release::Foreign);
+    CHECK(pool.Return(addr, MiB) == Release::Invalid);
+    CHECK(pool.Return(addr + MiB, MiB) == Release::Invalid);
+    CHECK(pool.Return(addr, 2 * MiB) == Release::Returned);
+    CHECK(pool.Return(addr, 2 * MiB) == Release::Invalid);
+    // Use every page, including the last one. A failed driver map
+    // returns the suballocation through the same path as final retirement.
+    CHECK(!pool.Retry(1, Pool::kBytes, [&] {
+        if (pool.Take(1, 0, capacity, Pool::kBytes, Pool::kAlign, &addr))
+            (void)pool.Return(addr, Pool::kBytes);
+        return false;
+    }));
+    CHECK(pool.Misses() == 1 && pool.Granted() == 10 * MiB);
+    // Match the first upload, an odd-size expansion and a large aligned
+    // request. Only the rounded driver release may return the loan.
+    int64_t small = -1, odd = -1, large = -1;
+    constexpr size_t page = Pool::kUnit;
+    CHECK(pool.Retry(1, page, [&] { return pool.Take(1, 0, capacity, page, 65536, &small); }));
+    CHECK(pool.Retry(1, 2 * page + 1, [&] {
+        return !pool.Take(1, 0, capacity, 2 * page + 1, 65536, &odd) &&
+               pool.Take(1, 0, capacity, 3 * page, 65536, &odd);
+    }));
+    CHECK(pool.Retry(1, 3 * MiB, [&] { return pool.Take(1, 0, capacity, 3 * MiB, Pool::kAlign, &large); }));
+    CHECK(small == 0 && odd == 65536 && large == 2 * MiB);
+    CHECK(pool.Return(odd, 2 * page + 1) == Release::Invalid);
+    CHECK(pool.Return(odd + page, page) == Release::Invalid);
+    CHECK(pool.Return(large, 3 * MiB) == Release::Returned);
+    CHECK(pool.Return(odd, 3 * page) == Release::Returned);
+    CHECK(pool.Return(small, page) == Release::Returned);
+    CHECK(pool.Retry(2, Pool::kBytes, [&] {
+        return pool.Take(2, 0, capacity, Pool::kBytes, Pool::kAlign, &addr);
+    }));
+    CHECK(pool.Return(addr, Pool::kBytes) == Release::Returned);
+    std::array<std::thread, 4> workers;
+    std::array<int64_t, 4> loans{};
+    std::atomic<uint32_t> arrived{0};
+    std::atomic<bool> ok{true};
+    for (size_t i = 0; i < workers.size(); ++i) {
+        workers[i] = std::thread([&, i] {
+            if (!pool.Retry(i + 1, 2 * MiB, [&] {
+                    return pool.Take(i + 1, 0, capacity, 2 * MiB, Pool::kAlign, &loans[i]);
+                })) ok = false;
+            ++arrived;
+            while (arrived.load() < workers.size()) std::this_thread::yield();
+        });
+    }
+    for (auto& t : workers) t.join();
+    CHECK(ok && ps5_memory_query(&after) && before.free_bytes == after.free_bytes);
+    CHECK(!pool.Retry(5, MiB, [&] { return pool.Take(5, 0, capacity, MiB, MiB, &addr); }));
+    for (size_t i = 0; i < loans.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) CHECK(loans[i] != loans[j]);
+        CHECK(pool.Return(loans[i], 2 * MiB) == Release::Returned);
+    }
+    for (size_t n = 0; n < 128; ++n) {
+        int64_t last = -1;
+        CHECK(pool.Retry(7, Pool::kUnit, [&] {
+            return pool.Take(7, Pool::kBytes - Pool::kUnit, Pool::kBytes, Pool::kUnit, 16384, &last);
+        }));
+        CHECK(pool.Return(last, Pool::kUnit) == Release::Returned);
+    }
+    CHECK(pool.Retry(3, 2 * MiB, [&] { return pool.Take(3, 2 * MiB, capacity, 2 * MiB, 2 * MiB, &addr); }));
+    size_t released = 0;
+    pool.Shutdown([&](int64_t ptr, size_t bytes) {
+        if (sceKernelReleaseDirectMemory(ptr, bytes)) ok = false;
+        released += bytes;
+    });
+    CHECK(ok && released == Pool::kBytes - 2 * MiB);
+    CHECK(pool.Return(addr, 2 * MiB) == Release::Foreign);
+    CHECK(!sceKernelReleaseDirectMemory(addr, 2 * MiB));
+    for (int64_t i = others + MiB; i < capacity; i += 2 * MiB) CHECK(!sceKernelReleaseDirectMemory(i, MiB));
+    CHECK(ps5_memory_query(&after) && after.free_bytes == capacity && after.largest_bytes == capacity);
+    mariachii_host_set_dm_pool_bytes(0);
+    return true;
+}
 
 bool ShaderAllocation() {
     using Reserve = mariachii::platform::ShaderReserve;
@@ -154,6 +263,8 @@ bool Attachments() {
     plan.Request(8, 2);
     plan.Request(10, 1);
     plan.Request(8, 1);
+    CHECK(plan.Contains([](uint32_t s, uint32_t n) { return s == 19 && n == 3; }));
+    CHECK(!plan.Contains([](uint32_t s, uint32_t n) { return s == 19 && n == 1; }));
     uint32_t expected[] = {8, 19, 6, 10};
     uint32_t count = 0;
     bool correct = true;
@@ -188,10 +299,39 @@ bool Attachments() {
         CHECK(arena.FreeBytes() == 85 * MiB && arena.AllocTop(81 * MiB, align, &offset));
         CHECK(offset == 47 * MiB);
     }
+    // A first-fit walk spends the only 48 MiB span on the small request
+    // and grows another arena. Keep that span and the empty pool intact.
+    for (auto& ar : arenas) ar.Init(64 * MiB);
+    CHECK(arenas[0].ReserveAt(0, 16 * MiB));
+    CHECK(arenas[1].ReserveAt(0, 48 * MiB));
+    AttachmentPlacement small;
+    for (int i = 0; i < 3; ++i) small.Consider(i, arenas[i], 16 * MiB, align, false);
+    CHECK(small.arena == 1 && small.offset == 48 * MiB);
+    CHECK(arenas[small.arena].ReserveAt(small.offset, 16 * MiB));
+    AttachmentPlacement large;
+    for (int i = 0; i < 3; ++i) large.Consider(i, arenas[i], 48 * MiB, align, true);
+    CHECK(large.arena == 0 && large.offset == 16 * MiB);
+    CHECK(arenas[large.arena].ReserveAt(large.offset, 48 * MiB));
+    CHECK(arenas[2].UsedBytes() == 0);
+    arenas[2].Init(9 * MiB);
+    CHECK(arenas[2].ReserveAt(0, align));
+    uint64_t waste = 0;
+    CHECK(!arenas[2].BestHole(8 * MiB, 2 * MiB, true, offset, waste));
+    CHECK(!arenas[2].BestHole(8 * MiB, 2 * MiB, false, offset, waste));
+    CHECK(arenas[2].BestHole(4 * MiB, 2 * MiB, true, offset, waste) && offset == 4 * MiB);
+    CHECK(arenas[2].BestHole(4 * MiB, 2 * MiB, false, offset, waste) && offset == 2 * MiB);
+    for (uint64_t n = align; n <= 128 * MiB; n += align) {
+        const uint64_t normal = AttachmentPlacement::Growth(n, 128 * MiB, 4096 * MiB, 1024 * MiB);
+        const uint64_t tight = AttachmentPlacement::Growth(n, 128 * MiB, 160 * MiB, MiB);
+        CHECK(tight >= n && tight <= normal && tight % (2 * MiB) == 0);
+    }
+    CHECK(AttachmentPlacement::Growth(5 * MiB, 128 * MiB, 160 * MiB, MiB) == 16 * MiB);
+    CHECK(AttachmentPlacement::Growth(35 * MiB, 128 * MiB, 1900 * MiB, MiB) == 36 * MiB);
     return true;
 }
 } // namespace
 
 int main() {
-    return ShaderAllocation() && PipelineRecovery() && CaptureSelection() && CubeTargets() && Attachments() ? 0 : 1;
+    return CommandUploads() && ShaderAllocation() && PipelineRecovery() && CaptureSelection() &&
+                   CubeTargets() && Attachments() ? 0 : 1;
 }

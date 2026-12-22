@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="README.md" lang="en">English</a> &nbsp;·&nbsp;
-  <a href="docs/releases/alpha-1.1.md#français">Notes de la version Alpha 1.1</a> &nbsp;·&nbsp;
+  <a href="docs/releases/alpha-1.3.md#français">Notes de la version Alpha 1.3</a> &nbsp;·&nbsp;
   <a href="#installation">Installation</a> &nbsp;·&nbsp;
   <a href="DOWNLOADS.md#français">Téléchargements et données</a> &nbsp;·&nbsp;
   <a href="#licences-et-crédits">Licences et crédits</a>

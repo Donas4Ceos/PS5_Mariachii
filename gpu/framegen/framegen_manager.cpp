@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "gpu/framegen/framegen_manager.h"
 
 #include "kernel/frame_timeline.h"
@@ -7,6 +10,9 @@
 #include "ui/perf_overlay.h"
 
 #include <algorithm>
+#if !defined(MARIACHII_PUBLIC_BUILD) && defined(MARIACHII_HOST_BUILD)
+#include <cstdio>
+#endif
 #include <cstring>
 #include <immintrin.h>
 
@@ -61,6 +67,97 @@ void BlitFull(VkContext* ctx, VkCommandBuffer cb,
 }
 
 } // namespace
+
+#ifdef MARIACHII_PUBLIC_BUILD
+#define MARIACHII_FG_NOTE_ACQUIRE(idx, site) ((void)0)
+#define MARIACHII_FG_NOTE_RELEASE(idx, site, explicit_rel) ((void)0)
+#define MARIACHII_FG_CHECK_SHUTDOWN() ((void)0)
+#else
+#define MARIACHII_FG_NOTE_ACQUIRE(idx, site) DevNoteSwapchainAcquire((idx), (site))
+#define MARIACHII_FG_NOTE_RELEASE(idx, site, explicit_rel) \
+    DevNoteSwapchainRelease((idx), (site), (explicit_rel))
+#define MARIACHII_FG_CHECK_SHUTDOWN() DevCheckSwapchainBalanceOnShutdown()
+
+void FrameGenManager::DevNoteSwapchainAcquire(uint32_t swap_idx, const char* site) {
+    const int32_t after_cnt =
+        dev_outstanding_swap_acquires_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (swap_idx < 32u) {
+        const uint32_t bit = 1u << swap_idx;
+        const uint32_t prev_mask = dev_acquired_mask_.fetch_or(bit, std::memory_order_acq_rel);
+        if ((prev_mask & bit) != 0u) {
+            const uint32_t v =
+                dev_swap_invariant_violations_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (v <= 32u || (v & 1023u) == 0u) {
+                platform::Log(
+                    "INVARIANT [framegen]: double AcquireNextImageKHR for swap_idx=%u at %s "
+                    "(outstanding=%d mask=0x%x violations=%u)",
+                    swap_idx, site ? site : "?", after_cnt, prev_mask | bit, v);
+            }
+#ifdef MARIACHII_HOST_BUILD
+            std::fprintf(stderr,
+                         "INVARIANT [framegen]: double AcquireNextImageKHR for swap_idx=%u at %s "
+                         "(outstanding=%d mask=0x%x violations=%u)\n",
+                         swap_idx, site ? site : "?", after_cnt, prev_mask | bit, v);
+            std::fflush(stderr);
+            __builtin_trap();
+#endif
+        }
+    }
+}
+
+void FrameGenManager::DevNoteSwapchainRelease(uint32_t swap_idx, const char* site,
+                                              bool explicit_release) {
+    bool unacquired = false;
+    uint32_t prev_mask = 0u;
+    if (swap_idx < 32u) {
+        const uint32_t bit = 1u << swap_idx;
+        prev_mask = dev_acquired_mask_.fetch_and(~bit, std::memory_order_acq_rel);
+        unacquired = ((prev_mask & bit) == 0u);
+    }
+    const int32_t after_cnt =
+        dev_outstanding_swap_acquires_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (unacquired || after_cnt < 0) {
+        const uint32_t v =
+            dev_swap_invariant_violations_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        const char* op = explicit_release ? "ReleaseAcquiredSwapchainImage" : "QueuePresentKHR";
+        if (v <= 32u || (v & 1023u) == 0u) {
+            platform::Log(
+                "INVARIANT [framegen]: %s on unacquired/underflow swap_idx=%u at %s "
+                "(unacquired=%d outstanding=%d prev_mask=0x%x violations=%u)",
+                op, swap_idx, site ? site : "?", unacquired ? 1 : 0, after_cnt, prev_mask, v);
+        }
+#ifdef MARIACHII_HOST_BUILD
+        std::fprintf(stderr,
+                     "INVARIANT [framegen]: %s on unacquired/underflow swap_idx=%u at %s "
+                     "(unacquired=%d outstanding=%d prev_mask=0x%x violations=%u)\n",
+                     op, swap_idx, site ? site : "?", unacquired ? 1 : 0, after_cnt, prev_mask, v);
+        std::fflush(stderr);
+        __builtin_trap();
+#endif
+    }
+}
+
+void FrameGenManager::DevCheckSwapchainBalanceOnShutdown() {
+    const int32_t leaked = dev_outstanding_swap_acquires_.exchange(0, std::memory_order_acq_rel);
+    const uint32_t leaked_mask = dev_acquired_mask_.exchange(0u, std::memory_order_acq_rel);
+    if (leaked != 0 || leaked_mask != 0u) {
+        const uint32_t v =
+            dev_swap_invariant_violations_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        platform::Log(
+            "INVARIANT [framegen]: Shutdown() exited with unbalanced swapchain acquires! "
+            "outstanding=%d mask=0x%x violations=%u",
+            leaked, leaked_mask, v);
+#ifdef MARIACHII_HOST_BUILD
+        std::fprintf(stderr,
+                     "INVARIANT [framegen]: Shutdown() exited with unbalanced swapchain acquires! "
+                     "outstanding=%d mask=0x%x violations=%u\n",
+                     leaked, leaked_mask, v);
+        std::fflush(stderr);
+        __builtin_trap();
+#endif
+    }
+}
+#endif // MARIACHII_PUBLIC_BUILD
 
 bool FrameGenManager::CreateImage(Image& img, uint32_t w, uint32_t h, VkImageUsageFlags usage) {
     VkImageCreateInfo ici{};
@@ -308,6 +405,8 @@ void FrameGenManager::Shutdown() {
             ctx_->WaitFence(followup_fence_);
             followup_fence_submitted_ = false;
         }
+        followup_prev_idx_.store(UINT32_MAX, std::memory_order_release);
+        followup_curr_idx_.store(UINT32_MAX, std::memory_order_release);
         if (ctx_->has_swapchain) {
             ctx_->SetHighRefreshOutput(false); // Always restore 60 Hz flip rate when leaving gameplay
         }
@@ -376,6 +475,7 @@ void FrameGenManager::Shutdown() {
     fused_pending_presents_.store(0u, std::memory_order_relaxed);
     decoupled_pending_presents_.store(0u, std::memory_order_relaxed);
     fused_gen_seq_.store(0u, std::memory_order_relaxed);
+    MARIACHII_FG_CHECK_SHUTDOWN();
     initialized_ = false;
     ctx_ = nullptr;
 }
@@ -547,6 +647,8 @@ void FrameGenManager::CancelPendingFollowups(bool wait_gpu_fence) {
         ctx_->WaitFence(followup_fence_);
         HarvestFollowupQuery();
         followup_fence_submitted_ = false;
+        followup_prev_idx_.store(UINT32_MAX, std::memory_order_release);
+        followup_curr_idx_.store(UINT32_MAX, std::memory_order_release);
     }
 }
 
@@ -579,6 +681,10 @@ void FrameGenManager::WorkerLoop() {
 
         pthread_mutex_lock(&mtx_);
         has_work_ = false;
+        if (!followup_fence_submitted_) {
+            followup_prev_idx_.store(UINT32_MAX, std::memory_order_release);
+            followup_curr_idx_.store(UINT32_MAX, std::memory_order_release);
+        }
         pthread_cond_broadcast(&done_cv_);
         pthread_mutex_unlock(&mtx_);
     }
@@ -595,6 +701,70 @@ void FrameGenManager::DrainReadySemaphore(VkSemaphore ready_sem) {
     ctx_->LockQueue();
     (void)ctx_->QueueSubmit(ctx_->graphics_queue, 1u, &si, VK_NULL_HANDLE);
     ctx_->UnlockQueue();
+}
+
+void FrameGenManager::ReleaseAcquiredSwapchainImage(uint32_t swap_idx, VkSemaphore acq_sem,
+                                                    VkSemaphore pres_sem) {
+    if (!ctx_ || !ctx_->has_swapchain || swap_idx >= ctx_->swapchain_image_count) return;
+    MARIACHII_FG_NOTE_RELEASE(swap_idx, "ReleaseAcquiredSwapchainImage", true);
+    VkPipelineStageFlags wait_stage =
+        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    if (ctx_->ReleaseSwapchainImagesEXT != nullptr) {
+        ctx_->LockQueue();
+        VkResult drain_res = VK_SUCCESS;
+        if (acq_sem != VK_NULL_HANDLE) {
+            VkSubmitInfo drain_si{};
+            drain_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            drain_si.waitSemaphoreCount = 1u;
+            drain_si.pWaitSemaphores = &acq_sem;
+            drain_si.pWaitDstStageMask = &wait_stage;
+            drain_res = ctx_->QueueSubmit(ctx_->graphics_queue, 1u, &drain_si, VK_NULL_HANDLE);
+            ctx_->WaitDevice();
+        }
+        if (drain_res == VK_SUCCESS) {
+            VkReleaseSwapchainImagesInfoEXT rel{};
+            rel.sType = VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_EXT;
+            rel.swapchain = ctx_->swapchain;
+            rel.imageIndexCount = 1u;
+            rel.pImageIndices = &swap_idx;
+            (void)ctx_->ReleaseSwapchainImagesEXT(ctx_->device, &rel);
+        }
+        ctx_->UnlockQueue();
+        return;
+    }
+
+    VkSubmitInfo rel_si{};
+    rel_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    rel_si.waitSemaphoreCount = (acq_sem != VK_NULL_HANDLE) ? 1u : 0u;
+    rel_si.pWaitSemaphores = (acq_sem != VK_NULL_HANDLE) ? &acq_sem : nullptr;
+    rel_si.pWaitDstStageMask = (acq_sem != VK_NULL_HANDLE) ? &wait_stage : nullptr;
+    rel_si.signalSemaphoreCount = (pres_sem != VK_NULL_HANDLE) ? 1u : 0u;
+    rel_si.pSignalSemaphores = (pres_sem != VK_NULL_HANDLE) ? &pres_sem : nullptr;
+    ctx_->LockQueue();
+    if (ctx_->QueueSubmit(ctx_->graphics_queue, 1u, &rel_si, VK_NULL_HANDLE) == VK_SUCCESS) {
+        VkPresentInfoKHR pi{};
+        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi.waitSemaphoreCount = (pres_sem != VK_NULL_HANDLE) ? 1u : 0u;
+        pi.pWaitSemaphores = (pres_sem != VK_NULL_HANDLE) ? &pres_sem : nullptr;
+        pi.swapchainCount = 1u;
+        pi.pSwapchains = &ctx_->swapchain;
+        pi.pImageIndices = &swap_idx;
+        (void)ctx_->QueuePresentKHR(ctx_->graphics_queue, &pi);
+    }
+    ctx_->UnlockQueue();
+}
+
+uint32_t FrameGenManager::PickFreeHistorySlot() const {
+    const uint32_t fu_prev = followup_prev_idx_.load(std::memory_order_acquire);
+    const uint32_t fu_curr = followup_curr_idx_.load(std::memory_order_acquire);
+    const uint32_t prev_disp = has_presented_prev_ ? presented_prev_idx_ : UINT32_MAX;
+    for (uint32_t attempt = 0u; attempt < kHistoryCount; ++attempt) {
+        const uint32_t cand = (capture_cursor_ + attempt) % kHistoryCount;
+        if (cand != fu_prev && cand != fu_curr && cand != prev_disp) {
+            return cand;
+        }
+    }
+    return capture_cursor_ % kHistoryCount;
 }
 
 bool FrameGenManager::TryRecordFusedSlot0(VkCommandBuffer primary_cb, VkImage src_rt,
@@ -614,8 +784,7 @@ bool FrameGenManager::TryRecordFusedSlot0(VkCommandBuffer primary_cb, VkImage sr
     }
 
     const uint32_t fslot = frame_slot % kFusedSlots;
-    const uint32_t curr_idx = capture_cursor_ % kHistoryCount;
-    if (!history_[curr_idx].image || !fused_acq_sems_[fslot]) return false;
+    if (!fused_acq_sems_[fslot]) return false;
 
     // Advance fused_gen_seq_ under mtx_ BEFORE canceling follow-ups so a concurrently executing
     // PresentFusedSlot0 from an older real frame cannot wake WorkerLoop after Cancel returns.
@@ -624,18 +793,25 @@ bool FrameGenManager::TryRecordFusedSlot0(VkCommandBuffer primary_cb, VkImage sr
     pthread_mutex_unlock(&mtx_);
     CancelPendingFollowups(false);
 
-    // Non-blocking check on follow-up GPU work: never stall gpu_thread on followup_fence_.
-    bool lsfg4_busy = false;
+    // Non-blocking check on follow-up GPU work across ALL modes (both LSFG 4 and MihawkGen):
+    // never stall gpu_thread on followup_fence_, and never overwrite history slots or synthesize
+    // while a previous follow-up command buffer is still executing on the GPU.
+    bool followup_busy = false;
     if (followup_fence_submitted_) {
         if (IsFenceSignaled(followup_fence_)) {
             HarvestFollowupQuery();
             followup_fence_submitted_ = false;
+            followup_prev_idx_.store(UINT32_MAX, std::memory_order_release);
+            followup_curr_idx_.store(UINT32_MAX, std::memory_order_release);
             consecutive_gpu_busy_drops_.store(0u, std::memory_order_relaxed);
-        } else if (active_mode_ == ui::FrameGenMode::Lsfg4) {
-            lsfg4_busy = true;
+        } else {
+            followup_busy = true;
             consecutive_gpu_busy_drops_.fetch_add(1u, std::memory_order_relaxed);
         }
     }
+
+    const uint32_t curr_idx = PickFreeHistorySlot();
+    if (!history_[curr_idx].image) return false;
 
     // Non-blocking WSI acquire (timeout=0): if all swapchain images are currently busy, return
     // false immediately so ParallelRecorder falls back cleanly to RecordCaptureRealFrame without
@@ -646,10 +822,11 @@ bool FrameGenManager::TryRecordFusedSlot0(VkCommandBuffer primary_cb, VkImage sr
     if ((acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) || swap_idx >= ctx_->swapchain_image_count) {
         return false;
     }
+    MARIACHII_FG_NOTE_ACQUIRE(swap_idx, "TryRecordFusedSlot0");
 
     // Caller has already waited primary fence_[frame_slot], so query pair [fslot*2 .. +1] is safe.
     HarvestSlot0Query(fslot);
-    ++capture_cursor_;
+    capture_cursor_ = (curr_idx + 1u) % kHistoryCount;
 
     const uint32_t prev_idx = has_presented_prev_ ? presented_prev_idx_ : curr_idx;
     Image& cur_h = history_[curr_idx];
@@ -686,7 +863,7 @@ bool FrameGenManager::TryRecordFusedSlot0(VkCommandBuffer primary_cb, VkImage sr
     const uint64_t now_ns = platform::NowNs();
     pthread_mutex_lock(&sched_mtx_);
     const uint32_t eff_max_gen =
-        lsfg4_busy ? 0u : ComputeEffectiveMaxGenerated(scheduler_.SmoothedSourceDtMs());
+        followup_busy ? 0u : ComputeEffectiveMaxGenerated(scheduler_.SmoothedSourceDtMs());
     const auto plan = scheduler_.OnRealFrame(now_ns, eff_max_gen);
     const auto tel = scheduler_.GetTelemetry();
     pthread_mutex_unlock(&sched_mtx_);
@@ -702,7 +879,7 @@ bool FrameGenManager::TryRecordFusedSlot0(VkCommandBuffer primary_cb, VkImage sr
     // 3. LSFG 4 optical flow analysis (skipped when busy or GPU headroom caps max_gen == 0).
     const bool run_lsfg4_analyze =
         (active_mode_ == ui::FrameGenMode::Lsfg4) && lsfg4_ && lsfg4_->IsReady() &&
-        !lsfg4_busy && (eff_max_gen > 0u);
+        !followup_busy && (eff_max_gen > 0u);
     if (active_mode_ == ui::FrameGenMode::Lsfg4) {
         if (run_lsfg4_analyze) {
             ++lsfg4_analyzed_streak_;
@@ -711,7 +888,7 @@ bool FrameGenManager::TryRecordFusedSlot0(VkCommandBuffer primary_cb, VkImage sr
         }
     }
     const bool can_interp =
-        has_presented_prev_ && (prev_idx != curr_idx) && !lsfg4_busy &&
+        has_presented_prev_ && (prev_idx != curr_idx) && !followup_busy &&
         (active_mode_ != ui::FrameGenMode::Lsfg4 || lsfg4_analyzed_streak_ >= 2u);
     const bool emit_gen0 = can_interp && plan.slot_count > 0u &&
                            plan.slots[0].kind == AdaptiveFrameGenScheduler::SlotKind::Generated;
@@ -847,6 +1024,7 @@ bool FrameGenManager::PresentFusedSlot0(const FusedSlot0Plan& plan, uint64_t pre
 
     ctx_->LockQueue();
     platform::ExpectFlip(pres_seq, plan.swap_idx);
+    MARIACHII_FG_NOTE_RELEASE(plan.swap_idx, "PresentFusedSlot0:QueuePresent", false);
     const VkResult pres_rc = ctx_->QueuePresentKHR(ctx_->graphics_queue, &pi);
     const bool queued = (pres_rc == VK_SUCCESS || pres_rc == VK_SUBOPTIMAL_KHR);
     if (!queued) platform::CancelFlip(pres_seq, plan.swap_idx);
@@ -865,6 +1043,8 @@ bool FrameGenManager::PresentFusedSlot0(const FusedSlot0Plan& plan, uint64_t pre
             // Only schedule follow-ups if no newer real frame has already fused or captured.
             if (fused_gen_seq_.load(std::memory_order_acquire) == plan.fused_seq && !has_work_) {
                 pending_batch_ = FollowupBatch{plan.plan, plan.prev_hist_slot, plan.hist_slot, 1u};
+                followup_prev_idx_.store(plan.prev_hist_slot, std::memory_order_release);
+                followup_curr_idx_.store(plan.hist_slot, std::memory_order_release);
                 batch_anchor_ns_ = t_qp1;
                 pending_overlay_ = plan.overlay;
                 pending_overlay_slot_ = 3u; // Dedicated UiRenderer::kOverlaySlots[3]
@@ -893,53 +1073,7 @@ void FrameGenManager::AbortFusedSlot0(const FusedSlot0Plan& plan) {
            !fused_pending_presents_.compare_exchange_weak(cur_pending, cur_pending - 1u,
                                                           std::memory_order_acq_rel)) {
     }
-    if (!ctx_ || !ctx_->has_swapchain || plan.swap_idx >= ctx_->swapchain_image_count) return;
-
-    VkPipelineStageFlags wait_stage =
-        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    if (ctx_->ReleaseSwapchainImagesEXT != nullptr) {
-        ctx_->LockQueue();
-        VkResult drain_res = VK_SUCCESS;
-        if (plan.acq_sem != VK_NULL_HANDLE) {
-            VkSubmitInfo drain_si{};
-            drain_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            drain_si.waitSemaphoreCount = 1u;
-            drain_si.pWaitSemaphores = &plan.acq_sem;
-            drain_si.pWaitDstStageMask = &wait_stage;
-            drain_res = ctx_->QueueSubmit(ctx_->graphics_queue, 1u, &drain_si, VK_NULL_HANDLE);
-            ctx_->WaitDevice();
-        }
-        if (drain_res == VK_SUCCESS) {
-            VkReleaseSwapchainImagesInfoEXT rel{};
-            rel.sType = VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_EXT;
-            rel.swapchain = ctx_->swapchain;
-            rel.imageIndexCount = 1u;
-            rel.pImageIndices = &plan.swap_idx;
-            (void)ctx_->ReleaseSwapchainImagesEXT(ctx_->device, &rel);
-        }
-        ctx_->UnlockQueue();
-        return;
-    }
-
-    VkSubmitInfo rel_si{};
-    rel_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    rel_si.waitSemaphoreCount = (plan.acq_sem != VK_NULL_HANDLE) ? 1u : 0u;
-    rel_si.pWaitSemaphores = (plan.acq_sem != VK_NULL_HANDLE) ? &plan.acq_sem : nullptr;
-    rel_si.pWaitDstStageMask = (plan.acq_sem != VK_NULL_HANDLE) ? &wait_stage : nullptr;
-    rel_si.signalSemaphoreCount = (plan.pres_sem != VK_NULL_HANDLE) ? 1u : 0u;
-    rel_si.pSignalSemaphores = (plan.pres_sem != VK_NULL_HANDLE) ? &plan.pres_sem : nullptr;
-    ctx_->LockQueue();
-    if (ctx_->QueueSubmit(ctx_->graphics_queue, 1u, &rel_si, VK_NULL_HANDLE) == VK_SUCCESS) {
-        VkPresentInfoKHR pi{};
-        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-        pi.waitSemaphoreCount = (plan.pres_sem != VK_NULL_HANDLE) ? 1u : 0u;
-        pi.pWaitSemaphores = (plan.pres_sem != VK_NULL_HANDLE) ? &plan.pres_sem : nullptr;
-        pi.swapchainCount = 1u;
-        pi.pSwapchains = &ctx_->swapchain;
-        pi.pImageIndices = &plan.swap_idx;
-        (void)ctx_->QueuePresentKHR(ctx_->graphics_queue, &pi);
-    }
-    ctx_->UnlockQueue();
+    ReleaseAcquiredSwapchainImage(plan.swap_idx, plan.acq_sem, plan.pres_sem);
 }
 
 bool FrameGenManager::RecordCaptureRealFrame(VkCommandBuffer primary_cb, VkImage src_rt,
@@ -950,15 +1084,17 @@ bool FrameGenManager::RecordCaptureRealFrame(VkCommandBuffer primary_cb, VkImage
     out_ready_sem = VK_NULL_HANDLE;
     if (!IsEnabled() || !ctx_ || !primary_cb || !src_rt) return false;
 
-    const uint32_t idx = capture_cursor_ % kHistoryCount;
-    Image& cur_h = history_[idx];
-    if (!cur_h.image || !history_ready_sems_[idx]) return false;
-    ++capture_cursor_;
-
     // Invalidate any queued fused follow-ups from an earlier real frame now that a newer frame
-    // has been captured.
+    // has been captured, and select a history slot not pinned by any in-flight follow-up batch.
     pthread_mutex_lock(&mtx_);
     fused_gen_seq_.fetch_add(1u, std::memory_order_acq_rel);
+    const uint32_t idx = PickFreeHistorySlot();
+    Image& cur_h = history_[idx];
+    if (!cur_h.image || !history_ready_sems_[idx]) {
+        pthread_mutex_unlock(&mtx_);
+        return false;
+    }
+    capture_cursor_ = (idx + 1u) % kHistoryCount;
     pthread_mutex_unlock(&mtx_);
 
     // Copy finished Switch 2 render target -> history[idx] (full overwrite via UNDEFINED ->
@@ -1016,17 +1152,19 @@ bool FrameGenManager::PresentCapturedFrame(uint32_t hist_slot, VkSemaphore ready
     }
 
     // Cancel stale unsubmitted follow-up slots immediately without blocking on followup_fence_.
-    // If LSFG 4 follow-up GPU synthesis is still in flight, stay non-blocking and fall back to
-    // clean passthrough for this frame rather than stalling PresentThreadLoop.
+    // If follow-up GPU synthesis (LSFG 4 or MihawkGen) is still in flight, stay non-blocking and
+    // fall back to clean passthrough for this frame rather than stalling PresentThreadLoop.
     CancelPendingFollowups(false);
-    bool lsfg4_busy = false;
+    bool followup_busy = false;
     if (followup_fence_submitted_) {
         if (IsFenceSignaled(followup_fence_)) {
             HarvestFollowupQuery();
             followup_fence_submitted_ = false;
+            followup_prev_idx_.store(UINT32_MAX, std::memory_order_release);
+            followup_curr_idx_.store(UINT32_MAX, std::memory_order_release);
             consecutive_gpu_busy_drops_.store(0u, std::memory_order_relaxed);
-        } else if (active_mode_ == ui::FrameGenMode::Lsfg4) {
-            lsfg4_busy = true;
+        } else {
+            followup_busy = true;
             consecutive_gpu_busy_drops_.fetch_add(1u, std::memory_order_relaxed);
         }
     }
@@ -1050,11 +1188,12 @@ bool FrameGenManager::PresentCapturedFrame(uint32_t hist_slot, VkSemaphore ready
         lsfg4_analyzed_streak_ = 0u;
         return false;
     }
+    MARIACHII_FG_NOTE_ACQUIRE(swap_idx, "PresentCapturedFrame");
 
     const uint64_t now_ns = platform::NowNs();
     pthread_mutex_lock(&sched_mtx_);
     const uint32_t eff_max_gen =
-        lsfg4_busy ? 0u : ComputeEffectiveMaxGenerated(scheduler_.SmoothedSourceDtMs());
+        followup_busy ? 0u : ComputeEffectiveMaxGenerated(scheduler_.SmoothedSourceDtMs());
     const auto plan = scheduler_.OnRealFrame(now_ns, eff_max_gen);
     const auto tel = scheduler_.GetTelemetry();
     pthread_mutex_unlock(&sched_mtx_);
@@ -1069,6 +1208,7 @@ bool FrameGenManager::PresentCapturedFrame(uint32_t hist_slot, VkSemaphore ready
 
     VkImage wsi_img = ctx_->swapchain_images[swap_idx];
     VkImageView wsi_view = ctx_->swapchain_views[swap_idx];
+    VkSemaphore pres_sem = slot0_pres_sems_[swap_idx % kMaxSwapSemaphores];
     Image& cur_h = history_[curr_idx];
     Image& prev_h = history_[prev_idx];
     Image& out_im = gen_out_[0]; // Slot 0 exclusively owned by PresentThreadLoop
@@ -1078,6 +1218,7 @@ bool FrameGenManager::PresentCapturedFrame(uint32_t hist_slot, VkSemaphore ready
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (ctx_->BeginCommandBuffer(slot0_cb_, &bi) != VK_SUCCESS) {
+        ReleaseAcquiredSwapchainImage(swap_idx, slot0_acq_sem_, pres_sem);
         DrainReadySemaphore(ready_sem);
         lsfg4_analyzed_streak_ = 0u;
         return false;
@@ -1094,7 +1235,7 @@ bool FrameGenManager::PresentCapturedFrame(uint32_t hist_slot, VkSemaphore ready
 
     const bool run_lsfg4_analyze =
         (active_mode_ == ui::FrameGenMode::Lsfg4) && lsfg4_ && lsfg4_->IsReady() &&
-        !lsfg4_busy && (eff_max_gen > 0u);
+        !followup_busy && (eff_max_gen > 0u);
     if (active_mode_ == ui::FrameGenMode::Lsfg4) {
         if (run_lsfg4_analyze) {
             ++lsfg4_analyzed_streak_;
@@ -1103,7 +1244,7 @@ bool FrameGenManager::PresentCapturedFrame(uint32_t hist_slot, VkSemaphore ready
         }
     }
     const bool can_interp =
-        has_presented_prev_ && (prev_idx != curr_idx) && !lsfg4_busy &&
+        has_presented_prev_ && (prev_idx != curr_idx) && !followup_busy &&
         (active_mode_ != ui::FrameGenMode::Lsfg4 || lsfg4_analyzed_streak_ >= 2u);
     const bool emit_gen0 = can_interp && plan.slot_count > 0u &&
                            plan.slots[0].kind == AdaptiveFrameGenScheduler::SlotKind::Generated;
@@ -1192,13 +1333,15 @@ bool FrameGenManager::PresentCapturedFrame(uint32_t hist_slot, VkSemaphore ready
     }
 
     if (ctx_->EndCommandBuffer(slot0_cb_) != VK_SUCCESS) {
+        slot0_query_pending_[2] = false;
+        slot0_query_had_synth_[2] = false;
+        ReleaseAcquiredSwapchainImage(swap_idx, slot0_acq_sem_, pres_sem);
         DrainReadySemaphore(ready_sem);
         lsfg4_analyzed_streak_ = 0u;
         return false;
     }
 
     ctx_->ResetFence(slot0_fence_);
-    VkSemaphore pres_sem = slot0_pres_sems_[swap_idx % kMaxSwapSemaphores];
     VkSemaphore wait_sems[2] = {slot0_acq_sem_, ready_sem};
     VkPipelineStageFlags wait_stages[2] = {
         VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1229,11 +1372,21 @@ bool FrameGenManager::PresentCapturedFrame(uint32_t hist_slot, VkSemaphore ready
         pi.pSwapchains = &ctx_->swapchain;
         pi.pImageIndices = &swap_idx;
         platform::ExpectFlip(pres_seq, swap_idx);
+        MARIACHII_FG_NOTE_RELEASE(swap_idx, "PresentCapturedFrame:QueuePresent", false);
         const VkResult pres_rc = ctx_->QueuePresentKHR(ctx_->graphics_queue, &pi);
         queued = (pres_rc == VK_SUCCESS || pres_rc == VK_SUBOPTIMAL_KHR);
         if (!queued) platform::CancelFlip(pres_seq, swap_idx);
     }
     ctx_->UnlockQueue();
+    if (!sub_ok) {
+        slot0_query_pending_[2] = false;
+        slot0_query_had_synth_[2] = false;
+        lsfg4_analyzed_streak_ = 0u;
+        ReleaseAcquiredSwapchainImage(swap_idx, slot0_acq_sem_, pres_sem);
+        DrainReadySemaphore(ready_sem);
+        timeline::Set(pres_seq, timeline::PresentOk, false);
+        return false;
+    }
     timeline::Set(pres_seq, timeline::PresentOk, queued);
 
     const uint64_t t_qp1 = platform::NowNs();
@@ -1248,6 +1401,8 @@ bool FrameGenManager::PresentCapturedFrame(uint32_t hist_slot, VkSemaphore ready
         if (worker_running_) {
             pthread_mutex_lock(&mtx_);
             pending_batch_ = FollowupBatch{plan, prev_idx, curr_idx, 1u};
+            followup_prev_idx_.store(prev_idx, std::memory_order_release);
+            followup_curr_idx_.store(curr_idx, std::memory_order_release);
             batch_anchor_ns_ = t_qp1;
             pending_overlay_ = overlay;
             pending_overlay_slot_ = 3u; // Dedicated UiRenderer::kOverlaySlots[3]
@@ -1348,15 +1503,23 @@ void FrameGenManager::ExecuteFollowupBatch() {
             pthread_mutex_unlock(&sched_mtx_);
             continue;
         }
+        MARIACHII_FG_NOTE_ACQUIRE(swap_idx, "ExecuteFollowupBatch");
 
         VkImage wsi_img = ctx_->swapchain_images[swap_idx];
         VkImageView wsi_view = ctx_->swapchain_views[swap_idx];
+        VkSemaphore pres_sem = followup_pres_sems_[swap_idx % kMaxSwapSemaphores];
 
         ctx_->ResetCommandPool(ctx_->device, followup_pool_, 0u);
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (ctx_->BeginCommandBuffer(followup_cb_, &bi) != VK_SUCCESS) continue;
+        if (ctx_->BeginCommandBuffer(followup_cb_, &bi) != VK_SUCCESS) {
+            ReleaseAcquiredSwapchainImage(swap_idx, followup_acq_sem_, pres_sem);
+            pthread_mutex_lock(&sched_mtx_);
+            scheduler_.NotifyDroppedSlots(1u);
+            pthread_mutex_unlock(&sched_mtx_);
+            continue;
+        }
 
         // Ensure writes from primary_cb_ (history + LSFG 4 analysis) are visible to this CB.
         VkMemoryBarrier qmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
@@ -1442,10 +1605,16 @@ void FrameGenManager::ExecuteFollowupBatch() {
                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
         }
 
-        if (ctx_->EndCommandBuffer(followup_cb_) != VK_SUCCESS) continue;
+        if (ctx_->EndCommandBuffer(followup_cb_) != VK_SUCCESS) {
+            followup_query_pending_ = false;
+            ReleaseAcquiredSwapchainImage(swap_idx, followup_acq_sem_, pres_sem);
+            pthread_mutex_lock(&sched_mtx_);
+            scheduler_.NotifyDroppedSlots(1u);
+            pthread_mutex_unlock(&sched_mtx_);
+            continue;
+        }
 
         ctx_->ResetFence(followup_fence_);
-        VkSemaphore pres_sem = followup_pres_sems_[swap_idx % kMaxSwapSemaphores];
         VkPipelineStageFlags wait_st = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1468,9 +1637,17 @@ void FrameGenManager::ExecuteFollowupBatch() {
             pi.swapchainCount = 1u;
             pi.pSwapchains = &ctx_->swapchain;
             pi.pImageIndices = &swap_idx;
+            MARIACHII_FG_NOTE_RELEASE(swap_idx, "ExecuteFollowupBatch:QueuePresent", false);
             (void)ctx_->QueuePresentKHR(ctx_->graphics_queue, &pi);
         }
         ctx_->UnlockQueue();
+        if (!sub_ok) {
+            followup_query_pending_ = false;
+            ReleaseAcquiredSwapchainImage(swap_idx, followup_acq_sem_, pres_sem);
+            pthread_mutex_lock(&sched_mtx_);
+            scheduler_.NotifyDroppedSlots(1u);
+            pthread_mutex_unlock(&sched_mtx_);
+        }
     }
 }
 

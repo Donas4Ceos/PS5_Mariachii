@@ -31,6 +31,9 @@ Noto Sans Thai Medium 2.002
 
 Copyright 2022 The Noto Project Authors (https://github.com/notofonts/thai)
 
+Noto Sans Arabic UI Medium 2.011 (titles-arabic.zst)
+
+Copyright 2022 The Noto Project Authors (https://github.com/notofonts/arabic)
 
 This Font Software is licensed under the SIL Open Font License,
 Version 1.1.

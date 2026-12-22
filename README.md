@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/releases/alpha-1.1.md">Alpha 1.1 notes</a> &nbsp;·&nbsp;
+  <a href="docs/releases/alpha-1.3.md">Alpha 1.3 notes</a> &nbsp;·&nbsp;
   <a href="README.fr.md" lang="fr">Français</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
   <a href="#compatibility">Compatibility</a> &nbsp;·&nbsp;
@@ -77,7 +77,7 @@ You’ll need a PS5 or PS5 Pro already configured to run homebrew. Check the ter
 
 ## Library and controls
 
-- **Mariachii GameDB.** The library reads each game’s internal information and uses its application ID to look up missing titles. Choose from 20 languages for menus and available library titles under **Settings → Interface Language**.
+- **Mariachii GameDB.** The library reads each game’s internal information and uses its application ID to look up missing titles. Choose from 32 interface languages in **Settings → Interface Language**. Menus follow your choice, including right-to-left navigation in Arabic. Library titles use it when available.
 - **Game language.** Each player can choose from 18 options under **Settings → System/Game Language**. The preference takes effect the next time a supported game starts. Games with their own language settings may override it.
 - **DualSense.** Inspect the controller in 3D, test sticks and triggers, and remap buttons under **Settings → Controllers**. Remapping changes gameplay controls while menu navigation stays the same.
 - **Display.** Adjust VSync under **Graphics & Display**. The **Performance Overlay** shows frame rate and live shader compilation in Full mode. You can simplify it or turn it off in Settings.

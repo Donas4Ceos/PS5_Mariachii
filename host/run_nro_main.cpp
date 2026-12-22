@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Headless Linux Switch 2 (.nro) Runner (`mariachii-run-nro`)
 // Executes real compiled AArch64 + SM86 Switch 2 homebrew .nro binaries end-to-end
 // through GuestMemory, A64Jit, Microkernel, IpcHle, Stage1FrontEnd, and ParallelRecorder.
@@ -8,6 +11,7 @@
 #include "gpu/vk_context.h"
 #include "kernel/microkernel.h"
 #include "kernel/frame_timeline.h"
+#include "keyboard_playback.h"
 #include "loader/nro_loader.h"
 #include "loader/pfs0_romfs.h"
 #include "memory/guest_memory.h"
@@ -121,12 +125,16 @@ bool ParseRgbExpect(const char* spec, RgbExpect* out) {
 
 int RunCoreSchedSelfTest();
 int RunMultiPadSelfTest();
+int RunKeyboardSelfTest();
 int RunLocalContentSelfTest();
 int RunGameLanguageSelfTest();
 
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--core-sched-self-test") == 0) {
         return RunCoreSchedSelfTest();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--keyboard-self-test") == 0) {
+        return RunKeyboardSelfTest();
     }
     if (argc >= 2 && std::strcmp(argv[1], "--multipad-self-test") == 0) {
         return RunMultiPadSelfTest();
@@ -139,11 +147,11 @@ int main(int argc, char** argv) {
     }
     if (argc < 2) {
         std::fprintf(stderr,
-                     "Usage: %s <path.nro> [--frames N] [--out out.png] [--timeline path.bin] [--capture-first path.mframe [--capture-frame N]] [--sdmc dir] [--heap-mib M]\n"
+                     "Usage: %s <path.nro> [--frames N] [--out out.png] [--timeline path.bin] [--capture-first path.mframe [--capture-frame N]] [--capture-seq path.mseq N [--capture-frame F]] [--sdmc dir] [--heap-mib M]\n"
                      "       [--dm-mib M] [--shared-dm [--dm-reserve-mib M]] [--timeout-ms T] [--arg str] [--expect-nonblack]\n"
                      "       [--expect-varies] [--expect-rgb x,y,r,g,b[,tol]] [--expect-exit]\n"
                      "       [--expect-sdmc-file rel:needle] [--expect-scene-transition]\n"
-                     "       [--expect-zero-swap] [--expect-min-compacted N] [--pass-dump]\n",
+                     "       [--expect-zero-swap] [--expect-min-compacted N] [--expect-min-unpacks N] [--pass-dump]\n",
                      argv[0]);
         return 2;
     }
@@ -153,6 +161,7 @@ int main(int argc, char** argv) {
     const char* timeline_path = nullptr;
     const char* capture_path = nullptr;
     uint64_t capture_frame = 1;
+    uint32_t capture_seq_frames = 1;
     std::string sdmc_dir;
     std::string custom_arg;
     uint64_t max_frames = 4;
@@ -166,9 +175,11 @@ int main(int argc, char** argv) {
     bool expect_nonblack = false;
     bool expect_varies = false;
     bool expect_exit = false;
+    bool keyboard_playback = false;
     bool expect_transition = false;
     bool expect_zero_swap = false;
     uint64_t expect_min_compacted = 0;
+    uint64_t expect_min_unpacks = 0;
     bool pass_dump = false;
     std::vector<RgbExpect> rgb_expects;
     std::vector<SdmcExpect> sdmc_expects;
@@ -179,6 +190,13 @@ int main(int argc, char** argv) {
             explicit_frames = true;
         } else if (std::strcmp(argv[i], "--capture-first") == 0 && i + 1 < argc) {
             capture_path = argv[++i];
+            capture_seq_frames = 1;
+        } else if (std::strcmp(argv[i], "--capture-seq") == 0 && i + 2 < argc) {
+            capture_path = argv[++i];
+            char* end = nullptr;
+            const unsigned long n = std::strtoul(argv[++i], &end, 10);
+            if (*end || n < 2 || n > 8) return 2;
+            capture_seq_frames = static_cast<uint32_t>(n);
         } else if (std::strcmp(argv[i], "--capture-frame") == 0 && i + 1 < argc) {
             char* end = nullptr;
             capture_frame = std::strtoull(argv[++i], &end, 10);
@@ -215,12 +233,22 @@ int main(int argc, char** argv) {
             expect_varies = true;
         } else if (std::strcmp(argv[i], "--expect-exit") == 0) {
             expect_exit = true;
+        } else if (std::strcmp(argv[i], "--keyboard-playback") == 0) {
+            keyboard_playback = true;
         } else if (std::strcmp(argv[i], "--expect-scene-transition") == 0) {
             expect_transition = true;
         } else if (std::strcmp(argv[i], "--expect-zero-swap") == 0) {
             expect_zero_swap = true;
         } else if (std::strcmp(argv[i], "--expect-min-compacted") == 0 && i + 1 < argc) {
             expect_min_compacted = std::strtoull(argv[++i], nullptr, 10);
+        } else if (std::strcmp(argv[i], "--expect-min-unpacks") == 0 && i + 1 < argc) {
+            const char* arg = argv[++i];
+            const char* end = arg + std::strlen(arg);
+            const auto parsed = std::from_chars(arg, end, expect_min_unpacks);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || expect_min_unpacks == 0) {
+                std::fprintf(stderr, "run-nro: expected a positive unpack count\n");
+                return 2;
+            }
         } else if (std::strcmp(argv[i], "--pass-dump") == 0) {
             pass_dump = true;
         } else if (std::strcmp(argv[i], "--expect-rgb") == 0 && i + 1 < argc) {
@@ -344,6 +372,7 @@ int main(int argc, char** argv) {
 
     auto stage1 = std::make_unique<gpu::Stage1FrontEnd>();
     stage1->Init(&recorder->UboRing(), recorder->DescriptorStride());
+    if (capture_path) stage1->SetRawPushbufCapture(true);
     stage1->BeginFrame();
 
     auto kernel_ptr = std::make_unique<kernel::Microkernel>();
@@ -360,8 +389,14 @@ int main(int argc, char** argv) {
 
     kernel.SetProgramId(loaded.meta.program_id);
     gpu::DebugControlState capture;
+    if (keyboard_playback) {
+        // Exercise a saved layout with A on Cross and B on Circle through both applet modes.
+        kernel.Ipc().SetUiRuntimeConfig(ui::PadMap::Default(false), 10, 0, nullptr);
+        kernel.Ipc().SetDebugState(&capture);
+    }
     if (capture_path) {
         capture.capture_at = capture_frame;
+        capture.capture_seq_frames = capture_seq_frames;
         capture.req_mframe.store(1u);
         kernel.Ipc().SetDebugState(&capture);
     }
@@ -394,7 +429,10 @@ int main(int argc, char** argv) {
         uint64_t deadline_ns = 0;
         std::atomic<bool> done{false};
         std::atomic<bool> timed_out{false};
+        gpu::DebugControlState* keyboard_pad = nullptr;
+        KeyboardPlayback typing{};
     } wd{&kernel, expect_exit ? 0ull : max_frames, platform::NowNs() + timeout_ms * 1'000'000ull, false, false};
+    if (keyboard_playback) wd.keyboard_pad = &capture;
 
     pthread_t wd_thread{};
     const bool wd_started = (pthread_create(
@@ -402,6 +440,7 @@ int main(int argc, char** argv) {
         [](void* arg) -> void* {
             auto* c = static_cast<WatchdogCtx*>(arg);
             while (!c->done.load(std::memory_order_acquire)) {
+                if (c->keyboard_pad) c->typing.Tick(c->kern->Ipc().Keyboard(), *c->keyboard_pad);
                 c->kern->Ipc().TickVsync();
                 if (c->stop_at_frames > 0 && c->kern->Ipc().PresentCount() >= c->stop_at_frames) {
                     c->kern->RequestStop();
@@ -468,6 +507,10 @@ int main(int argc, char** argv) {
     }
 
     int rc = 0;
+    if (keyboard_playback && wd.typing.step != 13) {
+        std::fprintf(stderr, "run-nro: FAIL | keyboard playback stopped at step %u\n", wd.typing.step);
+        rc = 1;
+    }
     if (capture_path) {
         if (!capture.mframe_ok || capture.mframe_chunks.empty()) {
             std::fprintf(stderr, "run-nro: requested capture failed or present not reached\n");
@@ -588,9 +631,17 @@ int main(int argc, char** argv) {
     }
 
     const auto fstats = mem.GetFaultStats();
-    if (expect_zero_swap && fstats.packed_swap_units != 0u) {
-        std::fprintf(stderr, "run-nro: FAIL | expected 0 disk swap units, got swap=%llu\n",
-                     static_cast<unsigned long long>(fstats.packed_swap_units));
+    if (expect_zero_swap && (fstats.packed_swap_units || fstats.swap_reads || fstats.swap_writes)) {
+        std::fprintf(stderr, "run-nro: FAIL | expected no disk swap, got swap=%llu reads=%llu writes=%llu\n",
+                     static_cast<unsigned long long>(fstats.packed_swap_units),
+                     static_cast<unsigned long long>(fstats.swap_reads),
+                     static_cast<unsigned long long>(fstats.swap_writes));
+        rc = 1;
+    }
+    if (expect_min_unpacks && fstats.unpack_faults < expect_min_unpacks) {
+        std::fprintf(stderr, "run-nro: FAIL | expected >= %llu unpack faults, got %llu\n",
+                     static_cast<unsigned long long>(expect_min_unpacks),
+                     static_cast<unsigned long long>(fstats.unpack_faults));
         rc = 1;
     }
     if (expect_min_compacted > 0u && fstats.compacted_blocks < expect_min_compacted) {

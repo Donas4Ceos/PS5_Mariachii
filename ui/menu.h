@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "gpu/framegen/lsfg4_loader.h"
@@ -116,6 +119,7 @@ public:
     bool Changed() const { return dirty_; }
     void Saved() { dirty_ = false; }
     bool InStudio() const { return page_ >= Page::Studio; }
+    bool Mirrored() const { return IsRtl(cfg_.interface_language); }
     bool LoadingArtwork() const { return images_.Pending(); }
     bool PreparingArtwork() const { return images_.Warming(); }
     bool Busy() const { return jobs_.Current() != MenuJobs::Action::None; }
@@ -132,6 +136,7 @@ public:
     unsigned AvatarTabs() const { return kPermanentGroups + unsigned(cfg_.christmas_gift && christmas_ready_); }
     unsigned AvatarCandidate() const { return candidate_; }
     void RefreshLsfg4Status();
+    const char* Lsfg4Label(bool detailed) const;
     const gpu::Lsfg4Inspection& Lsfg4Info() const { return lsfg4_info_; }
     void ReleaseImages(UiRenderer& renderer, int32_t keep_cover = -1, int wheel = -1, int background = -1);
 

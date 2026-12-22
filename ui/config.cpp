@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "ui/config.h"
 #include "ui/avatars.h"
 #include "platform/ps5/log.h"
@@ -40,6 +43,8 @@ bool MariachiiConfig::Load(const char* path) {
     download_events = true;
     downloads_explained = false;
     game_language = 0;
+    overlay_theme = OverlayTheme::Jardin;
+    overlay_size_pct = kMinOverlaySize;
     collections.clear();
     artwork.clear();
     last_played.clear();
@@ -66,6 +71,13 @@ bool MariachiiConfig::Load(const char* path) {
         } else if (k == "overlay_opacity_pct") {
             const uint32_t op = ParseU32(v, 82);
             overlay_opacity_pct = (op >= 40 && op <= 100) ? op : 82u;
+        } else if (k == "overlay_theme") {
+            overlay_theme = v == "sol" ? OverlayTheme::Sol : OverlayTheme::Jardin;
+        } else if (k == "overlay_size_pct") {
+            const auto pct = v.size() <= 3 && v.find_first_not_of("0123456789") == std::string::npos
+                                 ? ParseU32(v, kMinOverlaySize) : kMinOverlaySize;
+            overlay_size_pct = pct >= kMinOverlaySize && pct <= kMaxOverlaySize && pct % kOverlaySizeStep == 0
+                                 ? pct : kMinOverlaySize;
         } else if (k == "vsync_locked_60") {
             vsync_locked_60 = (ParseU32(v, 1) != 0);
         } else if (k == "frame_gen_mode") {
@@ -207,6 +219,8 @@ bool MariachiiConfig::Save(const char* path) const {
     std::fprintf(fp, "overlay_mode=%u\n", static_cast<unsigned>(overlay_mode));
     std::fprintf(fp, "overlay_pos=%u\n", static_cast<unsigned>(overlay_pos));
     std::fprintf(fp, "overlay_opacity_pct=%u\n", overlay_opacity_pct);
+    std::fprintf(fp, "overlay_theme=%s\n", overlay_theme == OverlayTheme::Sol ? "sol" : "jardin");
+    std::fprintf(fp, "overlay_size_pct=%u\n", overlay_size_pct);
     std::fprintf(fp, "\n[Graphics]\n");
     std::fprintf(fp, "vsync_locked_60=%u\n", vsync_locked_60 ? 1u : 0u);
     std::fprintf(fp, "frame_gen_mode=%u\n", static_cast<unsigned>(frame_gen_mode));

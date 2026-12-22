@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "cpu/cpu_state.h"
@@ -166,6 +169,15 @@ private:
     std::atomic<FastSvcFn> fast_svc_fn_{nullptr};
     void* fast_svc_user_ = nullptr;
     size_t trampoline_end_offset_ = 0;
+    // These cold branches have the same register contract at every site.
+    // Owned by compile_mutex_ and discarded with the code epoch.
+    struct SharedExits {
+        const uint8_t* preempt_reg = nullptr;
+        const uint8_t* dyn_jump = nullptr;
+        const uint8_t* jmp_rcx = nullptr;
+        const uint8_t* ret_miss = nullptr;
+        const uint8_t* ret_mismatch = nullptr;
+    } shared_exits_;
     static constexpr uint32_t kDirtyStubLimit = 64;
     const uint8_t* dirty_stubs_[2][kDirtyStubLimit + 1]{};
     // Only the compiler reads these entries, under compile_mutex_. The

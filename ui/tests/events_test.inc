@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 void TestEventRules() {
     using namespace ui;
     static_assert(kArkSama == 120 && kPermanentGroups == 6 && kChristmasFirst == 144);

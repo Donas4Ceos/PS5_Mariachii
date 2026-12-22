@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+
 """Offline checks for release provenance and cache isolation."""
 import json
 import re
@@ -44,9 +47,39 @@ class GameDBPackaging(unittest.TestCase):
 
     def test_launcher_assets(self):
         self.assertNotIn("sky.png", release.STATIC_UI)
-        for name in ("flags.png", "LICENSE-flag-icons.txt", "x-mark.png", "LICENSE-bootstrap-icons.txt"):
+        for name in ("flags.png", "LICENSE-flag-icons.txt", "titles-arabic.zst", "LICENSE-GameDB.txt",
+                     "x-mark.png", "overlay.png", "LICENSE-bootstrap-icons.txt"):
             self.assertIn(name, release.STATIC_UI)
             self.assertTrue((release.ROOT / "ui/assets" / name).is_file())
+
+    def test_overlay_version_without_notes(self):
+        with tempfile.TemporaryDirectory() as d:
+            for tag, expected in (("01.000.001", "Alpha 1"), ("01.000.002", "Alpha 1.1"),
+                                  ("01.000.003", "Alpha 1.2"), ("01.000.004", "Alpha 1.3"),
+                                  ("01.000.010", "Alpha 1.9"), ("01.000.011", "Alpha 1.10"),
+                                  ("02.000.001", "Alpha 2"), ("01.000.000", "01.000.000"),
+                                  ("01.002.003", "01.002.003")):
+                with self.subTest(tag=tag):
+                    self.assertEqual(release.display_version(tag, Path(d)), expected)
+
+    def test_overlay_matches_only_the_named_package(self):
+        with tempfile.TemporaryDirectory() as d:
+            notes = Path(d)
+            header = ("![Banner](banner.webp)\n\n# Mariachii Alpha 2\n\n"
+                      "**PS5 and PS5 Pro · Prerelease · 01.000.004** · [Français](#fr)\n\n"
+                      "Changes since 01.000.003.\n")
+            (notes / "alpha-2.md").write_text(header, encoding="utf-8")
+            self.assertEqual(release.display_version("01.000.003", notes), "Alpha 1.2")
+            self.assertEqual(release.display_version("01.000.004", notes), "Alpha 2")
+            self.assertEqual(release.display_version("01.000.005", notes), "Alpha 2.1")
+            self.assertEqual(release.display_version("02.000.005", notes), "Alpha 2.4")
+            later = header.replace("Alpha 2", "Alpha 2.9").replace("01.000.004", "01.000.008")
+            (notes / "alpha-2.9.md").write_text(later, encoding="utf-8")
+            self.assertEqual(release.display_version("01.000.005", notes), "Alpha 2.1")
+            self.assertEqual(release.display_version("01.000.009", notes), "Alpha 2.10")
+            (notes / "conflict.md").write_text(header.replace("Alpha 2", "Alpha 3"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Conflicting Alpha"):
+                release.display_version("01.000.004", notes)
 
     def test_ps5_release_identity(self):
         self.assertEqual(release.TITLE, "PPSA99021")

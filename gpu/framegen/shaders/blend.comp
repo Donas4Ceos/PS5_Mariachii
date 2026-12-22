@@ -2,7 +2,7 @@
 // PS5_FrameGen - baseline "blend": the two frames mixed at t, with no motion.
 // Right where nothing moves, a double image where anything does.
 //
-// Copyright (C) 2026 Mihawk
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-or-later
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"

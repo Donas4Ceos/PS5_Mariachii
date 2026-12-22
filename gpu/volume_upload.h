@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "gpu/capture_reads.h"
@@ -31,18 +34,29 @@ struct VolumeSource {
             if (!first || (contiguous && (off > contiguous || bytes > contiguous - off))) return nullptr;
             return platform::ReadGuestRangeNoUnpack(first + off, bytes, scratch, bytes, parallel, context);
         }
-        if (!map.fastmem) return nullptr;
+        if (!map.fastmem || !scratch) return nullptr;
         size_t done = 0;
         while (done < bytes) {
             uint64_t span = 0;
-            const uint64_t cpu = map.translate(gpu_va + off + done, &span, map.user);
-            const size_t n = std::min<size_t>(bytes - done, span);
-            if (!n || cpu < 0x100000 || cpu >= (1ull << 38) || n > (1ull << 38) - cpu) return nullptr;
+            const uint64_t cur_va = gpu_va + off + done;
+            const uint64_t cpu = map.translate(cur_va, &span, map.user);
+            if (cpu < 0x100000ull || cpu >= (1ull << 38) || span == 0ull) {
+                const size_t page_step = 0x1000u - static_cast<size_t>(cur_va & 0xFFFu);
+                const size_t hole = (span > 0ull && cpu < 0x100000ull)
+                                        ? static_cast<size_t>(std::min<uint64_t>(span, bytes - done))
+                                        : std::min<size_t>(bytes - done, page_step);
+                std::memset(scratch + done, 0, hole);
+                done += hole;
+                continue;
+            }
+            const size_t n = std::min<size_t>({bytes - done, static_cast<size_t>(span),
+                                               static_cast<size_t>((1ull << 38) - cpu)});
+            if (!n) return nullptr;
             if (map.capture) map.capture->Observe(cpu, static_cast<uint32_t>(n));
             const auto* part = platform::ReadGuestRangeNoUnpack(map.fastmem + cpu, n, scratch + done, n,
                                                                parallel, context);
             if (!part) return nullptr;
-            if (n == bytes) return part;
+            if (done == 0 && n == bytes) return part;
             if (part != scratch + done) std::memcpy(scratch + done, part, n);
             done += n;
         }

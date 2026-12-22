@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
 """Build a matching source and PS5 ZIP pair locally from a trusted source archive."""
 import argparse
@@ -20,7 +21,7 @@ from standalone_inputs import check_standalone_build
 
 # Review the source path and binary notices when the linker starts using a new library.
 LIBRARIES = set("""avcodec avutil bz2 c++ c++abi clang_rt.builtins-x86_64 curl dav1d expat
-fmt freetype mbedcrypto mbedtls mbedx509 minizip opus png16 ps5platform shader_recompiler
+fmt freetype fribidi mbedcrypto mbedtls mbedx509 minizip opus png16 ps5platform shader_recompiler
 sirit swscale unwind vulkan_radeon.ps5 zstd""".split())
 BINARY = f"{TITLE}.zip"
 SOURCE = "Mariachii-Source.tar.gz"

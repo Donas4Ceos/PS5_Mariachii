@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include <cstddef>
@@ -52,6 +55,8 @@ struct PassBatch {
     uint16_t zeta_layer = 0;
     uint8_t zeta_mip = 0;
     uint8_t zeta_fmt = 0; // Maxwell3D DepthFormat (reg 0x3FA; 0x13 = Z16_UNORM, 0x19 = Z32_FLOAT_X24S8)
+    uint8_t rt_tile_info = 0; // bits 0..2: RT0 log2(bh_gobs) (0..4), bit 3: valid, bit 4: maxwell_gob
+    uint8_t rt_pad0_ = 0;
     float clear_color[4]{0.0f, 0.0f, 0.0f, 1.0f};
     float rt_clear_colors[8][4]{};
     float clear_depth = 1.0f;
@@ -151,6 +156,7 @@ struct DrawRenderState {
     uint16_t vb_enabled_mask = 0u;   // bit s = stream s enabled with valid GPU VA (including stride == 0)
     bool has_viewport = false;
     bool has_scissor = false;
+    uint8_t vp_transform_enabled = 1u; // Maxwell3D 0x64B bit 0 (ViewportScaleOffsetEnable)
     uint64_t vi_type_key = 0ull;     // precomputed PackVtxAttribTypeKey(vtx_attrib_regs)
     uint32_t vi_gen = 0u;            // monotonic generation for (vtx_attrib_regs, vb_stride, vb_divisor, vb_instanced_mask, vb_enabled_mask); 0=unknown
     uint32_t dyn_state_gen = 0u;     // monotonic generation for (viewport, scissor, blend_const, depth_bias); 0=unknown
@@ -178,6 +184,21 @@ struct DrawXfbInfo {
     uint32_t stride[4]{};
     uint32_t layout[4][32]{}; // Maxwell3D stream_out_layout (0x2800..0x29FF)
     uint64_t layout_hash = 0ull;
+};
+
+// Optional per-draw 5-stage Tegra tessellation metadata (null on non-tess draws).
+// Holds TCS/TES program VAs, tessellator state, and bound/snapshotted constant buffers so
+// DrawCbufBlock and non-tessellation draws pay zero memory or copy overhead.
+struct DrawTessInfo {
+    uint64_t tcs_gpu_va = 0ull;
+    uint64_t tes_gpu_va = 0ull;
+    uint32_t tess_params = 0u;     // Maxwell3D method 0x0C8 (byte 0x0320): Domain[1:0], Spacing[5:4], OutputPrim[9:8]
+    uint32_t patch_vertices = 0u;  // Maxwell3D method 0x373 (byte 0x0DCC): input patch control points
+    uint32_t cb_guest_mask[2]{};   // [0]=TCS (hw stage 4), [1]=TES (hw stage 3); bit s = guest_va valid
+    uint32_t cb_valid_mask[2]{};   // bit s = host_va valid in ubo_ring_ (or GW-aliased SSBO)
+    uint64_t cb_guest_va[2][18]{}; // guest GPU VA
+    uint64_t cb_host_va[2][18]{};  // host ubo_ring_ (or GW-aliased SSBO) GPU VA
+    uint32_t cb_size[2][18]{};     // byte size
 };
 
 // Compact 24-byte per-bound-slot constant buffer record stored contiguously after DrawCbufBlock.
@@ -216,15 +237,31 @@ struct DrawCbufBlock {
 };
 static_assert(sizeof(DrawCbufBlock) == 48);
 
-// Compact per-draw bound Switch 2 resources (288B vs legacy 1648B; 5.7x smaller for Zen 2 L3 residency).
-// Trivially default-constructible: Stage 1 writes only active fields (zero per-draw memset!),
-// and shares immutable DrawRenderState (~98.4% hit) and DrawCbufBlock (~43% hit) via pointer-stable arenas.
+// Optional per-draw pre-snapshotted dynamic VB/IB byte slices (null on non-overlapped draws).
+// Populated by Stage 1 when an in-frame I2M/DMA write overlaps a VB/IB already referenced by an
+// earlier draw in the same frame; bytes live in DrawFrameArenas::vb_presnap_data.
+struct DrawVbSnapshot {
+    uint16_t vb_mask = 0u;              // bit s = stream s has pre-snapshotted bytes
+    uint8_t ib_snap = 0u;               // 1 = index buffer has pre-snapshotted bytes
+    uint8_t pad_ = 0u;
+    uint32_t vb_epoch = 0u;             // Stage-1 write epoch at snapshot time
+    uint32_t vb_off[kMaxVbStreams]{};   // byte offset into DrawFrameArenas::vb_presnap_data
+    uint32_t vb_len[kMaxVbStreams]{};   // byte length captured for stream s
+    uint32_t ib_off = 0u;               // byte offset into DrawFrameArenas::vb_presnap_data
+    uint32_t ib_len = 0u;               // byte length captured for IB
+};
+
+// Compact per-draw bound Switch 2 resources (480B; trivially default-constructible).
+// Stage 1 writes only active fields (zero per-draw memset!), and shares immutable
+// DrawRenderState (~98.4% hit) and DrawCbufBlock (~43% hit) via pointer-stable arenas.
 struct DrawResources {
     DrawResources() noexcept {}
     DrawCbufBlock* cbufs;            // compact bound constant buffers (may be nullptr if none)
     const DrawRenderState* state;    // immutable render/pipeline/dynamic state (nullptr -> default)
     const DrawMeshInfo* mesh;        // optional mesh/task info (nullptr for non-mesh draws)
     const DrawXfbInfo* xfb;          // optional transform feedback state (nullptr for non-XFB draws)
+    DrawTessInfo* tess;              // optional tessellation state & TCS/TES cbufs (nullptr for non-tess draws)
+    DrawVbSnapshot* vb_snap;         // optional pre-snapshotted VB/IB slices (nullptr if not overlapped)
     uint64_t tic_pool_va;
     uint64_t tsc_pool_va;
     uint64_t ib_gpu_va;
@@ -232,6 +269,10 @@ struct DrawResources {
     uint64_t gs_gpu_va;              // Switch 2 Geometry Shader (stage 4) GPU VA (0 = disabled)
     uint64_t indirect_gpu_va;        // guest GPU VA of DrawElementsIndirect/DrawArraysIndirect args (0 = direct)
     uint64_t host_indirect_off;      // byte offset in ssbo_pool_ (if indirect_in_ssbo) or vtx_ring_
+    uint64_t indirect_count_gpu_va;  // guest GPU VA of uint32_t drawCount for *IndirectCount (0 = single draw)
+    uint64_t host_indirect_count_off;// byte offset in ssbo_pool_ (if indirect_count_in_ssbo) or vtx_ring_
+    uint32_t indirect_max_draws;     // maxDrawCount for *IndirectCount (1 for single indirect)
+    uint32_t indirect_stride;        // byte stride between indirect structs (0 = default 20 indexed / 16 non-indexed)
     uint32_t ib_format;              // 0=u8, 1=u16, 2=u32; kIbWidenedFromU8 = host copy is u16, guest data is u8
     uint32_t ib_first;
     int32_t base_vertex;
@@ -252,7 +293,7 @@ struct DrawResources {
     bool ib_in_ssbo;                 // true = host_ib_off is in ssbo_pool_
     bool has_vb_limits;              // true = vb_limit_bytes[0..15] populated
     bool is_maxwell_sass;            // true = Switch 1 Maxwell SM53 native 64-bit SASS
-    uint8_t pad_quad_;
+    uint8_t indirect_count_in_ssbo;  // non-zero = host_indirect_count_off is in ssbo_pool_
     uint64_t vb_gpu_va[kMaxVbStreams];    // guest GPU VA of vertex streams 0..15
     uint64_t host_vb_off[kMaxVbStreams];
     uint32_t vb_limit_bytes[kMaxVbStreams]; // Maxwell3D vertex_stream_limits[s] size (only written for indirect draws)
@@ -267,19 +308,61 @@ struct DrawResources {
     }
     const DrawRenderState& State() const { return state ? *state : DefaultState(); }
     const DrawMeshInfo& Mesh() const { return mesh ? *mesh : DefaultMesh(); }
-    uint32_t CbufValidMask(uint32_t st) const { return cbufs ? cbufs->valid_mask[st] : 0u; }
-    uint32_t GuestCbufMask(uint32_t st) const { return cbufs ? cbufs->guest_mask[st] : 0u; }
+    struct ResolvedCbufSlot {
+        uint64_t host_va = 0ull;
+        uint64_t guest_va = 0ull;
+        uint32_t size = 0u;
+        bool has_valid = false;
+        bool has_guest = false;
+    };
+    ResolvedCbufSlot GetCbufSlot(uint32_t st, uint32_t sl) const {
+        ResolvedCbufSlot r{};
+        if (sl >= 18u) return r;
+        const uint32_t bit = 1u << sl;
+        if (st < 3u) {
+            if (cbufs != nullptr && (cbufs->present_mask[st] & bit) != 0u) {
+                const auto& ce = cbufs->Entry(st, sl);
+                r.has_valid = (cbufs->valid_mask[st] & bit) != 0u;
+                r.has_guest = (cbufs->guest_mask[st] & bit) != 0u;
+                r.host_va = r.has_valid ? ce.host_va : 0ull;
+                r.guest_va = r.has_guest ? ce.guest_va : 0ull;
+                r.size = ce.size;
+            }
+        } else if (tess != nullptr && st < 5u) {
+            const uint32_t ti = st - 3u;
+            r.has_valid = (tess->cb_valid_mask[ti] & bit) != 0u;
+            r.has_guest = (tess->cb_guest_mask[ti] & bit) != 0u;
+            r.host_va = r.has_valid ? tess->cb_host_va[ti][sl] : 0ull;
+            r.guest_va = r.has_guest ? tess->cb_guest_va[ti][sl] : 0ull;
+            r.size = (r.has_valid || r.has_guest) ? tess->cb_size[ti][sl] : 0u;
+        }
+        return r;
+    }
+    uint32_t CbufValidMask(uint32_t st) const {
+        if (st < 3u) return cbufs ? cbufs->valid_mask[st] : 0u;
+        return (tess && st < 5u) ? tess->cb_valid_mask[st - 3u] : 0u;
+    }
+    uint32_t GuestCbufMask(uint32_t st) const {
+        if (st < 3u) return cbufs ? cbufs->guest_mask[st] : 0u;
+        return (tess && st < 5u) ? tess->cb_guest_mask[st - 3u] : 0u;
+    }
     uint64_t CbufGpuVa(uint32_t st, uint32_t sl) const {
-        return (cbufs && ((cbufs->valid_mask[st] & (1u << sl)) != 0u)) ? cbufs->Entry(st, sl).host_va : 0ull;
+        if (st < 3u) return (cbufs && ((cbufs->valid_mask[st] & (1u << sl)) != 0u)) ? cbufs->Entry(st, sl).host_va : 0ull;
+        return (tess && st < 5u && sl < 18u && ((tess->cb_valid_mask[st - 3u] & (1u << sl)) != 0u))
+                   ? tess->cb_host_va[st - 3u][sl] : 0ull;
     }
     uint32_t CbufSize(uint32_t st, uint32_t sl) const {
-        return (cbufs && ((cbufs->present_mask[st] & (1u << sl)) != 0u)) ? cbufs->Entry(st, sl).size : 0u;
+        if (st < 3u) return (cbufs && ((cbufs->present_mask[st] & (1u << sl)) != 0u)) ? cbufs->Entry(st, sl).size : 0u;
+        return (tess && st < 5u && sl < 18u && (((tess->cb_valid_mask[st - 3u] | tess->cb_guest_mask[st - 3u]) & (1u << sl)) != 0u))
+                   ? tess->cb_size[st - 3u][sl] : 0u;
     }
     uint64_t GuestCbufVa(uint32_t st, uint32_t sl) const {
-        return (cbufs && ((cbufs->guest_mask[st] & (1u << sl)) != 0u)) ? cbufs->Entry(st, sl).guest_va : 0ull;
+        if (st < 3u) return (cbufs && ((cbufs->guest_mask[st] & (1u << sl)) != 0u)) ? cbufs->Entry(st, sl).guest_va : 0ull;
+        return (tess && st < 5u && sl < 18u && ((tess->cb_guest_mask[st - 3u] & (1u << sl)) != 0u))
+                   ? tess->cb_guest_va[st - 3u][sl] : 0ull;
     }
 };
-static_assert(sizeof(DrawResources) == 464);
+static_assert(sizeof(DrawResources) == 504);
 
 // Pointer-stable paged per-frame arena backing DrawResources::cbufs, ::state, ::mesh, and ::xfb.
 // Chunks are retained across frames (zero steady-state heap allocations) and swapped atomically with FrameArena.
@@ -288,6 +371,9 @@ struct DrawFrameArenas {
     static constexpr size_t kStateChunkCount = 1024u;
     static constexpr size_t kMeshChunkCount = 256u;
     static constexpr size_t kXfbChunkCount = 64u;
+    static constexpr size_t kTessChunkCount = 64u;
+    static constexpr size_t kVbSnapChunkCount = 64u;
+    static constexpr size_t kMaxVbPresnapBytes = 16u * 1024u * 1024u;
 
     std::vector<std::unique_ptr<uint8_t[]>> cbuf_chunks;
     std::vector<DrawCbufBlock*> cbuf_blocks;
@@ -305,6 +391,46 @@ struct DrawFrameArenas {
     std::vector<std::unique_ptr<DrawXfbInfo[]>> xfb_chunks;
     size_t xfb_chunk_idx = 0u;
     size_t xfb_chunk_off = 0u;
+
+    std::vector<std::unique_ptr<DrawTessInfo[]>> tess_chunks;
+    size_t tess_chunk_idx = 0u;
+    size_t tess_chunk_off = 0u;
+
+    // Uninitialized POD byte buffer for per-frame VB/IB presnapshots (avoids std::vector::resize zero-fill).
+    struct PresnapByteBuffer {
+        std::unique_ptr<uint8_t[]> buf;
+        size_t sz = 0u;
+        size_t cap = 0u;
+
+        uint8_t* data() noexcept { return buf.get(); }
+        const uint8_t* data() const noexcept { return buf.get(); }
+        size_t size() const noexcept { return sz; }
+        bool empty() const noexcept { return sz == 0u; }
+        void clear() noexcept { sz = 0u; }
+        void truncate(size_t n) noexcept { if (n < sz) sz = n; }
+        void resize_no_init(size_t n) {
+            if (n > cap) {
+                size_t ncap = (cap > 0u) ? cap : (256u * 1024u);
+                while (ncap < n) ncap <<= 1;
+                if (ncap > kMaxVbPresnapBytes && n <= kMaxVbPresnapBytes) ncap = kMaxVbPresnapBytes;
+                auto nb = std::unique_ptr<uint8_t[]>(new uint8_t[ncap]);
+                if (sz > 0u && buf) std::memcpy(nb.get(), buf.get(), sz);
+                buf = std::move(nb);
+                cap = ncap;
+            }
+            sz = n;
+        }
+        void swap(PresnapByteBuffer& o) noexcept {
+            buf.swap(o.buf);
+            std::swap(sz, o.sz);
+            std::swap(cap, o.cap);
+        }
+    };
+
+    std::vector<std::unique_ptr<DrawVbSnapshot[]>> vb_snap_chunks;
+    size_t vb_snap_chunk_idx = 0u;
+    size_t vb_snap_chunk_off = 0u;
+    PresnapByteBuffer vb_presnap_data;
 
     void Reserve() {
         if (cbuf_chunks.empty()) {
@@ -337,6 +463,11 @@ struct DrawFrameArenas {
         mesh_chunk_off = 0u;
         xfb_chunk_idx = 0u;
         xfb_chunk_off = 0u;
+        tess_chunk_idx = 0u;
+        tess_chunk_off = 0u;
+        vb_snap_chunk_idx = 0u;
+        vb_snap_chunk_off = 0u;
+        vb_presnap_data.clear();
     }
 
     void Swap(DrawFrameArenas& o) noexcept {
@@ -353,6 +484,13 @@ struct DrawFrameArenas {
         xfb_chunks.swap(o.xfb_chunks);
         std::swap(xfb_chunk_idx, o.xfb_chunk_idx);
         std::swap(xfb_chunk_off, o.xfb_chunk_off);
+        tess_chunks.swap(o.tess_chunks);
+        std::swap(tess_chunk_idx, o.tess_chunk_idx);
+        std::swap(tess_chunk_off, o.tess_chunk_off);
+        vb_snap_chunks.swap(o.vb_snap_chunks);
+        std::swap(vb_snap_chunk_idx, o.vb_snap_chunk_idx);
+        std::swap(vb_snap_chunk_off, o.vb_snap_chunk_off);
+        vb_presnap_data.swap(o.vb_presnap_data);
     }
 
     DrawCbufBlock* AllocCbufBlock(uint32_t entry_count, uint32_t owner_draw) {
@@ -426,28 +564,75 @@ struct DrawFrameArenas {
         return &xfb_chunks[xfb_chunk_idx][xfb_chunk_off++];
     }
 
-    // Deep-copy DrawCbufBlocks into dst_arenas and remap dst_res[*].cbufs pointers (for --repeat replay).
+    DrawTessInfo* AllocTess() {
+        if (tess_chunks.empty()) {
+            tess_chunks.push_back(std::make_unique<DrawTessInfo[]>(kTessChunkCount));
+            tess_chunk_idx = 0u;
+            tess_chunk_off = 0u;
+        }
+        if (tess_chunk_off >= kTessChunkCount) {
+            ++tess_chunk_idx;
+            tess_chunk_off = 0u;
+            if (tess_chunk_idx >= tess_chunks.size()) {
+                tess_chunks.push_back(std::make_unique<DrawTessInfo[]>(kTessChunkCount));
+            }
+        }
+        return &tess_chunks[tess_chunk_idx][tess_chunk_off++];
+    }
+
+    DrawVbSnapshot* AllocVbSnap() {
+        if (vb_snap_chunks.empty()) {
+            vb_snap_chunks.push_back(std::make_unique<DrawVbSnapshot[]>(kVbSnapChunkCount));
+            vb_snap_chunk_idx = 0u;
+            vb_snap_chunk_off = 0u;
+        }
+        if (vb_snap_chunk_off >= kVbSnapChunkCount) {
+            ++vb_snap_chunk_idx;
+            vb_snap_chunk_off = 0u;
+            if (vb_snap_chunk_idx >= vb_snap_chunks.size()) {
+                vb_snap_chunks.push_back(std::make_unique<DrawVbSnapshot[]>(kVbSnapChunkCount));
+            }
+        }
+        DrawVbSnapshot* s = &vb_snap_chunks[vb_snap_chunk_idx][vb_snap_chunk_off++];
+        *s = DrawVbSnapshot{};
+        return s;
+    }
+
+    // Deep-copy DrawCbufBlocks (and optional DrawTessInfos) into dst_arenas and remap pointers (for --repeat replay).
     // DrawRenderState and DrawMeshInfo are immutable and remain valid in the source arena.
     void CloneCbufsInto(DrawFrameArenas& dst_arenas, const std::vector<DrawResources>& src_res,
                         std::vector<DrawResources>& dst_res) const {
         dst_arenas.ResetCbufs();
+        dst_arenas.tess_chunk_idx = 0u;
+        dst_arenas.tess_chunk_off = 0u;
         dst_res = src_res;
         const size_t nb = cbuf_blocks.size();
-        if (nb == 0u) return;
-        std::vector<DrawCbufBlock*> remap(nb, nullptr);
-        for (size_t i = 0; i < nb; ++i) {
-            const DrawCbufBlock* src = cbuf_blocks[i];
-            DrawCbufBlock* copy = dst_arenas.AllocCbufBlock(src->count, src->owner_draw);
-            const size_t total = sizeof(DrawCbufBlock) + static_cast<size_t>(src->count) * sizeof(DrawCbufEntry);
-            std::memcpy(copy, src, total);
-            copy->block_index = static_cast<uint32_t>(i);
-            remap[i] = copy;
-        }
-        for (auto& dr : dst_res) {
-            if (dr.cbufs != nullptr && dr.cbufs->block_index < nb) {
-                dr.cbufs = remap[dr.cbufs->block_index];
+        if (nb > 0u) {
+            std::vector<DrawCbufBlock*> remap(nb, nullptr);
+            for (size_t i = 0; i < nb; ++i) {
+                const DrawCbufBlock* src = cbuf_blocks[i];
+                DrawCbufBlock* copy = dst_arenas.AllocCbufBlock(src->count, src->owner_draw);
+                const size_t total = sizeof(DrawCbufBlock) + static_cast<size_t>(src->count) * sizeof(DrawCbufEntry);
+                std::memcpy(copy, src, total);
+                copy->block_index = static_cast<uint32_t>(i);
+                remap[i] = copy;
+            }
+            for (auto& dr : dst_res) {
+                if (dr.cbufs != nullptr && dr.cbufs->block_index < nb) {
+                    dr.cbufs = remap[dr.cbufs->block_index];
+                }
             }
         }
+        if (!tess_chunks.empty()) {
+            for (auto& dr : dst_res) {
+                if (dr.tess != nullptr) {
+                    DrawTessInfo* copy = dst_arenas.AllocTess();
+                    *copy = *dr.tess;
+                    dr.tess = copy;
+                }
+            }
+        }
+        // Immutable vb_presnap_data remains valid in the source arena alongside state/mesh.
     }
 };
 
@@ -510,6 +695,8 @@ struct GpuCopyPacket {
     uint8_t filter_linear = 0;
     uint8_t dst_linear = 0;    // pitch-linear destination: guest buffer the CPU can read back
     uint8_t skip_cpu_copy = 0; // Stage1Front skipped fastmem memcpy (src was GPU-written)
+    uint8_t dst_pitch_neg = 0; // 1 = negative signed destination pitch (-static_cast<int32_t>(dst_pitch))
+    uint8_t reserved_ = 0;
     uint32_t dst_pitch = 0;
     uint16_t src_layer = 0;   // 2D-array / volume slice index (Fermi2D src.layer / DMA src_params.layer)
     uint16_t dst_layer = 0;   // destination slice index (Fermi2D dst.layer / DMA dst_params.layer)
@@ -530,6 +717,10 @@ struct GpuCopyPacket {
     uint32_t copy_bytes = 0;
     uint32_t clear_value = 0;
     uint32_t bpp = 4;
+
+    int32_t SignedDstPitch() const {
+        return dst_pitch_neg ? -static_cast<int32_t>(dst_pitch) : static_cast<int32_t>(dst_pitch);
+    }
 };
 static_assert(sizeof(GpuCopyPacket) == 104 && offsetof(GpuCopyPacket, dst_pitch) == 16 &&
               offsetof(GpuCopyPacket, src_va) == 24);

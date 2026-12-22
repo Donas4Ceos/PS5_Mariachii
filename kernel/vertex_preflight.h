@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: MIT
 #pragma once
 
@@ -69,11 +70,13 @@ struct VertexPreflight {
         uint32_t prepared;
         bool translations_valid = false;
         uint64_t sequence = 0, mapping = 0;
+        uint32_t draw_count = 0;
         struct alignas(64) Counts {
             uint32_t pipelines, geometry;
             uint64_t scanned, reused;
         } counts[4]{};
         alignas(64) std::atomic<uint32_t> next_index{0};
+        alignas(64) std::atomic<uint32_t> next_draw{0};
     };
     PassFmtCache formats[512]{};
     bool matching[512]{};

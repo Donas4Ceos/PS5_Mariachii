@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include <cstdint>
@@ -22,6 +25,7 @@ enum class SyncVerdict : uint8_t {
     DeferCpuReadSsbo = 3,      // Producer chain includes CPU-visible SSBO write
     DeferAliasOrder = 4,       // Overlaps an earlier deferred release or its 2-page mirror
     DeferConservative = 5,     // Mode 0 conservative fallback, !snapshot_ready, or overflow
+    DeferOccQuery = 6,         // Producer chain includes hardware occlusion query report
 };
 
 // Tracks deferred semaphore 4-byte word intervals across full 64-bit translated
@@ -147,6 +151,10 @@ inline SemClassifyResult ClassifySemaphore(const SemClassifyInput& in,
             ord.RecordDeferred(in.cpu_va, in.long_report, in.mirror_va);
             return {true, SyncVerdict::DeferDma};
         }
+        // Note: On presented frames (!slot_has_dma_rb) in sync_mode >= 1, hardware occlusion
+        // queries drain asynchronously on prev_slot (multi-frame pipelined NVN culling) so
+        // Frame N+1 CPU overlaps Frame N GPU. Synchronous mid-frame flushes set slot_has_dma_rb=true
+        // and still defer above via DeferDma; sync_mode == 0 keeps conservative DeferOccQuery below.
         const bool has_cpu_ssbo_prod = (in.producer_mask & kProdCpuReadSsbo) != 0u;
         if (!allow_passive_ssbo_release) {
             if (has_cpu_ssbo_prod) {
@@ -172,6 +180,10 @@ inline SemClassifyResult ClassifySemaphore(const SemClassifyInput& in,
             order.RecordDeferred(in.cpu_va, in.long_report, in.mirror_va);
             res.defer = true;
             res.verdict = in.slot_has_dma_rb ? SyncVerdict::DeferDma : SyncVerdict::DeferConservative;
+        } else if (in.point == ReleasePoint::Completion && (in.producer_mask & kProdOccQuery) != 0u) {
+            order.RecordDeferred(in.cpu_va, in.long_report, in.mirror_va);
+            res.defer = true;
+            res.verdict = SyncVerdict::DeferOccQuery;
         } else if (!in.slot_has_any_ssbo_rb) {
             res.defer = false;
             res.verdict = SyncVerdict::ReleaseNoCpuReadback;

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: MIT
 // Differential coverage of the real shared-bank decoder, interpreter and x86-64 MME64 JIT.
 #include "gpu/mme64_jit.h"
@@ -269,8 +270,11 @@ Case generated(U seed, bool linear = false, bool sparse = false) {
             insn.pred_mode = 0;
             // Avoid the conservative DMA trigger. Keep the input count and
             // output selector distributions identical to the mixed tests.
-            for (auto* lane : {&a, &b})
-                if ((lane->imm & 4095u) == 0x158u) ++lane->imm;
+            for (auto* lane : {&a, &b}) {
+                const U m0 = lane->imm & 4095u;
+                const U inc0 = (lane->imm >> 12) & 15u;
+                if (m0 == 0x158u || (inc0 == 1u && m0 >= 0x154u && m0 <= 0x158u)) lane->imm += 5u;
+            }
         }
         if (!linear && pick(8) == 0 && length - i >= 2) {
             const U offset = std::min(2 + pick(3), length - i);

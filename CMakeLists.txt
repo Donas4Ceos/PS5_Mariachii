@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+
 cmake_minimum_required(VERSION 3.24)
 project(ps5_mariachii LANGUAGES C CXX)
 
@@ -43,6 +46,7 @@ set(MARIACHII_SHADER_RECOMPILER_LIB "${MARIACHII_LICHII_BUILD}/src/shader_recomp
 set(MARIACHII_SIRIT_LIB "${MARIACHII_LICHII_BUILD}/_deps/sirit-build/src/libsirit.a")
 set(MARIACHII_FMT_LIB "${MARIACHII_LICHII_BUILD}/_deps/fmt-build/libfmt.a")
 
+include(ui/overlay_version.cmake)
 add_executable(mariachii-ps5
     platform/ps5/log.cpp
     platform/memory_account.cpp
@@ -55,11 +59,16 @@ add_executable(mariachii-ps5
     platform/ps5/audio_out.cpp
     audio/audren_mixer.cpp
     video/nx2_vdec.cpp
+    video/host1x_cdma.cpp
+    video/host1x_nvdec.cpp
+    video/host1x_vic.cpp
+    video/host1x_video.cpp
     memory/guest_memory.cpp
     cpu/jit_memory.cpp
     cpu/x64_emitter.cpp
     cpu/a64_jit.cpp
     kernel/ipc_hle.cpp
+    kernel/software_keyboard.cpp
     kernel/ipc_hle_gpu.cpp
     kernel/vertex_preflight.cpp
     kernel/microkernel.cpp
@@ -67,9 +76,11 @@ add_executable(mariachii-ps5
     loader/nso_loader.cpp
     loader/npdm.cpp
     loader/nup_archive.cpp
+    loader/zstd_seek.cpp
     loader/multi_nso_loader.cpp
     loader/pfs0_romfs.cpp
     loader/virtual_romfs.cpp
+    loader/system_archive.cpp
     gpu/vk_context.cpp
     gpu/ubo_ring.cpp
     gpu/mme64.cpp
@@ -111,6 +122,8 @@ add_executable(mariachii-ps5
     ui/events.cpp
     ui/ui_renderer.cpp
     ui/perf_overlay.cpp
+    ui/jardin_keyboard.cpp
+    ui/jardin_keyboard_view.cpp
     ui/frontend.cpp
     ui/studio.cpp
     ui/menu_audio.cpp
@@ -131,19 +144,22 @@ add_executable(mariachii-ps5
     src/main.cpp
 )
 
+set(MARIACHII_ZSTD_SRC "${MARIACHII_LICHII_DIR}/.cache/cpm/zstd/33618c8")
 target_include_directories(mariachii-ps5 PRIVATE
     "${CMAKE_SOURCE_DIR}"
     "${CMAKE_SOURCE_DIR}/platform/ps5"
     "${MARIACHII_RADV_DIR}/include"
     "${MARIACHII_FFMPEG_PREFIX}/include"
     "${MARIACHII_CURL_DIR}/include"
+    "${MARIACHII_ZSTD_SRC}/lib"
     "${MARIACHII_ZSTD_INC}"
     "${MARIACHII_OPUS_INC}"
     "${MARIACHII_LICHII_DIR}/externals/stb"
 )
 
 target_include_directories(mariachii-ps5 SYSTEM PRIVATE
-    "${MARIACHII_ZSTD_INC}/freetype2")
+    "${MARIACHII_ZSTD_INC}/freetype2"
+    "${MARIACHII_ZSTD_INC}/fribidi")
 set(LICHII_DIR "${MARIACHII_LICHII_DIR}")
 include(shader/config/sources.cmake)
 if(MARIACHII_PUBLIC_BUILD)
@@ -171,6 +187,7 @@ target_link_libraries(mariachii-ps5 PRIVATE
     "${MARIACHII_CURL_DIR}/lib/libmbedx509.a"
     "${MARIACHII_CURL_DIR}/lib/libmbedcrypto.a"
     "${MARIACHII_PORTS_LIB}/libfreetype.a"
+    "${MARIACHII_PORTS_LIB}/libfribidi.a"
     "${MARIACHII_PORTS_LIB}/libpng16.a"
     "${MARIACHII_PORTS_LIB}/libbz2.a"
     "${MARIACHII_PORTS_LIB}/libexpat.a"
@@ -179,6 +196,9 @@ target_link_libraries(mariachii-ps5 PRIVATE
 
 target_sources(mariachii-ps5 PRIVATE host/lichii_common_shim.cpp ${shader_config_sources})
 set_source_files_properties(${shader_config_sources} PROPERTIES COMPILE_DEFINITIONS "ARCHITECTURE_x86_64=1")
+set_property(SOURCE loader/zstd_seek.cpp APPEND PROPERTY
+    INCLUDE_DIRECTORIES "${MARIACHII_ZSTD_SRC}/lib;${MARIACHII_ZSTD_SRC}/lib/common;${MARIACHII_ZSTD_SRC}/lib/decompress"
+)
 set_property(SOURCE shader/lichii_sass_bridge.cpp host/lichii_common_shim.cpp ${shader_config_sources} APPEND PROPERTY
     COMPILE_OPTIONS "-fexceptions;-Wno-shadow;-Wno-conversion;-Wno-missing-field-initializers"
 )

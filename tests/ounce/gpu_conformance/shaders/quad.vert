@@ -1,4 +1,6 @@
 #version 450
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
 layout(location = 0) in vec4 in_pos_uv;
 layout(location = 1) in vec4 in_weights;
 

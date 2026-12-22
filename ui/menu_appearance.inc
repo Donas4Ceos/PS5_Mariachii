@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Theme artwork uses the same batched primitives as the rest of Home.
 void MenuPainter::Bunting(float start, float end, float y, float drop, float span) {
     constexpr Color dyes[]{H(0xe7415c), H(0x009889), H(0xffa32d), H(0xdb287d), H(0x6551c0)};
@@ -98,24 +101,7 @@ void MenuPainter::ThemeDecor(bool home) {
     }
     if (theme == 4 || flowers) {
         const Color leaf = flowers ? H(0xc05631) : H(0x117350), bud = flowers ? H(0xff9822) : primary;
-        for (int side = 0; side < 2; ++side) {
-            const float edge = side ? 1920 : 0, dir = side ? -1 : 1;
-            for (int i = 0; i < 18; ++i) {
-                const float y = 143 + i * 48;
-                const float phase = std::sin(i * .63f + m.now_ * .34f);
-                const float x = edge + dir * (12 + 15 * phase);
-                if (i % 4) {
-                    r.DrawPetal(x, y, 107, dir * (i % 2 ? .84f : 1.84f) + phase * .12f,
-                                leaf.WithAlpha(.28f + .05f * (i % 3)), true);
-                } else {
-                    for (int j = 0; j < 6; ++j) {
-                        const float a = j * 1.0472f + .05f * phase;
-                        Circle(x + 19 * std::cos(a), y + 19 * std::sin(a), 25, bud.WithAlpha(.56f));
-                    }
-                    Circle(x, y, 19, gold);
-                }
-            }
-        }
+        r.DrawGardenEdges(m.now_, 143, 18, leaf, bud, gold);
     }
     if (snow) {
         for (int i = 0; i < 31; ++i) {

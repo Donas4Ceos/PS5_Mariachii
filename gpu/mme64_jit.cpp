@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "gpu/mme64_jit.h"
 #include "gpu/mme64_dataflow.h"
 #include "cpu/x64_emitter.h"
@@ -194,7 +197,7 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                 uses_dma_fifo = true;
                 is_impure = true;
             }
-            if ((insn.imm[a] & 0xFFFu) == 0x158u) {
+            if ((insn.imm[a] & 0xFFFu) == 0x158u || ((insn.imm[a] >> 12) & 0xFFFu) == 0x158u) {
                 has_imm_158 = true;
             }
             if (op == 1 || op == 3 || op == 5) {
@@ -249,8 +252,21 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
         if (insn.end) may_end[step + 1u] = true;
         for (uint32_t o = 0; o < 2u; ++o) {
             const uint32_t msel = insn.out_method[o];
+            uint32_t raw = 0u;
+            bool is_const_m = false;
             if (msel == 5u || msel == 6u) {
-                const uint32_t raw = insn.imm[msel - 5u];
+                raw = insn.imm[msel - 5u];
+                is_const_m = true;
+            } else if (msel == 8u || msel == 9u) {
+                raw = insn.imm[msel - 8u] >> 12;
+                is_const_m = true;
+            } else if (msel == 10u) {
+                raw = (insn.imm[0] << 16) | insn.imm[1];
+                is_const_m = true;
+            } else if (msel != 0u && msel <= 4u) {
+                has_dyn_out_method = true;
+            }
+            if (is_const_m) {
                 const uint32_t m0 = raw & 0xFFFu;
                 const uint32_t inc0 = (raw >> 12) & 0xFu;
                 if (m0 == 0x049u) {
@@ -264,12 +280,11 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                 } else if (m0 < 0x049u && inc0 != 0u) {
                     may_emit_049 = true;
                 }
-                if (m0 == 0x158u || (m0 == 0x157u && inc0 == 1u)) {
+                if (m0 == 0x158u ||
+                    (inc0 != 0u && m0 >= 0x154u && m0 < 0x158u && (0x158u - m0) % inc0 == 0u)) {
                     uses_dma_fifo = true;
                     is_impure = true;
                 }
-            } else if (msel != 0u && msel <= 4u) {
-                has_dyn_out_method = true;
             }
         }
         if (insn.out_method[0] >= 8 || insn.out_method[1] >= 8 ||
@@ -1116,9 +1131,16 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                 const int32_t eff_m = (known_method >= 0) ? known_method : slot_const_m;
                 const int32_t eff_inc = (known_method >= 0) ? known_inc : slot_const_inc;
                 if (eff_m >= 0 && eff_m < 0xE00 && eff_inc == 0 && !may_emit_049) {
-                    written_blk_mask |= (1ull << (static_cast<uint32_t>(eff_m) >> 6));
-                } else if (eff_m >= 0 && eff_m < 0xE00 && !has_cf && num_loops == 0 && !may_emit_049) {
-                    written_blk_mask |= (1ull << (static_cast<uint32_t>(eff_m) >> 6));
+                    if (eff_m < 0x8E4 || eff_m > 0x8F3) {
+                        written_blk_mask |= (1ull << (static_cast<uint32_t>(eff_m) >> 6));
+                    }
+                } else if (eff_m >= 0 && eff_m < 0xE00 && num_loops == 0 && !may_emit_049) {
+                    if (eff_m < 0x8E4 || eff_m > 0x8F3) {
+                        written_blk_mask |= (1ull << (static_cast<uint32_t>(eff_m) >> 6));
+                    }
+                } else if (eff_m < 0 && num_loops == 0 && !may_emit_049) {
+                    // Dynamic emits check fast_action_[R12] != 0 at runtime (shadow_saved_ sets bit 1),
+                    // so they do not need to poison written_blk_mask to ~0ull when shadow_dirty_cnt_ == 1!
                 } else {
                     written_blk_mask = ~0ull;
                 }
@@ -1130,7 +1152,7 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                             // Exact shadow-RAM-aware direct store: falls back to emit_fn whenever
                             // fast_action_[eff_m] != 0 (covers both shadow_saved_ bit 1 AND mid-macro
                             // shadow_ram_special_ via kAllActionTable pointer swap!).
-                            flush_pending_dirty();
+                            // Defer pending_dirty_mask flush into the slow branch (zero RMWs on fast path).
                             e.Load64(RAX, RBP, kOffFastAction);
                             e.CmpMem8Imm(RAX, eff_m, 0);
                             const size_t j_slow_fa = e.JccRel32Placeholder(CC_NE);
@@ -1140,7 +1162,11 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                                 e.Store32(RBP, kOffCbFastRem, RAX);
                             }
                             if (fast_dirty_ != nullptr && fast_dirty_[eff_m] != 0u) {
-                                e.OrMemImm32(RBP, kOffStateDirtyMask, fast_dirty_[eff_m]);
+                                if (is_predicated) {
+                                    e.OrMemImm32(RBP, kOffStateDirtyMask, fast_dirty_[eff_m]);
+                                } else {
+                                    pending_dirty_mask |= fast_dirty_[eff_m];
+                                }
                             }
                             if (shadow_saved_ != nullptr && !shadow_mode) {
                                 e.Load64(RAX, RBP, kOffShadowSaved);
@@ -1148,6 +1174,9 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                             }
                             const size_t j_done = e.JmpRel32Placeholder();
                             e.PatchRel32(j_slow_fa, e.Size());
+                            if (pending_dirty_mask != 0u) {
+                                e.OrMemImm32(RBP, kOffStateDirtyMask, pending_dirty_mask);
+                            }
                             e.MovImm32(RDI, static_cast<uint32_t>(eff_m));
                             e.Load64(RDX, RBP, kOffUser);
                             e.Load64(RAX, RBP, kOffEmitFn);
@@ -1190,8 +1219,18 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                         // kAmpereDrawFirstVertex: regs_[0x09C] = v; regs_[kM3dVertexFirst(0x35D)] = v; (0 function calls!)
                         e.Store32(RBX, 0x09C * 4, RSI);
                         e.Store32(RBX, 0x35D * 4, RSI);
-                    } else if (enable_cb_fast_fns_ && !shadow_mode && eff_m == 0x65C) {
+                    } else if (enable_cb_fast_fns_ && eff_m == 0x65C) {
                         // kAmpereDrawTopology: branchless inline AmpereToMaxwellTopology(RSI) -> regs_[0x586] (0 calls!)
+                        // In shadow_mode, guard on shadow_ram_mode_plus1 <= 2 && fast_action[0x65C] == 1 (not shadow-saved).
+                        size_t j_65c_slow1 = 0, j_65c_slow2 = 0, j_65c_done = 0;
+                        if (shadow_mode) {
+                            e.Load32(RAX, RBP, kOffShadowModePlus1);
+                            e.CmpImm32(RAX, 2, false);
+                            j_65c_slow1 = e.JccRel32Placeholder(CC_A);
+                            e.Load64(RAX, RBP, kOffFastAction);
+                            e.CmpMem8Imm(RAX, 0x65C, 1);
+                            j_65c_slow2 = e.JccRel32Placeholder(CC_NE);
+                        }
                         e.Store32(RBX, 0x65C * 4, RSI);
                         e.Mov(RCX, RSI, false);
                         e.AndImm32(RCX, 0xFFFF, false);
@@ -1209,6 +1248,20 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                         e.CmpImm32(RCX, 1, false);
                         e.Cmovcc(CC_E, RAX, RDX, false);
                         e.Store32(RBX, 0x586 * 4, RAX);
+                        if (shadow_mode) {
+                            j_65c_done = e.JmpRel32Placeholder();
+                            const size_t slow65c = e.Size();
+                            e.PatchRel32(j_65c_slow1, slow65c);
+                            e.PatchRel32(j_65c_slow2, slow65c);
+                            if (pending_dirty_mask != 0u) {
+                                e.OrMemImm32(RBP, kOffStateDirtyMask, pending_dirty_mask);
+                            }
+                            e.MovImm32(RDI, 0x65Cu);
+                            e.Load64(RDX, RBP, kOffUser);
+                            e.Load64(RAX, RBP, kOffEmitFn);
+                            e.CallReg(RAX);
+                            e.PatchRel32(j_65c_done, e.Size());
+                        }
                     } else if (enable_cb_fast_fns_ && (eff_m == 0x09B || eff_m == 0x09D)) {
                         // Direct specialized Ampere draw packet emitter (skips 20-branch emit_fn dispatch!)
                         flush_pending_dirty();
@@ -1234,8 +1287,7 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                         e.CallReg(RAX);
                     } else if (enable_cb_fast_fns_ && eff_m == 0x049) {
                         // Direct specialized kM3dMmeShadowRamControl emitter (~26,000 calls/frame in 0xe02/0xe96!):
-                        // Skip the indirect C++ call when ((new_val & 3) + 1) == ctx->shadow_ram_mode_plus1.
-                        flush_pending_dirty();
+                        // Skip the indirect C++ call and dirty-mask flush when mode is unchanged.
                         e.Store32(RBX, 0x049 * 4, RSI);
                         e.Mov(RAX, RSI, false);
                         e.AndImm32(RAX, 3, false);
@@ -1243,6 +1295,9 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                         e.Load32(RCX, RBP, kOffShadowModePlus1);
                         e.Cmp(RAX, RCX, false);
                         const size_t j_noop = e.JccRel32Placeholder(CC_E);
+                        if (pending_dirty_mask != 0u) {
+                            e.OrMemImm32(RBP, kOffStateDirtyMask, pending_dirty_mask);
+                        }
                         e.Mov(RDI, RSI, false);
                         e.Load64(RSI, RBP, kOffUser);
                         e.Load64(RAX, RBP, kOffEmitShadowCtrlFn);
@@ -1273,13 +1328,14 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                         e.CallReg(RAX);
                         e.PatchRel32(j_done_cb, e.Size());
                     } else if (enable_cb_fast_fns_ &&
-                               (eff_m == 0x904 || eff_m == 0x914 || eff_m == 0x91C || eff_m == 0x924)) {
+                               (eff_m == 0x904 || eff_m == 0x90C || eff_m == 0x914 || eff_m == 0x91C || eff_m == 0x924)) {
                         // Direct specialized cbuf bind with compile-time stage index!
                         flush_pending_dirty();
                         e.Store32(RBX, eff_m * 4, RSI);
                         const uint32_t st_idx = (eff_m == 0x904) ? 0u
                                               : ((eff_m == 0x924) ? 1u
-                                              : ((eff_m == 0x91C) ? 2u : 3u));
+                                              : ((eff_m == 0x91C) ? 2u
+                                              : ((eff_m == 0x914) ? 3u : 4u)));
                         e.MovImm32(RDI, st_idx);
                         e.Load64(RDX, RBP, kOffUser);
                         e.Load64(RAX, RBP, kOffEmitCbBindFn);
@@ -1324,8 +1380,13 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                     const size_t j_noop_dyn = e.JccRel32Placeholder(CC_E);
                     e.StoreIndexed32(RBX, RCX, 0, RSI);
                     if (enable_cb_fast_fns_) {
+                        e.Mov(RAX, R12, false);
+                        e.SubImm32(RAX, 0x8E0, false);
+                        e.CmpImm32(RAX, 3, false);
+                        const size_t j_no_cb_wipe = e.JccRel8Placeholder(CC_A);
                         e.Xor(RAX, RAX, false);
                         e.Store32(RBP, kOffCbFastRem, RAX);
+                        e.PatchRel8(j_no_cb_wipe, e.Size());
                     }
                     if (fast_dirty_ != nullptr) {
                         e.Load64(RCX, RBP, kOffFastDirty);
@@ -1335,13 +1396,19 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                             e.Mov(RDX, R12, true);
                             e.ShlImm(RDX, 1, true);
                             e.LoadIndexed16Zx(RAX, RCX, RDX, 0);
+                            e.Test(RAX, RAX, false);
+                            const size_t j_zero_d = e.JccRel8Placeholder(CC_E);
                             e.OrMemReg32(RBP, kOffStateDirtyMask, RAX);
+                            e.PatchRel8(j_zero_d, e.Size());
                             e.PatchRel32(j_nodirty, e.Size());
                         } else {
                             e.Mov(RDX, R12, true);
                             e.ShlImm(RDX, 1, true);
                             e.LoadIndexed16Zx(RAX, RCX, RDX, 0);
+                            e.Test(RAX, RAX, false);
+                            const size_t j_zero_d = e.JccRel8Placeholder(CC_E);
                             e.OrMemReg32(RBP, kOffStateDirtyMask, RAX);
+                            e.PatchRel8(j_zero_d, e.Size());
                         }
                     }
                     const size_t j_done = e.JmpRel32Placeholder();
@@ -1349,10 +1416,79 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                     const size_t slow_off = e.Size();
                     if (check_bound) e.PatchRel32(j_slow2, slow_off);
                     e.PatchRel32(j_slow3, slow_off);
-                    e.Mov(RDI, R12, false);
-                    e.Load64(RDX, RBP, kOffUser);
-                    e.Load64(RAX, RBP, kOffEmitFn);
-                    e.CallReg(RAX);
+                    size_t j_dyn_cb_done = 0;
+                    size_t j_dyn_bind_done = 0;
+                    if (enable_cb_fast_fns_) {
+                        // Fast dynamic dispatch for 0x8E4..0x8F3 (inline cbuf) and kM3dCbBind* (0x904..0x924)
+                        // before falling back to the 20-branch emit_fn (hits ~13.6k/frame in 0xe02!).
+                        used_cb_fast = true;
+                        e.Mov(RAX, R12, false);
+                        e.SubImm32(RAX, 0x8E4, false);
+                        e.CmpImm32(RAX, 0xF, false);
+                        const size_t j_not_cbd = e.JccRel32Placeholder(CC_A);
+                        e.Load32(RAX, RBP, kOffCbFastRem);
+                        e.CmpImm32(RAX, 4, false);
+                        const size_t j_dyn_cbd_slow = e.JccRel32Placeholder(CC_B);
+                        e.SubImm32(RAX, 4, false);
+                        e.Store32(RBP, kOffCbFastRem, RAX);
+                        e.Load64(RCX, RBP, kOffCbFastPtr);
+                        e.Store32(RCX, 0, RSI);
+                        e.AddImm32(RCX, 4, true);
+                        e.Store64(RBP, kOffCbFastPtr, RCX);
+                        e.Load32(RAX, RBX, 0x8E3 * 4);
+                        e.AddImm32(RAX, 4, false);
+                        e.Store32(RBX, 0x8E3 * 4, RAX);
+                        j_dyn_cb_done = e.JmpRel32Placeholder();
+                        e.PatchRel32(j_dyn_cbd_slow, e.Size());
+                        e.Mov(RDI, RSI, false);
+                        e.Load64(RSI, RBP, kOffUser);
+                        e.Load64(RAX, RBP, kOffEmitCbDataFn);
+                        e.CallReg(RAX);
+                        j_dyn_bind_done = e.JmpRel32Placeholder();
+                        e.PatchRel32(j_not_cbd, e.Size());
+                        // Check kM3dCbBind*: 0x904(0), 0x90C(4), 0x914(3), 0x91C(2), 0x924(1)
+                        e.Mov(RAX, R12, false);
+                        e.SubImm32(RAX, 0x904, false);
+                        e.CmpImm32(RAX, 0x20, false);
+                        const size_t j_not_bind1 = e.JccRel32Placeholder(CC_A);
+                        e.TestImm32(RAX, 7, false);
+                        const size_t j_not_bind2 = e.JccRel32Placeholder(CC_NE);
+                        // Guard against shadow_ram_special_ (only bypass when mode < 2!)
+                        e.Load32(RCX, RBP, kOffShadowModePlus1);
+                        e.CmpImm32(RCX, 2, false);
+                        const size_t j_not_bind3 = e.JccRel32Placeholder(CC_A);
+                        // Store regs_[R12] = RSI; map idx=(RAX>>3) via (0->0, 1->4, 2->3, 3->2, 4->1):
+                        // idx==0 ? 0 : (5 - idx)!
+                        e.Mov(RCX, R12, false);
+                        e.ShlImm(RCX, 2, true);
+                        e.StoreIndexed32(RBX, RCX, 0, RSI);
+                        e.ShrImm(RAX, 3, false);
+                        e.MovImm32(RDX, 5u);
+                        e.Sub(RDX, RAX, false);
+                        e.Test(RAX, RAX, false);
+                        e.Cmovcc(CC_NE, RAX, RDX, false);
+                        e.Mov(RDI, RAX, false);
+                        e.Load64(RDX, RBP, kOffUser);
+                        e.Load64(RAX, RBP, kOffEmitCbBindFn);
+                        e.CallReg(RAX);
+                        const size_t j_dyn_bind_ok = e.JmpRel32Placeholder();
+                        const size_t fallback_emit = e.Size();
+                        e.PatchRel32(j_not_bind1, fallback_emit);
+                        e.PatchRel32(j_not_bind2, fallback_emit);
+                        e.PatchRel32(j_not_bind3, fallback_emit);
+                        e.Mov(RDI, R12, false);
+                        e.Load64(RDX, RBP, kOffUser);
+                        e.Load64(RAX, RBP, kOffEmitFn);
+                        e.CallReg(RAX);
+                        e.PatchRel32(j_dyn_bind_ok, e.Size());
+                        e.PatchRel32(j_dyn_cb_done, e.Size());
+                        e.PatchRel32(j_dyn_bind_done, e.Size());
+                    } else {
+                        e.Mov(RDI, R12, false);
+                        e.Load64(RDX, RBP, kOffUser);
+                        e.Load64(RAX, RBP, kOffEmitFn);
+                        e.CallReg(RAX);
+                    }
 
                     e.PatchRel32(j_noop_dyn, e.Size());
                     e.PatchRel32(j_done, e.Size());
@@ -1443,8 +1579,7 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                     // Generic fast burst path for 1-instruction counted inline-cbuf (0x8E4..0x8F3, inc==0)
                     // and register-upload / constant-fill loops.
                     const auto& lp = loops[step_simple_loop_idx];
-                    if (lp.end == lp.start + 1 && !shadow_mode && !may_emit_049 &&
-                        !uses_dma_fifo && shadow_saved_ == nullptr && fast_action_ != nullptr) {
+                    if (lp.end == lp.start + 1 && !uses_dma_fifo && shadow_saved_ == nullptr && fast_action_ != nullptr) {
                         const auto& bi = code[start_pc + lp.start + 1];
                         const auto& bf = flow.steps[lp.start + 1];
                         const bool body_unpred = (bi.mask_true == 15 && bi.mask_false == 15);
@@ -1513,7 +1648,7 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                             e.PatchRel32(j_cb4, cb_fb);
                             e.PatchRel32(j_cb5, cb_fb);
                         }
-                        if (hint_safe_hi > hint_safe_lo) {
+                        if (!shadow_mode && !may_emit_049 && hint_safe_hi > hint_safe_lo) {
                         auto resolve_loop_const_emit = [&](uint32_t sel, bool* is_imm, uint32_t* imm_val, uint32_t* reg_src) -> bool {
                             if (sel == 5u || sel == 6u) {
                                 *is_imm = true; *imm_val = bi.imm[sel - 5u]; return true;

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "gpu/vk_context.h"
 #include "platform/ps5/flip_observer.h"
 #include "platform/ps5/log.h"
@@ -26,6 +29,27 @@ namespace mariachii::gpu {
     std::_Exit(1);
 }
 
+VkResult VkContext::TryBeginOneShot(VkCommandPool pool, VkCommandBuffer cb) const {
+    VkCommandBufferBeginInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    const auto start = [&](VkCommandPoolResetFlags flags) {
+        const VkResult reset = ResetCommandPool(device, pool, flags);
+        return reset == VK_SUCCESS ? BeginCommandBuffer(cb, &info) : reset;
+    };
+    const VkResult first = start(0);
+    // Only the idle slot's cached command storage can be returned here.
+    // No commands have been recorded, so starting again is lossless.
+    if (first == VK_ERROR_OUT_OF_DEVICE_MEMORY || first == VK_ERROR_OUT_OF_HOST_MEMORY)
+        return start(VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT);
+    return first;
+}
+
+void VkContext::BeginOneShot(VkCommandPool pool, VkCommandBuffer cb) const {
+    const VkResult result = TryBeginOneShot(pool, cb);
+    if (result != VK_SUCCESS) StopOnGpuError("begin one-shot command buffer", result);
+}
+
 void VkContext::WaitSubmitted(PFN_vkWaitForFences wait, VkDevice dev, VkFence fence) {
     for (;;) {
         const VkResult result = wait(dev, 1u, &fence, VK_TRUE, 5'000'000'000ull);
@@ -46,10 +70,18 @@ void VkContext::WaitDevice() const {
 }
 
 
-#ifdef MARIACHII_HOST_BUILD
 VkResult VkContext::AllocateMemory(VkDevice dev, const VkMemoryAllocateInfo* info,
-                                   const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
+                                   const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory,
+                                   bool extra_capacity) {
+#ifdef MARIACHII_HOST_BUILD
     if (!shared_dm) return driver_allocate(dev, info, callbacks, memory);
+#endif
+    const platform::MemoryAccount::GpuRequest request(info->allocationSize);
+    if (extra_capacity && !request.Leaves(platform::MemoryAccount::GpuRequest::kCommandReserve)) {
+        *memory = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+#ifdef MARIACHII_HOST_BUILD
     DmExtent extent;
     if (!platform::MemoryAccount::ReserveHostGpuDm(info->allocationSize, extent)) {
         *memory = VK_NULL_HANDLE;
@@ -65,8 +97,12 @@ VkResult VkContext::AllocateMemory(VkDevice dev, const VkMemoryAllocateInfo* inf
     dm_extents.emplace(*memory, std::move(extent));
     dm_peak = std::max(dm_peak, dm_live);
     return result;
+#else
+    return driver_allocate(dev, info, callbacks, memory);
+#endif
 }
 
+#ifdef MARIACHII_HOST_BUILD
 void VkContext::FreeMemory(VkDevice dev, VkDeviceMemory memory, const VkAllocationCallbacks* callbacks) {
     if (shared_dm && memory) {
         std::lock_guard lock(dm_mutex);
@@ -102,32 +138,45 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
 
     std::vector<const char*> inst_exts;
     bool inst_surf_maint1 = false;
+#if !defined(MARIACHII_PUBLIC_BUILD) && !defined(MARIACHII_HOST_BUILD)
+    bool inst_debug_report = false;
+#endif
     if (enable_wsi_swapchain) {
         inst_exts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
         inst_exts.push_back(VK_KHR_DISPLAY_EXTENSION_NAME);
-        auto pfnEnumInstExts = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
-            load_inst(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
-        if (pfnEnumInstExts) {
-            uint32_t iec = 0;
-            pfnEnumInstExts(nullptr, &iec, nullptr);
-            if (iec > 0) {
-                std::vector<VkExtensionProperties> iexts(iec);
-                pfnEnumInstExts(nullptr, &iec, iexts.data());
-                bool has_caps2 = false;
-                bool has_sm1 = false;
-                for (const auto& e : iexts) {
-                    if (std::strcmp(e.extensionName, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0) {
-                        has_caps2 = true;
-                    } else if (std::strcmp(e.extensionName, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME) == 0) {
-                        has_sm1 = true;
-                    }
+    }
+    auto pfnEnumInstExts = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+        load_inst(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
+    if (pfnEnumInstExts) {
+        uint32_t iec = 0;
+        pfnEnumInstExts(nullptr, &iec, nullptr);
+        if (iec > 0) {
+            std::vector<VkExtensionProperties> iexts(iec);
+            pfnEnumInstExts(nullptr, &iec, iexts.data());
+            bool has_caps2 = false;
+            bool has_sm1 = false;
+            for (const auto& e : iexts) {
+                if (std::strcmp(e.extensionName, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0) {
+                    has_caps2 = true;
+                } else if (std::strcmp(e.extensionName, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME) == 0) {
+                    has_sm1 = true;
                 }
-                if (has_caps2 && has_sm1) {
-                    inst_exts.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
-                    inst_exts.push_back(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
-                    inst_surf_maint1 = true;
+#if !defined(MARIACHII_PUBLIC_BUILD) && !defined(MARIACHII_HOST_BUILD)
+                else if (std::strcmp(e.extensionName, VK_EXT_DEBUG_REPORT_EXTENSION_NAME) == 0) {
+                    inst_debug_report = true;
                 }
+#endif
             }
+            if (enable_wsi_swapchain && has_caps2 && has_sm1) {
+                inst_exts.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+                inst_exts.push_back(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+                inst_surf_maint1 = true;
+            }
+#if !defined(MARIACHII_PUBLIC_BUILD) && !defined(MARIACHII_HOST_BUILD)
+            if (inst_debug_report) {
+                inst_exts.push_back(VK_EXT_DEBUG_REPORT_EXTENSION_NAME);
+            }
+#endif
         }
     }
     VkInstanceCreateInfo inst_ci{};
@@ -143,8 +192,41 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
         return false;
     }
 
+#if !defined(MARIACHII_PUBLIC_BUILD) && !defined(MARIACHII_HOST_BUILD)
+    if (inst_debug_report) {
+        auto pfnCreateDbgRpt = reinterpret_cast<PFN_vkCreateDebugReportCallbackEXT>(
+            load_inst(instance, "vkCreateDebugReportCallbackEXT"));
+        DestroyDebugReportCallbackEXT = reinterpret_cast<PFN_vkDestroyDebugReportCallbackEXT>(
+            load_inst(instance, "vkDestroyDebugReportCallbackEXT"));
+        if (pfnCreateDbgRpt != nullptr && DestroyDebugReportCallbackEXT != nullptr) {
+            auto cb_fn = +[](VkDebugReportFlagsEXT /*flags*/, VkDebugReportObjectTypeEXT /*obj_type*/,
+                             uint64_t /*object*/, size_t /*location*/, int32_t /*message_code*/,
+                             const char* layer_prefix, const char* message, void* /*user_data*/)
+                             -> VkBool32 {
+                platform::Log("[vk_debug_report] [%s] %s",
+                              layer_prefix ? layer_prefix : "vk",
+                              message ? message : "");
+                return VK_FALSE;
+            };
+            VkDebugReportCallbackCreateInfoEXT dr_ci{};
+            dr_ci.sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT;
+            dr_ci.flags = VK_DEBUG_REPORT_ERROR_BIT_EXT | VK_DEBUG_REPORT_WARNING_BIT_EXT;
+            dr_ci.pfnCallback = cb_fn;
+            if (pfnCreateDbgRpt(instance, &dr_ci, nullptr, &debug_report_callback) == VK_SUCCESS) {
+                platform::Log("vk_ctx: VK_EXT_debug_report callback registered");
+            } else {
+                debug_report_callback = VK_NULL_HANDLE;
+                platform::Log("vk_ctx: WARN vkCreateDebugReportCallbackEXT failed");
+            }
+        }
+    }
+#endif
+
     DestroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(load_inst(instance, "vkDestroyInstance"));
     DestroySurfaceKHR = reinterpret_cast<PFN_vkDestroySurfaceKHR>(load_inst(instance, "vkDestroySurfaceKHR"));
+    GetPhysicalDeviceSparseImageFormatProperties =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceSparseImageFormatProperties>(
+            load_inst(instance, "vkGetPhysicalDeviceSparseImageFormatProperties"));
     auto pfnEnumPds = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(load_inst(instance, "vkEnumeratePhysicalDevices"));
     auto pfnGetProps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(load_inst(instance, "vkGetPhysicalDeviceProperties2"));
     auto pfnGetMemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(load_inst(instance, "vkGetPhysicalDeviceMemoryProperties"));
@@ -267,9 +349,16 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
             }
         }
     }
-    (void)ext_wg_explicit;
+#ifndef VK_EXT_vertex_attribute_robustness
     (void)ext_attr_robust;
+#endif
 
+    VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR avail_wg_explicit{};
+    avail_wg_explicit.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
+#ifdef VK_EXT_vertex_attribute_robustness
+    VkPhysicalDeviceVertexAttributeRobustnessFeaturesEXT avail_attr_robust{};
+    avail_attr_robust.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_ROBUSTNESS_FEATURES_EXT;
+#endif
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT avail_eds3{};
     avail_eds3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT avail_gpl{};
@@ -291,6 +380,10 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     VkPhysicalDeviceDescriptorBufferFeaturesEXT avail_db{};
     avail_db.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
     void* avail_tail = nullptr;
+    if (ext_wg_explicit) { avail_wg_explicit.pNext = avail_tail; avail_tail = &avail_wg_explicit; }
+#ifdef VK_EXT_vertex_attribute_robustness
+    if (ext_attr_robust) { avail_attr_robust.pNext = avail_tail; avail_tail = &avail_attr_robust; }
+#endif
     if (ext_eds3) { avail_eds3.pNext = avail_tail; avail_tail = &avail_eds3; }
     if (ext_gpl && ext_pipe_lib) { avail_gpl.pNext = avail_tail; avail_tail = &avail_gpl; }
     if (enable_wsi_swapchain && inst_surf_maint1 && ext_swap_maint1) {
@@ -481,16 +574,26 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     vk12_feat.uniformAndStorageBuffer8BitAccess = avail_vk12.uniformAndStorageBuffer8BitAccess;
     vk12_feat.runtimeDescriptorArray = avail_vk12.runtimeDescriptorArray;
     vk12_feat.scalarBlockLayout = avail_vk12.scalarBlockLayout;
+    vk12_feat.uniformBufferStandardLayout = avail_vk12.uniformBufferStandardLayout;
     vk12_feat.samplerFilterMinmax = avail_vk12.samplerFilterMinmax;
     vk12_feat.samplerMirrorClampToEdge = avail_vk12.samplerMirrorClampToEdge;
     vk12_feat.vulkanMemoryModel = avail_vk12.vulkanMemoryModel;
     vk12_feat.vulkanMemoryModelDeviceScope = avail_vk12.vulkanMemoryModelDeviceScope;
+    vk12_feat.shaderSampledImageArrayNonUniformIndexing = avail_vk12.shaderSampledImageArrayNonUniformIndexing;
+    vk12_feat.shaderStorageImageArrayNonUniformIndexing = avail_vk12.shaderStorageImageArrayNonUniformIndexing;
+    vk12_feat.shaderBufferInt64Atomics = avail_vk12.shaderBufferInt64Atomics;
+    vk12_feat.shaderSharedInt64Atomics = avail_vk12.shaderSharedInt64Atomics;
+    vk12_feat.descriptorBindingPartiallyBound = avail_vk12.descriptorBindingPartiallyBound;
+    vk12_feat.drawIndirectCount = avail_vk12.drawIndirectCount;
 
     VkPhysicalDeviceFeatures core_feat{};
+    core_feat.shaderImageGatherExtended = avail_f2.features.shaderImageGatherExtended;
     core_feat.imageCubeArray = avail_f2.features.imageCubeArray;
     core_feat.independentBlend = avail_f2.features.independentBlend;
     core_feat.multiViewport = avail_f2.features.multiViewport;
     core_feat.geometryShader = avail_f2.features.geometryShader;
+    core_feat.tessellationShader = avail_f2.features.tessellationShader;
+    core_feat.shaderTessellationAndGeometryPointSize = avail_f2.features.shaderTessellationAndGeometryPointSize;
     core_feat.dualSrcBlend = avail_f2.features.dualSrcBlend;
     core_feat.sampleRateShading = avail_f2.features.sampleRateShading;
     core_feat.multiDrawIndirect = avail_f2.features.multiDrawIndirect;
@@ -509,6 +612,7 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     core_feat.sparseBinding = avail_f2.features.sparseBinding;
     core_feat.sparseResidencyBuffer = avail_f2.features.sparseResidencyBuffer;
     core_feat.sparseResidencyImage2D = avail_f2.features.sparseResidencyImage2D;
+    core_feat.sparseResidencyImage3D = avail_f2.features.sparseResidencyImage3D;
     core_feat.sparseResidencyAliased = avail_f2.features.sparseResidencyAliased;
     core_feat.shaderResourceMinLod = avail_f2.features.shaderResourceMinLod;
     core_feat.occlusionQueryPrecise = avail_f2.features.occlusionQueryPrecise;
@@ -538,30 +642,17 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     vk11_feat.shaderDrawParameters = avail_vk11.shaderDrawParameters;
     vk11_feat.storageBuffer16BitAccess = avail_vk11.storageBuffer16BitAccess;
     vk11_feat.uniformAndStorageBuffer16BitAccess = avail_vk11.uniformAndStorageBuffer16BitAccess;
-#ifdef MARIACHII_HOST_BUILD
-    vk12_feat.shaderSampledImageArrayNonUniformIndexing = avail_vk12.shaderSampledImageArrayNonUniformIndexing;
-    vk12_feat.shaderStorageImageArrayNonUniformIndexing = avail_vk12.shaderStorageImageArrayNonUniformIndexing;
-    vk12_feat.shaderBufferInt64Atomics = avail_vk12.shaderBufferInt64Atomics;
-    vk12_feat.shaderSharedInt64Atomics = avail_vk12.shaderSharedInt64Atomics;
-    vk12_feat.shaderFloat16 = avail_vk12.shaderFloat16;
-    vk12_feat.descriptorBindingPartiallyBound = avail_vk12.descriptorBindingPartiallyBound;
-#endif
 
     VkDeviceCreateInfo dev_ci{};
     dev_ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dev_ci.pNext = &vk11_feat;
-#ifdef MARIACHII_HOST_BUILD
-    // Desktop drivers other than RADV hold shaders to the letter of the spec: enable what the translated
-    // SPIR-V declares (explicit workgroup layouts, gather offsets) and defined values for vertex inputs a
-    // draw leaves unbound. The PS5 device setup is unchanged.
-    core_feat.shaderImageGatherExtended = avail_f2.features.shaderImageGatherExtended;
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_feat{};
     wg_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
-    wg_feat.workgroupMemoryExplicitLayout = VK_TRUE;
-    wg_feat.workgroupMemoryExplicitLayoutScalarBlockLayout = VK_TRUE;
-    wg_feat.workgroupMemoryExplicitLayout8BitAccess = VK_TRUE;
-    wg_feat.workgroupMemoryExplicitLayout16BitAccess = VK_TRUE;
-    if (ext_wg_explicit) {
+    wg_feat.workgroupMemoryExplicitLayout = avail_wg_explicit.workgroupMemoryExplicitLayout;
+    wg_feat.workgroupMemoryExplicitLayoutScalarBlockLayout = avail_wg_explicit.workgroupMemoryExplicitLayoutScalarBlockLayout;
+    wg_feat.workgroupMemoryExplicitLayout8BitAccess = avail_wg_explicit.workgroupMemoryExplicitLayout8BitAccess;
+    wg_feat.workgroupMemoryExplicitLayout16BitAccess = avail_wg_explicit.workgroupMemoryExplicitLayout16BitAccess;
+    if (ext_wg_explicit && avail_wg_explicit.workgroupMemoryExplicitLayout == VK_TRUE) {
         dev_exts.push_back(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
         wg_feat.pNext = const_cast<void*>(dev_ci.pNext);
         dev_ci.pNext = &wg_feat;
@@ -569,13 +660,12 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
 #ifdef VK_EXT_vertex_attribute_robustness
     VkPhysicalDeviceVertexAttributeRobustnessFeaturesEXT robust_feat{};
     robust_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_ROBUSTNESS_FEATURES_EXT;
-    robust_feat.vertexAttributeRobustness = VK_TRUE;
-    if (ext_attr_robust) {
+    robust_feat.vertexAttributeRobustness = avail_attr_robust.vertexAttributeRobustness;
+    if (ext_attr_robust && avail_attr_robust.vertexAttributeRobustness == VK_TRUE) {
         dev_exts.push_back(VK_EXT_VERTEX_ATTRIBUTE_ROBUSTNESS_EXTENSION_NAME);
         robust_feat.pNext = const_cast<void*>(dev_ci.pNext);
         dev_ci.pNext = &robust_feat;
     }
-#endif
 #endif
     dev_ci.queueCreateInfoCount = 1;
     dev_ci.pQueueCreateInfos = &q_ci;
@@ -597,10 +687,14 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     has_anisotropy = (core_feat.samplerAnisotropy == VK_TRUE);
     has_sparse_buffer = (core_feat.sparseBinding == VK_TRUE && core_feat.sparseResidencyBuffer == VK_TRUE);
     has_sparse_image_2d = (core_feat.sparseBinding == VK_TRUE && core_feat.sparseResidencyImage2D == VK_TRUE);
-    has_sparse_aliased = (has_sparse_image_2d && core_feat.sparseResidencyAliased == VK_TRUE);
+    has_sparse_image_3d = (core_feat.sparseBinding == VK_TRUE && core_feat.sparseResidencyImage3D == VK_TRUE);
+    has_sparse_aliased = ((has_sparse_image_2d || has_sparse_image_3d) && core_feat.sparseResidencyAliased == VK_TRUE);
+    has_tessellation_shader = (core_feat.tessellationShader == VK_TRUE);
+    max_tessellation_patch_size = props.limits.maxTessellationPatchSize > 0u ? props.limits.maxTessellationPatchSize : 32u;
     max_anisotropy = props.limits.maxSamplerAnisotropy > 1.0f ? props.limits.maxSamplerAnisotropy : 1.0f;
     max_lod_bias = props.limits.maxSamplerLodBias > 0.0f ? props.limits.maxSamplerLodBias : 15.0f;
     max_image_dim_2d = props.limits.maxImageDimension2D > 0u ? props.limits.maxImageDimension2D : 4096u;
+    max_image_dim_3d = props.limits.maxImageDimension3D > 0u ? props.limits.maxImageDimension3D : 2048u;
 
     auto load_dev = [&](const char* name) { return pfnGetDevProc(device, name); };
     #define LOAD_DEV(fn) fn = reinterpret_cast<PFN_vk##fn>(load_dev("vk" #fn))
@@ -628,18 +722,19 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     LOAD_DEV(QueueBindSparse);
     LOAD_DEV(CreateImageView);
     LOAD_DEV(DestroyImageView);
-#ifdef MARIACHII_HOST_BUILD
     driver_allocate = reinterpret_cast<PFN_vkAllocateMemory>(load_dev("vkAllocateMemory"));
+    if (!driver_allocate) return false;
+#ifdef MARIACHII_HOST_BUILD
     driver_free = reinterpret_cast<PFN_vkFreeMemory>(load_dev("vkFreeMemory"));
-    if (!driver_allocate || !driver_free) return false;
+    if (!driver_free) return false;
 #else
-    LOAD_DEV(AllocateMemory);
     LOAD_DEV(FreeMemory);
 #endif
     LOAD_DEV(BindBufferMemory);
     LOAD_DEV(MapMemory);
     LOAD_DEV(UnmapMemory);
     LOAD_DEV(FlushMappedMemoryRanges);
+    LOAD_DEV(InvalidateMappedMemoryRanges);
     LOAD_DEV(CreateShaderModule);
     LOAD_DEV(DestroyShaderModule);
     LOAD_DEV(CreateDescriptorSetLayout);
@@ -749,6 +844,18 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     LOAD_DEV(CmdDraw);
     LOAD_DEV(CmdDrawIndirect);
     LOAD_DEV(CmdDrawIndexedIndirect);
+    if (vk12_feat.drawIndirectCount) {
+        LOAD_DEV(CmdDrawIndirectCount);
+        if (CmdDrawIndirectCount == nullptr) {
+            CmdDrawIndirectCount = reinterpret_cast<PFN_vkCmdDrawIndirectCount>(
+                load_dev("vkCmdDrawIndirectCountKHR"));
+        }
+        LOAD_DEV(CmdDrawIndexedIndirectCount);
+        if (CmdDrawIndexedIndirectCount == nullptr) {
+            CmdDrawIndexedIndirectCount = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCount>(
+                load_dev("vkCmdDrawIndexedIndirectCountKHR"));
+        }
+    }
     LOAD_DEV(CmdBindVertexBuffers);
     LOAD_DEV(CmdBindIndexBuffer);
     LOAD_DEV(CmdDrawIndexed);
@@ -977,16 +1084,21 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     }
 
     platform::Log(
-        "vk_ctx: init OK | dev=%s | ubo_desc_size=%zu | desc_buf_align=%llu | ts_period=%.2f ns | desc_buf=%d dyn_rend=%d dyn13=%d dyn_vi=%d xfb=%d sparse_buf=%d sg32=0x%x coop_ext=%d(n=%u 16x8=%d 16x16=%d) wsi=%d",
+        "vk_ctx: init OK | dev=%s | ubo_desc_size=%zu | desc_buf_align=%llu | ts_period=%.2f ns | desc_buf=%d dyn_rend=%d dyn13=%d dyn_vi=%d xfb=%d sparse_buf=%d sparse_3d=%d max3d=%u sg32=0x%x coop_ext=%d(n=%u 16x8=%d 16x16=%d) wsi=%d",
         props.deviceName, desc_buf_props.uniformBufferDescriptorSize,
         static_cast<unsigned long long>(desc_buf_props.descriptorBufferOffsetAlignment),
         timestamp_period_ns, has_descriptor_buffer, has_dynamic_rendering,
         has_vk13_dyn_state, has_vertex_input_dynamic_state, has_transform_feedback ? 1 : 0,
-        has_sparse_buffer ? 1 : 0, subgroup_size_stages,
+        has_sparse_buffer ? 1 : 0, has_sparse_image_3d ? 1 : 0, max_image_dim_3d,
+        subgroup_size_stages,
         ext_coop_mat ? 1 : 0, coop_shape_count,
         has_cooperative_hmma_16x8x16 ? 1 : 0, has_cooperative_hmma_16x16x16 ? 1 : 0,
         has_swapchain);
-    return has_descriptor_buffer && has_dynamic_rendering;
+    const bool ready = has_descriptor_buffer && has_dynamic_rendering;
+#ifndef MARIACHII_HOST_BUILD
+    if (ready) platform::MemoryAccount::InitUploadReserve();
+#endif
+    return ready;
 }
 
 void VkContext::Shutdown() {
@@ -1005,6 +1117,9 @@ void VkContext::Shutdown() {
         }
         has_swapchain = false;
         DestroyDevice(device, nullptr);
+#ifndef MARIACHII_HOST_BUILD
+        platform::MemoryAccount::ShutdownUploadReserve();
+#endif
         device = VK_NULL_HANDLE;
     }
     if (surface && instance && DestroySurfaceKHR) {
@@ -1012,6 +1127,12 @@ void VkContext::Shutdown() {
         surface = VK_NULL_HANDLE;
     }
     if (instance && DestroyInstance) {
+#if !defined(MARIACHII_PUBLIC_BUILD) && !defined(MARIACHII_HOST_BUILD)
+        if (debug_report_callback != VK_NULL_HANDLE && DestroyDebugReportCallbackEXT != nullptr) {
+            DestroyDebugReportCallbackEXT(instance, debug_report_callback, nullptr);
+            debug_report_callback = VK_NULL_HANDLE;
+        }
+#endif
         DestroyInstance(instance, nullptr);
         instance = VK_NULL_HANDLE;
     }

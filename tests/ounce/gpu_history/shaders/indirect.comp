@@ -1,4 +1,6 @@
 #version 450
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
 layout(local_size_x = 1) in;
 #define OUTPUT(n) layout(std430, binding = n) writeonly buffer Buffer##n { uvec4 cmd[2]; } b##n
 OUTPUT(0); OUTPUT(1); OUTPUT(2); OUTPUT(3);

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include <cstddef>
@@ -44,19 +47,19 @@ struct alignas(64) CpuState {
     uint64_t excl_val_hi = 0;   // 0x468: Exclusive monitor value, upper 64 bits (LDXP/STXP of X registers)
     uint64_t trampoline_rsp = 0; // 0x470: Host RSP inside trampoline CallReg frame for O(1) HW-RSB unwind
     uint8_t* dirty_pages = nullptr; // 0x478: 8 MiB lock-free byte table indexed by (cpu_va >> 12) & 0x7FFFFFu
-    static constexpr uint32_t kIcacheEntries = 512;
+    static constexpr uint32_t kIcacheEntries = 1024;
     struct IcacheEntry {
         uint64_t guest_pc = ~0ull;
         uint64_t host_rx = 0;
     };
-    alignas(16) IcacheEntry icache[kIcacheEntries]{}; // 0x480: 8 KiB L1D-resident XOR-hashed BLR/BR jump cache
-    uint8_t* const* dirty_pages_ptr = nullptr;        // 0x1480: optional pointer to rotating active dirty-page table
-    const volatile uint32_t* waiters_ptr = nullptr;   // 0x1488: optional per-core has_waiters flag for WFE/YIELD
-    uint32_t jit_epoch = 0;                           // 0x1490: synced with A64Jit::jit_epoch_ to flush icache/RSB on reclaim
+    alignas(16) IcacheEntry icache[kIcacheEntries]{}; // 0x480: 16 KiB L1D-resident XOR-hashed BLR/BR jump cache
+    uint8_t* const* dirty_pages_ptr = nullptr;        // 0x4480: optional pointer to rotating active dirty-page table
+    const volatile uint32_t* waiters_ptr = nullptr;   // 0x4488: optional per-core has_waiters flag for WFE/YIELD
+    uint32_t jit_epoch = 0;                           // 0x4490: synced with A64Jit::jit_epoch_ to flush icache/RSB on reclaim
     uint32_t pad_rw_ = 0;
-    const uint8_t* read_watch_table = nullptr;        // 0x1498: 512 KiB read-only bloom byte table indexed by (cpu_va >> 10) & 0x7FFFF
-    void (*read_watch_fn)(uint64_t, void*) = nullptr; // 0x14A0: cold-stub callback on bloom hit
-    void* read_watch_ctx = nullptr;                   // 0x14A8: SsboReadWatcher* context
+    const uint8_t* read_watch_table = nullptr;        // 0x4498: 512 KiB read-only bloom byte table indexed by (cpu_va >> 10) & 0x7FFFF
+    void (*read_watch_fn)(uint64_t, void*) = nullptr; // 0x44A0: cold-stub callback on bloom hit
+    void* read_watch_ctx = nullptr;                   // 0x44A8: SsboReadWatcher* context
 };
 
 static_assert(offsetof(CpuState, x) == 0x000);

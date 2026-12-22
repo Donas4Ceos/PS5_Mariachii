@@ -370,3 +370,82 @@ A PS5 Pro verification run (`./tools/run.sh <name> <seconds>`) takes 60–165 se
 ## 6. Disciplined Regression Bisection
 
 For multi-subsystem visual regressions, flicker, or OOM bugs, use the detached `/tmp/` worktree binary-bisect workflow documented in [docs/bisection-playbook.md](bisection-playbook.md) (baseline confirmation → subsystem split → single-file/feature split → adjacent PASS/FAIL klog diff → single-hunk confirmation → final-tree parity verification on `PS5_PGO=use`).
+
+---
+
+## 7. 4-Layer Anti-Whack-a-Mole Verification Suite
+
+To prevent regressions from reappearing across workloads after local fixes, **PS5_Mariachii** enforces a four-layer verification gate (Golden Rule #9 in [AGENTS.md](../AGENTS.md)). Every layer isolates a different failure class — compiler/lowering bugs, core NX2 contract regressions, frame-level visual/RT regressions, and real PS5 Fat/Slim hardware pacing/memory issues.
+
+### Private QA Layout & Linux GPU 1 Rule
+Private captures, shader corpora, and matrix manifests are kept **strictly outside the repository and `/tmp/`** under `MARIACHII_QA_DIR` (default: `$HOME/.local/share/mariachii-qa/`):
+
+```text
+$HOME/.local/share/mariachii-qa/
+├── mframe_bank/            # Layer 3 golden .mframe captures + baselines + manifests
+├── shader_corpus/          # Layer 1 deduplicated private SM86 shader corpus
+├── matrix_manifest.json    # Layer 4 unattended workload matrix manifest
+└── matrix_runs/            # Layer 4 timestamped matrix_report.json + matrix_scorecard.md
+```
+
+On the multi-GPU Linux verification host, pin Layer 1 and Layer 3 Vulkan validation runs to **GPU 1** and disable the desktop offload layer so headless validation exercises the direct hardware driver cleanly:
+
+```bash
+export QA_VK_ENV='VK_LOADER_LAYERS_DISABLE=VK_LAYER_DUAL3080_offload MESA_VK_DEVICE_SELECT="pci:0000:2e:00.0" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation'
+```
+
+### Layer 1 — Unit, Differential & Private SM86 Shader-Corpus Sweep (`tools/shader_corpus.py`)
+Runs before any shader, compiler, or GPU deploy:
+- Executes `ctest --test-dir build-host --output-on-failure` (including `A64Jit` differential tests and dev-build runtime invariant assertions guarded by `#ifndef MARIACHII_PUBLIC_BUILD`).
+- Sweeps the private SM86 shader corpus through `mariachii-shader-sweep` with `spirv-val` and optional real Vulkan pipeline compilation (`--vk-compile`) under Khronos validation.
+- **Gate:** **0 new `spirv-val` or VUID failures.**
+
+```bash
+ctest --test-dir build-host --output-on-failure
+VK_LOADER_LAYERS_DISABLE=VK_LAYER_DUAL3080_offload MESA_VK_DEVICE_SELECT="pci:0000:2e:00.0" \
+    VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+    python3 tools/shader_corpus.py sweep --vk-compile
+```
+
+### Layer 2 — Hardware-Verified `ounce-devkit` `.nro` Conformance Suite (`tests/ounce/`)
+Every root-cause emulator bug fixed must land with either a permanent `< 1 s` open-source Switch 2 `.nro` regression test under `tests/ounce/` (registered in `host/CMakeLists.txt` with `VK_LAYER_KHRONOS_validation`) or a Layer 3 `.mframe` regression entry before closing the task.
+
+```bash
+./tools/build_ounce_roms.sh
+ctest --test-dir build-host -R mariachii_nro_ --output-on-failure
+```
+
+### Layer 3 — Local Golden `.mframe` Visual Regression Bank (`tools/mframe_bank.py`, `< 30 s` on Linux GPU 1)
+Replays the private bank of golden `.mframe` snapshots stored under `${MARIACHII_QA_DIR}/mframe_bank/` on Linux GPU 1 with Khronos validation enabled before deploying `eboot.bin` for any graphics, recorder, resolve, or sync change.
+- **Gate:** **0 Khronos validation errors, 0 NaNs, 0 silent RT resolution drops, and 0 visual regressions.**
+
+```bash
+VK_LOADER_LAYERS_DISABLE=VK_LAYER_DUAL3080_offload MESA_VK_DEVICE_SELECT="pci:0000:2e:00.0" \
+    VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+    python3 tools/mframe_bank.py run
+```
+
+### Layer 4 — Unattended PS5 Fat/Slim Hardware Matrix (`tools/console_matrix.py`)
+Pre-release acceptance runner executing every selected entry in `${MARIACHII_QA_DIR}/matrix_manifest.json` on console hardware under simulated **PS5 Fat/Slim (`-2G 145%`)** constraints:
+1. Uploads `/data/mariachii/launch.txt` over FTP `STOR` (never `NLST`).
+2. Launches `PPSA99021` via `ps5vkctl` (TCP `:9111`) and waits for `:6546`.
+3. Immediately engages `hot_lab.py ps5-fat on` (`sim_dm_ballast_mib=2048`, `sim_gpu_scale_pct=145`).
+4. Optionally clears persistent caches (`--cold-cache`, preserving `save/` and `config.ini`) and soft-restarts before measuring cold compile telemetry via `cold-report`.
+5. Drives deterministic `gameplay_inputs` via `debug_client.py pad` (or script files), collects `frame_stats` (`avg_fps`, `p99_ms`, `low_1pct_fps`, `drops`), `pass_dump` (main RT `WxH`, `nan_producers`), and a 16-frame consecutive burst (`luma_range`, `even_odd`, `tMAE` excluding the top-left diagnostic overlay).
+6. Optionally captures a Layer 3 `.mframe` bank entry (`--capture-bank` for workloads defining `capture_mframe_id`).
+7. Always quits cleanly and deletes `/data/mariachii/launch.txt` inside a `finally:` block, emits `matrix_report.json` + `matrix_scorecard.md`, and exits non-zero if any gate fails.
+
+```bash
+# Generate a generic template manifest under ${MARIACHII_QA_DIR}/matrix_manifest.json
+python3 tools/console_matrix.py init-manifest
+
+# Preview execution plan without touching the console
+python3 tools/console_matrix.py run --tag triad --dry-run
+
+# Run full warm or cold-cache Fat/Slim acceptance matrix
+python3 tools/console_matrix.py run --tag triad
+python3 tools/console_matrix.py run --cold-cache --capture-bank
+
+# Re-render Markdown scorecard from any saved JSON report
+python3 tools/console_matrix.py report $HOME/.local/share/mariachii-qa/matrix_runs/<run>/matrix_report.json
+```

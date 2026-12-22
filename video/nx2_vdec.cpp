@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "video/nx2_vdec.h"
 #include "gpu/tegra_swizzle.h"
 #include "platform/ps5/log.h"
@@ -170,6 +173,7 @@ void Nx2VideoEngine::Shutdown() {
     quit_ = true;
     running_ = false;
     inputs_.clear();
+    held_input_.reset();
     for (auto& p : decoded_) FreePic(p);
     decoded_.clear();
     pthread_cond_broadcast(&cv_);
@@ -194,6 +198,7 @@ void Nx2VideoEngine::ResetSession(uint32_t base_syncpt_val) {
     running_ = false;
     flush_req_ = true;
     inputs_.clear();
+    held_input_.reset();
     for (auto& p : decoded_) FreePic(p);
     decoded_.clear();
     registered_imgs_.clear();
@@ -204,7 +209,7 @@ void Nx2VideoEngine::ResetSession(uint32_t base_syncpt_val) {
     config_sent_ = false;
     stream_ended_ = false;
     end_queued_ = false;
-    has_post_eos_waiter_ = false;
+    syncpt_waiter_pending_ = false;
     eos_reached_us_ = 0;
     has_clock_ = false;
     has_last_decoded_pts_ = false;
@@ -220,6 +225,7 @@ void Nx2VideoEngine::ResetSession(uint32_t base_syncpt_val) {
         pthread_cond_wait(&cv_, &mtx_);
     }
     inputs_.clear();
+    held_input_.reset();
     for (auto& p : decoded_) FreePic(p);
     decoded_.clear();
     free_imgs_.clear();
@@ -243,6 +249,7 @@ void Nx2VideoEngine::Configure(const char* codec_mime, uint32_t width, uint32_t 
     config_sent_ = false;
     running_ = false;
     inputs_.clear();
+    held_input_.reset();
     for (auto& p : decoded_) FreePic(p);
     decoded_.clear();
     registered_imgs_.clear();
@@ -252,7 +259,7 @@ void Nx2VideoEngine::Configure(const char* codec_mime, uint32_t width, uint32_t 
     flush_req_ = true;
     stream_ended_ = false;
     end_queued_ = false;
-    has_post_eos_waiter_ = false;
+    syncpt_waiter_pending_ = false;
     eos_reached_us_ = 0;
     has_clock_ = false;
     has_last_decoded_pts_ = false;
@@ -301,13 +308,14 @@ void Nx2VideoEngine::Flush() {
     pthread_mutex_lock(&mtx_);
     ++flush_gen_;
     inputs_.clear();
+    held_input_.reset();
     for (auto& p : decoded_) FreePic(p);
     decoded_.clear();
     flush_req_ = true;
     config_sent_ = false;
     stream_ended_ = false;
     end_queued_ = false;
-    has_post_eos_waiter_ = false;
+    syncpt_waiter_pending_ = false;
     eos_reached_us_ = 0;
     has_clock_ = false;
     has_last_decoded_pts_ = false;
@@ -328,6 +336,7 @@ void Nx2VideoEngine::Stop() {
     ++flush_gen_;
     running_ = false;
     inputs_.clear();
+    held_input_.reset();
     for (auto& p : decoded_) FreePic(p);
     decoded_.clear();
     outputs_.clear();
@@ -335,7 +344,7 @@ void Nx2VideoEngine::Stop() {
     config_sent_ = false;
     stream_ended_ = false;
     end_queued_ = false;
-    has_post_eos_waiter_ = false;
+    syncpt_waiter_pending_ = false;
     eos_reached_us_ = 0;
     has_clock_ = false;
     has_last_decoded_pts_ = false;
@@ -345,6 +354,8 @@ void Nx2VideoEngine::Stop() {
     while (worker_started_ && worker_busy_) {
         pthread_cond_wait(&cv_, &mtx_);
     }
+    inputs_.clear();
+    held_input_.reset();
     outputs_.clear();
     CompleteHandedLocked();
     const uint32_t sp = syncpt_cur_.load(std::memory_order_acquire);
@@ -362,6 +373,8 @@ void Nx2VideoEngine::Finalize() {
     while (worker_started_ && worker_busy_) {
         pthread_cond_wait(&cv_, &mtx_);
     }
+    inputs_.clear();
+    held_input_.reset();
     outputs_.clear();
     CompleteHandedLocked();
     const uint32_t sp = syncpt_cur_.load(std::memory_order_acquire);
@@ -414,6 +427,10 @@ uint32_t Nx2VideoEngine::RegisterOrReleaseBuffer(uint32_t image_id, bool is_rele
     }
     free_imgs_.push_back(image_id);
     const uint32_t val = handed_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    if (stream_ended_ && inputs_.empty() && decoded_.empty() && !free_imgs_.empty() &&
+        syncpt_waiter_pending_) {
+        eos_reached_us_ = NowUs();
+    }
     pthread_cond_signal(&cv_);
     pthread_mutex_unlock(&mtx_);
     return val;
@@ -421,12 +438,72 @@ uint32_t Nx2VideoEngine::RegisterOrReleaseBuffer(uint32_t image_id, bool is_rele
 
 void Nx2VideoEngine::NotifySyncptWaiter() {
     pthread_mutex_lock(&mtx_);
+    syncpt_waiter_pending_ = true;
     if (stream_ended_ && inputs_.empty() && decoded_.empty() && !free_imgs_.empty()) {
-        has_post_eos_waiter_ = true;
+        if (eos_reached_us_ == 0) eos_reached_us_ = NowUs();
         pthread_cond_signal(&cv_);
     }
     pthread_mutex_unlock(&mtx_);
 }
+
+std::string Nx2VideoEngine::FormatDebugState() const {
+    pthread_mutex_lock(&mtx_);
+    char buf[256]{};
+    std::snprintf(buf, sizeof(buf),
+                  "run=%u end=%u eq=%u wp=%u in=%zu dec=%zu free=%zu out=%zu sp=%u/%u eos_us=%lld",
+                  running_ ? 1u : 0u, stream_ended_ ? 1u : 0u, end_queued_ ? 1u : 0u,
+                  syncpt_waiter_pending_ ? 1u : 0u, inputs_.size(), decoded_.size(),
+                  free_imgs_.size(), outputs_.size(),
+                  syncpt_cur_.load(std::memory_order_acquire),
+                  handed_.load(std::memory_order_acquire),
+                  static_cast<long long>(eos_reached_us_));
+    pthread_mutex_unlock(&mtx_);
+    return std::string(buf);
+}
+
+#ifdef MARIACHII_HOST_BUILD
+void Nx2VideoEngine::TestStepPostEosDrainForUnitTest(bool force_elapsed) {
+    pthread_mutex_lock(&mtx_);
+    if (stream_ended_ && syncpt_waiter_pending_ && inputs_.empty() && decoded_.empty() &&
+        !free_imgs_.empty()) {
+        if (eos_reached_us_ == 0) eos_reached_us_ = NowUs();
+        if (force_elapsed || NowUs() - eos_reached_us_ >= 250'000ll) {
+            uint32_t cur_sp = syncpt_cur_.load(std::memory_order_acquire);
+            while (!free_imgs_.empty()) {
+                const uint32_t fimg = free_imgs_.front();
+                free_imgs_.pop_front();
+                outputs_.push_back({fimg, width_, height_, last_pts_us_, 0u, true});
+                cur_sp = syncpt_cur_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            }
+            if (cur_sp >= handed_.load(std::memory_order_acquire)) {
+                syncpt_waiter_pending_ = false;
+            }
+            pthread_mutex_unlock(&mtx_);
+            if (progress_fn_) progress_fn_(cur_sp, false, user_);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&mtx_);
+}
+size_t Nx2VideoEngine::TestOutputCount() const {
+    pthread_mutex_lock(&mtx_);
+    const size_t n = outputs_.size();
+    pthread_mutex_unlock(&mtx_);
+    return n;
+}
+bool Nx2VideoEngine::TestSyncptWaiterPending() const {
+    pthread_mutex_lock(&mtx_);
+    const bool v = syncpt_waiter_pending_;
+    pthread_mutex_unlock(&mtx_);
+    return v;
+}
+size_t Nx2VideoEngine::TestFreeImgCount() const {
+    pthread_mutex_lock(&mtx_);
+    const size_t n = free_imgs_.size();
+    pthread_mutex_unlock(&mtx_);
+    return n;
+}
+#endif
 
 void Nx2VideoEngine::UnregisterBuffer(uint32_t image_id) {
     pthread_mutex_lock(&mtx_);
@@ -455,16 +532,28 @@ bool Nx2VideoEngine::HasInputRoom() const {
 bool Nx2VideoEngine::SubmitInput(const uint8_t* data, size_t size, uint64_t pts_us, bool eos,
                                  uint64_t* out_sub_id) {
     pthread_mutex_lock(&mtx_);
-    if (!eos && inputs_.size() >= kMaxQueuedInputs) {
-        pthread_mutex_unlock(&mtx_);
-        return false; // Caller replies 0x1c266f (ResultDecoderBusy)
-    }
     InputPacket pkt{};
     if (data != nullptr && size > 0) {
         pkt.data.assign(data, data + size);
     }
     pkt.pts_us = pts_us;
     pkt.eos = eos;
+    // Some clients ignore ResultDecoderBusy and advance to the next compressed frame without
+    // retrying. Retain the refused packet in held_input_ and push it ahead of the next distinct
+    // packet so inter-frame codecs (VP9/H.264/AV1) never lose reference frames, while retrying
+    // clients that resubmit the identical packet are deduplicated cleanly.
+    if (held_input_.has_value()) {
+        if (held_input_->eos != pkt.eos || held_input_->pts_us != pkt.pts_us ||
+            held_input_->data != pkt.data) {
+            inputs_.push_back(std::move(*held_input_));
+        }
+        held_input_.reset();
+    }
+    if (!eos && inputs_.size() >= kMaxQueuedInputs) {
+        held_input_ = std::move(pkt);
+        pthread_mutex_unlock(&mtx_);
+        return false; // Caller replies 0x1c266f (ResultDecoderBusy)
+    }
     inputs_.push_back(std::move(pkt));
     stream_ended_ = false;
     if (eos) end_queued_ = true;
@@ -682,8 +771,9 @@ void Nx2VideoEngine::WorkerLoop() {
         while (!quit_ && !flush_req_ &&
                !(running_ && !decoded_.empty() && !free_imgs_.empty()) &&
                !(!inputs_.empty() && decoded_.size() < kMaxDecodedAhead)) {
-            if (running_ && stream_ended_ && has_post_eos_waiter_ &&
+            if (running_ && stream_ended_ && syncpt_waiter_pending_ &&
                 inputs_.empty() && decoded_.empty() && !free_imgs_.empty()) {
+                if (eos_reached_us_ == 0) eos_reached_us_ = NowUs();
                 const int64_t elapsed_us = NowUs() - eos_reached_us_;
                 if (elapsed_us >= 250'000ll) {
                     uint32_t cur_sp = syncpt_cur_.load(std::memory_order_acquire);
@@ -693,7 +783,9 @@ void Nx2VideoEngine::WorkerLoop() {
                         outputs_.push_back({fimg, width_, height_, last_pts_us_, 0u, true});
                         cur_sp = syncpt_cur_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
                     }
-                    has_post_eos_waiter_ = false;
+                    if (cur_sp >= handed_.load(std::memory_order_acquire)) {
+                        syncpt_waiter_pending_ = false;
+                    }
                     pthread_mutex_unlock(&mtx_);
                     if (progress_fn_) progress_fn_(cur_sp, false, user_);
                     pthread_mutex_lock(&mtx_);
@@ -775,84 +867,94 @@ void Nx2VideoEngine::WorkerLoop() {
             }
 
             DecodedPic pic = decoded_.front();
-            // Real-time PTS pacing before releasing frame to guest (prevents fast-forward & floods)
+            // Real-time PTS pacing before releasing frame to guest (prevents fast-forward & floods).
+            // Never stall input decoding while waiting for PTS when the decode queue still has room.
+            bool deliver_now = true;
             if (has_clock_ && !pic.end && pic.pts_us > clock_pts0_us_ && pic.pts_us < 0x1000000000000ull) {
                 const int64_t due_us = clock_host0_us_ + static_cast<int64_t>(pic.pts_us - clock_pts0_us_);
                 const int64_t wait_us = due_us - NowUs();
                 if (wait_us > 2000 && wait_us < 500000) {
-                    pthread_mutex_unlock(&mtx_);
-                    usleep(static_cast<useconds_t>(std::min<int64_t>(wait_us, 4000)));
-                    pthread_mutex_lock(&mtx_);
-                    continue; // re-check flush/quit/clock
+                    if (!inputs_.empty() && decoded_.size() < kMaxDecodedAhead) {
+                        deliver_now = false;
+                    } else {
+                        pthread_mutex_unlock(&mtx_);
+                        usleep(static_cast<useconds_t>(std::min<int64_t>(wait_us, 4000)));
+                        pthread_mutex_lock(&mtx_);
+                        continue; // re-check flush/quit/clock
+                    }
                 }
             }
 
-            decoded_.pop_front();
-            const uint32_t img_id = free_imgs_.front();
-            free_imgs_.pop_front();
-            bool has_rel_fence = false;
-            uint32_t rel_sp = 0u, rel_val = 0u;
-            if (auto rf_it = release_fences_.find(img_id); rf_it != release_fences_.end()) {
-                has_rel_fence = true;
-                rel_sp = rf_it->second.first;
-                rel_val = rf_it->second.second;
-                release_fences_.erase(rf_it);
-            }
-            const uint64_t gen = flush_gen_;
-            worker_busy_ = true;
-            pthread_mutex_unlock(&mtx_);
+            if (deliver_now) {
+                decoded_.pop_front();
+                const uint32_t img_id = free_imgs_.front();
+                free_imgs_.pop_front();
+                bool has_rel_fence = false;
+                uint32_t rel_sp = 0u, rel_val = 0u;
+                if (auto rf_it = release_fences_.find(img_id); rf_it != release_fences_.end()) {
+                    has_rel_fence = true;
+                    rel_sp = rf_it->second.first;
+                    rel_val = rf_it->second.second;
+                    release_fences_.erase(rf_it);
+                }
+                const uint64_t gen = flush_gen_;
+                worker_busy_ = true;
+                pthread_mutex_unlock(&mtx_);
 
-            if (has_rel_fence && wait_fence_fn_ != nullptr) {
-                wait_fence_fn_(rel_sp, rel_val, user_);
-            }
-            uint32_t out_w = width_;
-            uint32_t out_h = height_;
-            void* sws_ptr = static_cast<void*>(sws);
-            WriteDecodedFrame(pic, img_id, &out_w, &out_h, &sws_ptr, scratch, tiled);
+                if (has_rel_fence && wait_fence_fn_ != nullptr) {
+                    wait_fence_fn_(rel_sp, rel_val, user_);
+                }
+                uint32_t out_w = width_;
+                uint32_t out_h = height_;
+                void* sws_ptr = static_cast<void*>(sws);
+                WriteDecodedFrame(pic, img_id, &out_w, &out_h, &sws_ptr, scratch, tiled);
 #ifndef MARIACHII_HOST_BUILD
-            sws = static_cast<SwsContext*>(sws_ptr);
+                sws = static_cast<SwsContext*>(sws_ptr);
 #else
-            sws = sws_ptr;
+                sws = sws_ptr;
 #endif
-            FreePic(pic);
+                FreePic(pic);
 
-            pthread_mutex_lock(&mtx_);
-            worker_busy_ = false;
-            pthread_cond_broadcast(&cv_);
-            if (gen != flush_gen_ || flush_req_ || quit_ || !running_) {
-                if (running_ && !quit_) {
-                    free_imgs_.push_front(img_id);
+                pthread_mutex_lock(&mtx_);
+                worker_busy_ = false;
+                pthread_cond_broadcast(&cv_);
+                if (gen != flush_gen_ || flush_req_ || quit_ || !running_) {
+                    if (running_ && !quit_) {
+                        free_imgs_.push_front(img_id);
+                    }
+                    continue;
                 }
+                if (!has_clock_ && !pic.end && pic.pts_us < 0x1000000000000ull) {
+                    has_clock_ = true;
+                    clock_host0_us_ = NowUs();
+                    clock_pts0_us_ = pic.pts_us;
+                }
+                outputs_.push_back({img_id, out_w, out_h, pic.pts_us, pic.frame_interval_us, pic.end});
+                if (pic.end) {
+                    stream_ended_ = true;
+                    end_queued_ = false;
+                    has_clock_ = false;
+                    eos_reached_us_ = NowUs();
+                }
+                uint32_t new_sp = syncpt_cur_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                if (new_sp >= handed_.load(std::memory_order_acquire)) {
+                    syncpt_waiter_pending_ = false;
+                }
+                ++frames_out_;
+                if (frames_out_ == 1u || (frames_out_ % 300u) == 0u || pic.end) {
+                    platform::Log("nx2:vdec: frame #%llu (%ux%u pts=%llu us%s) img=%u dropped=%llu syncpt=%u/%u",
+                                  static_cast<unsigned long long>(frames_out_), out_w, out_h,
+                                  static_cast<unsigned long long>(pic.pts_us),
+                                  pic.end ? " EOS" : "", img_id,
+                                  static_cast<unsigned long long>(frames_dropped_),
+                                  new_sp, handed_.load(std::memory_order_relaxed));
+                }
+                const bool sig_ready = running_ && !stream_ended_ && !end_queued_ && inputs_.size() < kMaxQueuedInputs;
+                pthread_mutex_unlock(&mtx_);
+                if (progress_fn_) progress_fn_(new_sp, sig_ready, user_);
+                pthread_mutex_lock(&mtx_);
                 continue;
             }
-            if (!has_clock_ && !pic.end && pic.pts_us < 0x1000000000000ull) {
-                has_clock_ = true;
-                clock_host0_us_ = NowUs();
-                clock_pts0_us_ = pic.pts_us;
-            }
-            outputs_.push_back({img_id, out_w, out_h, pic.pts_us, pic.frame_interval_us, pic.end});
-            if (pic.end) {
-                stream_ended_ = true;
-                end_queued_ = false;
-                has_clock_ = false;
-                eos_reached_us_ = NowUs();
-                has_post_eos_waiter_ = false;
-            }
-            uint32_t new_sp = syncpt_cur_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-            ++frames_out_;
-            if (frames_out_ == 1u || (frames_out_ % 300u) == 0u || pic.end) {
-                platform::Log("nx2:vdec: frame #%llu (%ux%u pts=%llu us%s) img=%u dropped=%llu syncpt=%u/%u",
-                              static_cast<unsigned long long>(frames_out_), out_w, out_h,
-                              static_cast<unsigned long long>(pic.pts_us),
-                              pic.end ? " EOS" : "", img_id,
-                              static_cast<unsigned long long>(frames_dropped_),
-                              new_sp, handed_.load(std::memory_order_relaxed));
-            }
-            const bool sig_ready = running_ && !stream_ended_ && !end_queued_ && inputs_.size() < kMaxQueuedInputs;
-            pthread_mutex_unlock(&mtx_);
-            if (progress_fn_) progress_fn_(new_sp, sig_ready, user_);
-            pthread_mutex_lock(&mtx_);
-            continue;
         }
 
         // 2. Pop next compressed input packet and decode via FFmpeg/dav1d
@@ -888,8 +990,8 @@ void Nx2VideoEngine::WorkerLoop() {
                 if (dec != nullptr) {
                     av_ctx = avcodec_alloc_context3(dec);
                     if (av_ctx) {
-                        av_ctx->thread_count = 4; // 4 background threads on CPUs 4,6,8,10 (prio 690)
-                        av_ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+                        av_ctx->thread_count = 4; // 4 background threads (prio 690); slice-only avoids frame-thread delay
+                        av_ctx->thread_type = FF_THREAD_SLICE;
                         if (avcodec_open2(av_ctx, dec, nullptr) == 0) {
                             open_mime = mime;
                             failed_mime.clear();
@@ -927,7 +1029,7 @@ void Nx2VideoEngine::WorkerLoop() {
                                 pending_pts.erase(pending_pts.begin());
                             }
                             batch.push_back({fr, static_cast<uint32_t>(fr->width),
-                                             static_cast<uint32_t>(fr->height), fpts, false});
+                                             static_cast<uint32_t>(fr->height), fpts, 0u, false});
                         } else {
                             av_frame_free(&fr);
                             break;
@@ -955,9 +1057,13 @@ void Nx2VideoEngine::WorkerLoop() {
                     av_pkt->dts = av_pkt->pts;
                     if (pending_pts.size() >= 64u) pending_pts.erase(pending_pts.begin());
                     pending_pts.insert(pkt.pts_us);
-                    if (avcodec_send_packet(av_ctx, av_pkt) >= 0) {
+                    int sret = avcodec_send_packet(av_ctx, av_pkt);
+                    if (sret == AVERROR(EAGAIN)) {
                         drain_frames();
+                        sret = avcodec_send_packet(av_ctx, av_pkt);
                     }
+                    drain_frames();
+                    (void)sret;
                 }
                 if (pkt.eos) {
                     avcodec_send_packet(av_ctx, nullptr);
@@ -968,12 +1074,12 @@ void Nx2VideoEngine::WorkerLoop() {
             } else {
                 // Fallback when codec string unrecognized: emit paced blank frame so game never hangs
                 if (!pkt.eos) {
-                    batch.push_back({nullptr, width_, height_, pkt.pts_us, false});
+                    batch.push_back({nullptr, width_, height_, pkt.pts_us, 0u, false});
                 }
             }
 #else
             if (!pkt.eos) {
-                batch.push_back({nullptr, width_, height_, pkt.pts_us, false});
+                batch.push_back({nullptr, width_, height_, pkt.pts_us, 0u, false});
             }
 #endif
 

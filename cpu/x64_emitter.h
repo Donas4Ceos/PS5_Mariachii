@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include <cstddef>
@@ -232,6 +235,8 @@ public:
     void Andps(Xmm dst, Xmm src);
     void Shufps(Xmm dst, Xmm src, uint8_t imm8);
     void Pshufd(Xmm dst, Xmm src, uint8_t imm8);
+    void Pshuflw(Xmm dst, Xmm src, uint8_t imm8);
+    void Pshufhw(Xmm dst, Xmm src, uint8_t imm8);
     void Psrldq(Xmm dst, uint8_t imm8);
     void Punpcklbw(Xmm dst, Xmm src);
     void Punpckhbw(Xmm dst, Xmm src);
@@ -241,6 +246,10 @@ public:
     void Punpckhdq(Xmm dst, Xmm src);
     void Punpcklqdq(Xmm dst, Xmm src);
     void Punpckhqdq(Xmm dst, Xmm src);
+    void Packsswb(Xmm dst, Xmm src);
+    void Packuswb(Xmm dst, Xmm src);
+    void Packssdw(Xmm dst, Xmm src);
+    void Packusdw(Xmm dst, Xmm src);
     void Pmovzxbw(Xmm dst, Xmm src);
     void Pmovzxwd(Xmm dst, Xmm src);
     void Pmovzxdq(Xmm dst, Xmm src);
@@ -251,6 +260,15 @@ public:
     void Palignr(Xmm dst, Xmm src, uint8_t imm8);
     void Pshufb(Xmm dst, Xmm src);
     void Paddusb(Xmm dst, Xmm src);
+    void Paddusw(Xmm dst, Xmm src);
+    void Paddsb(Xmm dst, Xmm src);
+    void Paddsw(Xmm dst, Xmm src);
+    void Psubusb(Xmm dst, Xmm src);
+    void Psubusw(Xmm dst, Xmm src);
+    void Psubsb(Xmm dst, Xmm src);
+    void Psubsw(Xmm dst, Xmm src);
+    void Pavgb(Xmm dst, Xmm src);
+    void Pavgw(Xmm dst, Xmm src);
     void Paddb(Xmm dst, Xmm src);
     void Paddw(Xmm dst, Xmm src);
     void Paddd(Xmm dst, Xmm src);
@@ -284,6 +302,7 @@ public:
     void Pminud(Xmm dst, Xmm src);
     void Por(Xmm dst, Xmm src);
     void Pand(Xmm dst, Xmm src);
+    void Pandn(Xmm dst, Xmm src);
     void Pxor(Xmm dst, Xmm src);
     void Psllw(Xmm dst, uint8_t imm8);
     void Pslld(Xmm dst, uint8_t imm8);

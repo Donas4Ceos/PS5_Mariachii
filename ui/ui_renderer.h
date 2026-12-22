@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include "gpu/ubo_ring.h"
@@ -14,6 +17,15 @@
 namespace mariachii::ui {
 
 class GameLibrary;
+
+// Borrowed only between guest submissions. The caller owns the image and
+// retains it until the standalone fence has signaled.
+struct GameBackdrop {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint32_t width = 0, height = 0;
+    bool flip = false;
+};
 
 struct UiBitmap {
     uint32_t w = 0, h = 0;
@@ -73,7 +85,13 @@ public:
     // visible tiles and two neighbors at each end. Pin both sides of a dissolve.
     static constexpr int32_t kArtWindow = 11;
     static constexpr int32_t kArtPairs = 2 * kArtWindow + 2;
-    static constexpr int32_t kFirstArt = 80; // Fixed budget for icons, covers and fonts.
+    static constexpr int32_t kFontTexId = 0;
+    static constexpr int32_t kLogoTexId = 1;
+    static constexpr int32_t kTitleFontTexId = 2;
+    static constexpr int32_t kXMarkTexId = 3;
+    static constexpr int32_t kOverlayTexId = 4;
+    static constexpr uint32_t kFirstDynamic = kOverlayTexId + 1;
+    static constexpr int32_t kFirstArt = kFirstDynamic + 76; // Preserve the menu image budget.
     static constexpr int32_t kChristmas = kFirstArt - 1;
     static constexpr int32_t kFriends = kChristmas - int(kFriendsList.size());
     static constexpr int32_t kBackdrop = kFirstArt + 2 * kArtPairs;
@@ -82,11 +100,6 @@ public:
     // Scene, area downsample, horizontal and vertical Gaussian. The last slot is the studio atlas.
     static constexpr uint32_t kBlurPasses = 4;
     static constexpr uint32_t kMaxTextures = kBackdrop + kBlurPasses * kFrameSlots + 1;
-    static constexpr int32_t kFontTexId = 0;
-    static constexpr int32_t kLogoTexId = 1;
-    static constexpr int32_t kTitleFontTexId = 2;
-    static constexpr int32_t kXMarkTexId = 3;
-    static constexpr uint32_t kFirstDynamic = kXMarkTexId + 1;
 
     UiRenderer() = default;
     ~UiRenderer() { Shutdown(); }
@@ -111,6 +124,7 @@ public:
                     float u, float v, float u2, float v2, Color tint = {}, float rotation = 0);
     Color Dominant(int32_t id) const;
     void DrawPetal(float x, float y, float size, float angle, Color color, bool leaf);
+    void DrawGardenEdges(float time, float first_y, int count, Color leaf, Color bud, Color gold);
     void DrawHills(float x, float y, float w, float h, Color far, Color near);
     void DrawPortrait(int texture, unsigned index, float cx, float cy, float size, float expression);
     size_t Mark() const { return queued_.size(); }
@@ -125,7 +139,10 @@ public:
     void CloseStudio();
 
     // Begin queuing draw commands for the next frame (either standalone or overlay).
-    void BeginBuild();
+    void BeginBuild(bool rtl = false);
+    bool RightToLeft() const { return rtl_; }
+    // Also converts an absolute screen coordinate back to a layout coordinate.
+    float LayoutX(float x) const { return rtl_ ? kVirtualW - x : x; }
 
     // Animated ambient obsidian/Mariachii background (standalone frames).
     void SetBackground(float time_sec, const float accent_a[3], const float accent_b[3], float intensity = 1.0f);
@@ -153,7 +170,9 @@ public:
 
     // Standalone 60 FPS swapchain submit + present (Frontend & Game Loader).
     // If capture_ppm_path != nullptr, reads back the presented frame to a 960x540 PPM screenshot.
-    bool PresentStandaloneFrame(const char* capture_ppm_path = nullptr);
+    bool PresentStandaloneFrame(const char* capture_ppm_path = nullptr, const GameBackdrop* backdrop = nullptr,
+                                std::vector<uint8_t>* capture = nullptr, uint32_t scale = 2);
+    void RecordGameBackdrop(VkCommandBuffer cb, VkImage target, const GameBackdrop& backdrop);
 
     // Zero-overhead in-game overlay pass (called from ParallelRecorder on primary_cb_ right before present).
     void RecordOverlayPass(VkCommandBuffer cb, VkImageView target_view,
@@ -190,7 +209,8 @@ private:
     void SetEdgeColors(int32_t id, const uint8_t* pixels, uint32_t w, uint32_t h);
     void UpdateDescriptorForTex(int32_t tex_id);
     void FlushInstancesToSlot(uint32_t slot, std::vector<std::pair<int32_t, std::pair<uint32_t, uint32_t>>>& runs);
-    void PushQuad(int32_t tex_id, const UiInstance& inst);
+    void PushQuad(int32_t tex_id, const UiInstance& inst, bool glyph = false);
+    bool rtl_ = false;
 
     gpu::VkContext* ctx_ = nullptr;
     bool initialized_ = false;

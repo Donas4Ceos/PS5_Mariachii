@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 title_id=$(python3 -B "$root/tools/package_homebrew.py" --title-id)
@@ -102,6 +104,11 @@ cmake -S "$root" -B "$BUILD_DIR" -G Ninja \
     -DMARIACHII_RUNTIME_PREFIX="${MARIACHII_RUNTIME_PREFIX:-}" \
     -DCMAKE_BUILD_TYPE=Release \
     "${PGO_CMAKE_ARGS[@]}"
+
+if [[ "$public_build" == 0 && -f "$libs/PS5_Lichii/build/ps5/build.ninja" ]]; then
+    # Keep prebuilt PS5_Lichii shader_recompiler and sirit archives strictly ABI-matched with headers.
+    ninja -C "$libs/PS5_Lichii/build/ps5" "$@" shader_recompiler sirit
+fi
 
 before_bin=$(sha256sum "$app/eboot.bin" 2>/dev/null | awk '{print $1}' || true)
 ninja -C "$BUILD_DIR" "$@"
